@@ -150,12 +150,6 @@ macro_rules! skip_if_tcp {
     };
 }
 
-/// Quote a string literal for SQL.
-#[cfg(feature = "tcp")]
-pub(crate) fn tcp_quote(value: &str) -> String {
-    format!("'{}'", value.replace('\\', "\\\\").replace('\'', "\\'"))
-}
-
 pub(crate) fn get_client() -> Client {
     let client = Client::default();
 
