@@ -704,7 +704,7 @@ mod fixed_width_validation {
     use crate::row::RowKind;
     use crate::row_metadata::RowMetadata;
     use crate::rowbinary::{deserialize_row, serialize_with_validation};
-    use crate::types::{Int256, UInt256};
+    use crate::types::{BFloat16, Int256, UInt256};
     use clickhouse_types::data_types::{Column, DataTypeNode};
     use serde::{Deserialize, Serialize};
 
@@ -781,6 +781,25 @@ mod fixed_width_validation {
                 Err(Error::SchemaMismatch(_))
             ));
         }
+    }
+
+    #[test]
+    fn fixed_width_types_are_rejected_for_string_columns() {
+        let i = OneField { v: Int256::ZERO };
+        let u = OneField { v: UInt256::ZERO };
+        let b = OneField { v: BFloat16::ZERO };
+        assert!(matches!(
+            serialize(&i, DataTypeNode::String),
+            Err(Error::SchemaMismatch(_))
+        ));
+        assert!(matches!(
+            serialize(&u, DataTypeNode::String),
+            Err(Error::SchemaMismatch(_))
+        ));
+        assert!(matches!(
+            serialize(&b, DataTypeNode::String),
+            Err(Error::SchemaMismatch(_))
+        ));
     }
 
     #[test]
