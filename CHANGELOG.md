@@ -14,9 +14,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   servers that send an exception tag (25.11+). ([#503])
 * An exception block split across response chunks is now detected and parsed correctly on servers that send an
   exception tag (25.11+). Previously the error message could be lost or the error not reported at all. ([#505])
+* A unit-variant enum passed to `Query::param` is sent as the bare value instead of a quoted SQL literal,
+  so server-side `{name:Type}` parameters receive it correctly and `Enum8` parameters parse. ([#520])
 
 [#503]: https://github.com/ClickHouse/clickhouse-rs/pull/503
 [#505]: https://github.com/ClickHouse/clickhouse-rs/pull/505
+[#520]: https://github.com/ClickHouse/clickhouse-rs/pull/520
 
 ## [0.15.3] - 2026-10-07
 
