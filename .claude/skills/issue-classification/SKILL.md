@@ -279,22 +279,26 @@ Boundaries for this repository:
   behavior. Example: a TLS backend that rejects a valid certificate has the area
   Connectivity.
 
-**Native code.** The client has no native TCP protocol: all crates use HTTP. Format: the
-reader and the writer of `FORMAT Native` in the crate `clickhouse`: `src/native/` (`Block`,
-`Column`, `BlockBuilder`, the `Decode` and `Encode` traits), `Query::fetch_native()` with
-`NativeCursor` (`src/cursors/native.rs`), and `Client::insert_native()`
-(`src/insert_native.rs`). The Native code uses the type-name parser of `clickhouse-types`
-(`DataTypeNode`), which the validation of `RowBinaryWithNamesAndTypes` also uses: a defect there
-gets the class format only when it also occurs on the Native path (rule 3 of "Native classes").
-Protocol: the compressed blocks that inserts send with `decompress=1` (`native_framing` in
-`src/compression/mod.rs`, the `compress()` functions of `src/compression/lz4/` and
+**Native code.** The client has no native TCP protocol: all crates use HTTP, so the class
+protocol is only for a request to add the native protocol. Format: the reader and the writer
+of `FORMAT Native` in the crate `clickhouse`: `src/native/` (`Block`, `Column`,
+`BlockBuilder`, the `Decode` and `Encode` traits), `Query::fetch_native()` with `NativeCursor`
+(`src/cursors/native.rs`), and `Client::insert_native()` (`src/insert_native.rs`). The Native
+code uses the type-name parser of `clickhouse-types` (`DataTypeNode`), which the validation of
+`RowBinaryWithNamesAndTypes` also uses: a defect there gets the class format only when it also
+occurs on the Native path (rule 3 of "Native classes").
+
+Not native code: the compressed blocks that inserts send with `decompress=1` (`native_framing`
+in `src/compression/mod.rs`, the `compress()` functions of `src/compression/lz4/` and
 `src/compression/zstd.rs`, and `CompressedData` with `send_compressed()` in
-`src/insert_formatted.rs`). Inserts send such blocks by default, because `lz4` is a default
-feature (`insert_native()` sends no compressed blocks). Not native code: `RowBinary` and `RowBinaryWithNamesAndTypes` (`src/rowbinary/`), the
+`src/insert_formatted.rs`; inserts send such blocks by default, because `lz4` is a default
+feature). They use the framing of the native protocol, but over HTTP they wrap the body of
+every format. A defect in this code gets no native class. The compression examples with
+`native: protocol` above are about the native protocol: they do not apply to this repository.
+Also not native code: `RowBinary` and `RowBinaryWithNamesAndTypes` (`src/rowbinary/`), the
 conversion to Rust types (`serde`, `#[derive(Row)]`), `clickhouse-ext-arrow` (`ArrowStream`),
 the decoders of compressed responses (`Accept-Encoding: lz4` or `zstd`; the LZ4 frame format of
-`Lz4HttpDecoder`), the parameter values as text, the connection pool, and TLS. A request to add
-the native TCP protocol gets the class protocol.
+`Lz4HttpDecoder`), the parameter values as text, the connection pool, and TLS.
 
 **The label `native-protocol`.** In this repository, the label has an older meaning that the
 maintainers keep (for example on #74). Automated triage does not add or remove it: the class
