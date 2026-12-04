@@ -393,6 +393,14 @@ impl Client {
     /// this setting applies to Zstandard compression as well. This setting defaults to `3`
     /// at the time of writing.
     ///
+    /// With `Lz4`, the server also uses this level. In the measurements in [issue #490]
+    /// (server 26.4), level 2 and above selected the slower LZ4HC modes. Large `SELECT` queries
+    /// with the default level were about two times slower than with level 1.
+    /// Level 1 gave faster responses but larger bodies.
+    /// If speed is more important than size, set the level to `1`, for example with
+    /// `Client::default().with_setting("http_zlib_compression_level", "1")`.
+    /// A user with `readonly = 1` cannot change this setting.
+    ///
     /// You may override either of these settings using [`Client::with_setting()`].
     /// However, beware when doing this with [`readonly`] enabled, as the server will return
     /// an error if attempting to override these settings _unless_ they already match
@@ -404,6 +412,7 @@ impl Client {
     /// [`enable_http_compression`]: https://clickhouse.com/docs/reference/settings/session-settings/enable#enable_http_compression
     /// [`http_zlib_compression_level`]: https://clickhouse.com/docs/reference/settings/session-settings/http#http_zlib_compression_level
     /// [`readonly`]: https://clickhouse.com/docs/concepts/features/configuration/settings/permissions-for-queries#readonly
+    /// [issue #490]: https://github.com/ClickHouse/clickhouse-rs/issues/490
     ///
     /// # Examples
     /// ```
