@@ -1,6 +1,4 @@
 use crate::error::{Error, Result};
-use crate::types::bf16;
-use crate::types::int256;
 use crate::{Row, row::RowKind, row_metadata::RowMetadata};
 use clickhouse_types::data_types::{Column, DataTypeNode, DecimalType, EnumType};
 use std::collections::HashMap;
@@ -634,13 +632,9 @@ fn validate_impl<'serde, 'caller, R: Row>(
         SerdeType::Bytes(_) | SerdeType::ByteBuf(_) if data_type == &DataTypeNode::String => {
             Ok(None)
         }
-        // Serde's data model doesn't have `(u)int256` so instead we just try to deserialize `[u8; 32]`
-        SerdeType::Bytes(int256::BYTE_LEN)
-            if data_type == &DataTypeNode::Int256 || data_type == &DataTypeNode::UInt256 =>
-        {
-            Ok(None)
-        }
-        SerdeType::Bytes(bf16::BYTE_LEN) if data_type == &DataTypeNode::BFloat16 => Ok(None),
+        SerdeType::I256 if data_type == &DataTypeNode::Int256 => Ok(None),
+        SerdeType::U256 if data_type == &DataTypeNode::UInt256 => Ok(None),
+        SerdeType::BF16 if data_type == &DataTypeNode::BFloat16 => Ok(None),
         SerdeType::Option => match data_type {
             DataTypeNode::Nullable(inner_type) => Ok(Some(InnerDataTypeValidator {
                 root,
@@ -809,13 +803,16 @@ pub(crate) enum SerdeType {
     I32,
     I64,
     I128,
+    I256,
     U8,
     U16,
     U32,
     U64,
     U128,
+    U256,
     F32,
     F64,
+    BF16,
     Str,
     String,
     Option,
@@ -844,13 +841,16 @@ impl Display for SerdeType {
             SerdeType::I32 => write!(f, "i32"),
             SerdeType::I64 => write!(f, "i64"),
             SerdeType::I128 => write!(f, "i128"),
+            SerdeType::I256 => write!(f, "Int256"),
             SerdeType::U8 => write!(f, "u8"),
             SerdeType::U16 => write!(f, "u16"),
             SerdeType::U32 => write!(f, "u32"),
             SerdeType::U64 => write!(f, "u64"),
             SerdeType::U128 => write!(f, "u128"),
+            SerdeType::U256 => write!(f, "UInt256"),
             SerdeType::F32 => write!(f, "f32"),
             SerdeType::F64 => write!(f, "f64"),
+            SerdeType::BF16 => write!(f, "BFloat16"),
             SerdeType::Str => write!(f, "&str"),
             SerdeType::String => write!(f, "String"),
             SerdeType::Bytes(len) => write!(f, "&[u8; {len}]"),
