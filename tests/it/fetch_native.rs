@@ -1,5 +1,5 @@
 use crate::get_client;
-use clickhouse::native::{Column, decode::Decode};
+use clickhouse::native::{Block, Column, decode::Decode};
 use std::collections::{BTreeMap, HashMap};
 use std::fmt::Debug;
 
@@ -58,15 +58,21 @@ async fn mixed_types(num_rows: u64) {
         .fetch_native()
         .unwrap();
 
-    let Some(block) = cursor.next().await.unwrap() else {
-        assert_eq!(
-            num_rows, 0,
-            "num_rows is nonzero but cursor returned no blocks"
-        );
-        return;
-    };
+    // The server can send the result in more than one block.
+    let mut rows_read = 0;
 
-    assert_eq!(block.num_rows() as u64, num_rows);
+    while let Some(block) = cursor.next().await.unwrap() {
+        check_mixed_types_block(&block, rows_read);
+        rows_read += block.num_rows() as u64;
+    }
+
+    assert_eq!(rows_read, num_rows, "the blocks do not hold all the rows");
+}
+
+/// Checks one block of the `mixed_types()` result. The block starts at row `first_row`.
+fn check_mixed_types_block(block: &Block, first_row: u64) {
+    let num_rows = block.num_rows() as u64;
+    let rows = first_row..first_row + num_rows;
 
     assert_eq!(block.columns().len(), 14);
 
@@ -79,7 +85,7 @@ async fn mixed_types(num_rows: u64) {
         (num_rows as usize, Some(num_rows as usize))
     );
 
-    for (number, row) in number_iter.by_ref().zip(0u64..num_rows) {
+    for (number, row) in number_iter.by_ref().zip(rows.clone()) {
         assert_eq!(number.unwrap(), row);
     }
 
@@ -92,7 +98,7 @@ async fn mixed_types(num_rows: u64) {
         (num_rows as usize, Some(num_rows as usize))
     );
 
-    for (text, row) in text_iter.by_ref().zip(0u64..num_rows) {
+    for (text, row) in text_iter.by_ref().zip(rows.clone()) {
         let text = text.unwrap();
 
         assert_eq!(text.len() as u64, row);
@@ -113,7 +119,7 @@ async fn mixed_types(num_rows: u64) {
         (num_rows as usize, Some(num_rows as usize))
     );
 
-    for (opt_number, row) in nullable_number_iter.by_ref().zip(0u64..num_rows) {
+    for (opt_number, row) in nullable_number_iter.by_ref().zip(rows.clone()) {
         let opt_number = opt_number.unwrap();
 
         if row % 2 == 0 {
@@ -132,7 +138,7 @@ async fn mixed_types(num_rows: u64) {
         (num_rows as usize, Some(num_rows as usize))
     );
 
-    for (opt_text, row) in nullable_text_iter.by_ref().zip(0u64..num_rows) {
+    for (opt_text, row) in nullable_text_iter.by_ref().zip(rows.clone()) {
         let opt_text = opt_text.unwrap();
 
         if row % 2 != 0 {
@@ -155,7 +161,7 @@ async fn mixed_types(num_rows: u64) {
         (num_rows as usize, Some(num_rows as usize))
     );
 
-    for (tuple, row) in tuple_iter.by_ref().zip(0u64..num_rows) {
+    for (tuple, row) in tuple_iter.by_ref().zip(rows.clone()) {
         let (number, text) = tuple.unwrap();
 
         assert_eq!(number, row);
@@ -177,7 +183,7 @@ async fn mixed_types(num_rows: u64) {
         (num_rows as usize, Some(num_rows as usize))
     );
 
-    for (tuple, row) in nullable_tuple_iter.by_ref().zip(0u64..num_rows) {
+    for (tuple, row) in nullable_tuple_iter.by_ref().zip(rows.clone()) {
         let (opt_number, opt_text) = tuple.unwrap();
 
         if row % 2 == 0 {
@@ -204,7 +210,7 @@ async fn mixed_types(num_rows: u64) {
         (num_rows as usize, Some(num_rows as usize))
     );
 
-    for (number_array, row) in number_array_iter.by_ref().zip(0u64..num_rows) {
+    for (number_array, row) in number_array_iter.by_ref().zip(rows.clone()) {
         let number_array = number_array.unwrap();
 
         assert_eq!(number_array.len() as u64, row);
@@ -224,7 +230,7 @@ async fn mixed_types(num_rows: u64) {
         (num_rows as usize, Some(num_rows as usize))
     );
 
-    for (text_array, row) in text_array_iter.by_ref().zip(0u64..num_rows) {
+    for (text_array, row) in text_array_iter.by_ref().zip(rows.clone()) {
         let text_array = text_array.unwrap();
 
         assert_eq!(text_array.len() as u64, row);
@@ -245,7 +251,7 @@ async fn mixed_types(num_rows: u64) {
         (num_rows as usize, Some(num_rows as usize))
     );
 
-    for (map, row) in map_iter.by_ref().zip(0u64..num_rows) {
+    for (map, row) in map_iter.by_ref().zip(rows.clone()) {
         let map = map.unwrap();
 
         assert_eq!(map.len() as u64, row);
@@ -265,7 +271,7 @@ async fn mixed_types(num_rows: u64) {
         (num_rows as usize, Some(num_rows as usize))
     );
 
-    for (text, row) in lc_text_iter.by_ref().zip(0u64..num_rows) {
+    for (text, row) in lc_text_iter.by_ref().zip(rows.clone()) {
         let text = text.unwrap();
 
         assert_eq!(text.len() as u64, row);
@@ -287,7 +293,7 @@ async fn mixed_types(num_rows: u64) {
         (num_rows as usize, Some(num_rows as usize))
     );
 
-    for (opt_text, row) in lc_nullable_text_iter.by_ref().zip(0u64..num_rows) {
+    for (opt_text, row) in lc_nullable_text_iter.by_ref().zip(rows.clone()) {
         let opt_text = opt_text.unwrap();
 
         if row % 2 != 0 {
@@ -305,7 +311,7 @@ async fn mixed_types(num_rows: u64) {
 
     let mut simple_agg_number_iter = block["simple_aggregate_number"].iter::<u64>().unwrap();
 
-    for (number, row) in simple_agg_number_iter.by_ref().zip(0u64..num_rows) {
+    for (number, row) in simple_agg_number_iter.by_ref().zip(rows.clone()) {
         let number = number.unwrap();
 
         assert_eq!(number, row);
@@ -315,7 +321,7 @@ async fn mixed_types(num_rows: u64) {
 
     let mut simple_agg_text_iter = block["simple_aggregate_text"].iter::<String>().unwrap();
 
-    for (text, row) in simple_agg_text_iter.by_ref().zip(0u64..num_rows) {
+    for (text, row) in simple_agg_text_iter.by_ref().zip(rows.clone()) {
         let text = text.unwrap();
 
         assert_eq!(text.len() as u64, row);
