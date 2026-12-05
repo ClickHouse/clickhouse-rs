@@ -236,6 +236,7 @@ async fn example(client: clickhouse::Client) -> clickhouse::error::Result<()> {
 * `uuid` — adds `serde::uuid` to work with [uuid](https://docs.rs/uuid) crate.
 * `time` — adds `serde::time` to work with [time](https://docs.rs/time) crate.
 * `chrono` — adds `serde::chrono` to work with [chrono](https://docs.rs/chrono) crate.
+* `jiff` — adds `serde::jiff` to work with [jiff](https://docs.rs/jiff) crate.
 * `opentelemetry` — [propagate OpenTelemetry context][otel-context] to [ClickHouse server][otel-in-ch].
 
 [otel-context]: https://opentelemetry.io/docs/concepts/context-propagation/
@@ -371,6 +372,7 @@ Usage of all mentioned data types are covered in the following examples:
 * `Date` maps to/from `u16` or a newtype around it and represents a number of days elapsed since `1970-01-01`. The following external types are supported: 
     * [`time::Date`](https://docs.rs/time/latest/time/struct.Date.html) is supported by using `serde::time::date`, requiring the `time` feature. 
     * [`chrono::NaiveDate`](https://docs.rs/chrono/latest/chrono/struct.NaiveDate.html) is supported by using `serde::chrono::date`, requiring the `chrono` feature. 
+    * [`jiff::civil::Date`](https://docs.rs/jiff/latest/jiff/civil/struct.Date.html) is supported by using `serde::jiff::date`, requiring the `jiff` feature.
     <details>
     <summary>Example</summary>
 
@@ -388,6 +390,9 @@ Usage of all mentioned data types are covered in the following examples:
         // if you prefer using chrono:
         #[serde(with = "clickhouse::serde::chrono::date")]
         date_chrono: NaiveDate,
+        // if you prefer using jiff:
+        #[serde(with = "clickhouse::serde::jiff::date")]
+        date_jiff: jiff::civil::Date,
     }
 
     ```
@@ -395,6 +400,7 @@ Usage of all mentioned data types are covered in the following examples:
 * `Date32` maps to/from `i32` or a newtype around it and represents a number of days elapsed since `1970-01-01`. The following external types are supported: 
     * [`time::Date`](https://docs.rs/time/latest/time/struct.Date.html) is supported by using `serde::time::date32`, requiring the `time` feature. 
     * [`chrono::NaiveDate`](https://docs.rs/chrono/latest/chrono/struct.NaiveDate.html) is supported by using `serde::chrono::date32`, requiring the `chrono` feature. 
+    * [`jiff::civil::Date`](https://docs.rs/jiff/latest/jiff/civil/struct.Date.html) is supported by using `serde::jiff::date32`, requiring the `jiff` feature.
     <details>
     <summary>Example</summary>
 
@@ -412,7 +418,9 @@ Usage of all mentioned data types are covered in the following examples:
         // if you prefer using chrono:
         #[serde(with = "clickhouse::serde::chrono::date32")]
         date_chrono: NaiveDate,
-
+        // if you prefer using jiff:
+        #[serde(with = "clickhouse::serde::jiff::date32")]
+        date_jiff: jiff::civil::Date,
     }
 
     ```
@@ -420,6 +428,7 @@ Usage of all mentioned data types are covered in the following examples:
 * `DateTime` maps to/from `u32` or a newtype around it and represents a number of seconds elapsed since UNIX epoch. The following external types are supported:
     * [`time::OffsetDateTime`](https://docs.rs/time/latest/time/struct.OffsetDateTime.html) is supported by using `serde::time::datetime`, requiring the `time` feature. 
     * [`chrono::DateTime<Utc>`](https://docs.rs/chrono/latest/chrono/struct.DateTime.html) is supported by using `serde::chrono::datetime`, requiring the `chrono` feature. 
+    * [`jiff::Timestamp`](https://docs.rs/jiff/latest/jiff/struct.Timestamp.html) is supported by using `serde::jiff::datetime`, requiring the `jiff` feature.
     <details>
     <summary>Example</summary>
 
@@ -436,12 +445,16 @@ Usage of all mentioned data types are covered in the following examples:
         // if you prefer using chrono:
         #[serde(with = "clickhouse::serde::chrono::datetime")]
         dt_chrono: DateTime<Utc>,        
+        // if you prefer using jiff:
+        #[serde(with = "clickhouse::serde::jiff::datetime")]
+        dt_jiff: jiff::Timestamp,
     }
     ```
     </details>
 * `DateTime64(_)` maps to/from `i64` or a newtype around it and represents a time elapsed since UNIX epoch. The following external types are supported:
     * [`time::OffsetDateTime`](https://docs.rs/time/latest/time/struct.OffsetDateTime.html) is supported by using `serde::time::datetime64::*`, requiring the `time` feature. 
     * [`chrono::DateTime<Utc>`](https://docs.rs/chrono/latest/chrono/struct.DateTime.html) is supported by using `serde::chrono::datetime64::*`, requiring the `chrono` feature. 
+    * [`jiff::Timestamp`](https://docs.rs/jiff/latest/jiff/struct.Timestamp.html) is supported by using `serde::jiff::datetime64::*`, requiring the `jiff` feature.
     <details>
     <summary>Example</summary>
 
@@ -471,6 +484,15 @@ Usage of all mentioned data types are covered in the following examples:
         dt64us_chrono: DateTime<Utc>, // `DateTime64(6)`
         #[serde(with = "clickhouse::serde::chrono::datetime64::nanos")]
         dt64ns_chrono: DateTime<Utc>, // `DateTime64(9)`
+        // if you prefer using jiff:
+        #[serde(with = "clickhouse::serde::jiff::datetime64::secs")]
+        dt64s_jiff: jiff::Timestamp,  // `DateTime64(0)`
+        #[serde(with = "clickhouse::serde::jiff::datetime64::millis")]
+        dt64ms_jiff: jiff::Timestamp, // `DateTime64(3)`
+        #[serde(with = "clickhouse::serde::jiff::datetime64::micros")]
+        dt64us_jiff: jiff::Timestamp, // `DateTime64(6)`
+        #[serde(with = "clickhouse::serde::jiff::datetime64::nanos")]
+        dt64ns_jiff: jiff::Timestamp, // `DateTime64(9)`
     }
 
 
@@ -479,6 +501,7 @@ Usage of all mentioned data types are covered in the following examples:
 * `Time` maps to/from i32 or a newtype around it. The Time data type is used to store a time value independent of any calendar date. It is ideal for representing daily schedules, event times, or any situation where only the time component (hours, minutes, seconds) is important.
     * [`time:Duration`](https://docs.rs/time/latest/time/struct.Duration.html) is is supported by using `serde::time::*`, requiring the `time` feature.
     * [`chrono::Duration`](https://docs.rs/chrono/latest/chrono/type.Duration.html) is supported by using `serde::chrono::*`, which is an alias to `TimeDelta`, requiring the `chrono` feature
+    * [`jiff::SignedDuration`](https://docs.rs/jiff/latest/jiff/struct.SignedDuration.html) is supported by using `serde::jiff::time`, requiring the `jiff` feature.
     <details>
     <summary>Example</summary>
 
@@ -491,6 +514,11 @@ Usage of all mentioned data types are covered in the following examples:
         t0: chrono::Duration,
         #[serde(with = "clickhouse::serde::chrono::time64::secs::option")]
         t0_opt: Option<chrono::Duration>,
+        // if you prefer using jiff:
+        #[serde(with = "clickhouse::serde::jiff::time")]
+        t_jiff: jiff::SignedDuration,
+        #[serde(with = "clickhouse::serde::jiff::time::option")]
+        t_jiff_opt: Option<jiff::SignedDuration>,
     }
 
     ```
@@ -498,6 +526,7 @@ Usage of all mentioned data types are covered in the following examples:
 * `Time64(_)` maps to/from i64 or a newtype around it. The Time data type is used to store a time value independent of any calendar date. It is ideal for representing daily schedules, event times, or any situation where only the time component (hours, minutes, seconds) is important.
     * [`time:Duration`](https://docs.rs/time/latest/time/struct.Duration.html) is is supported by using `serde::time::*`, requiring the `time` feature.
     * [`chrono::Duration`](https://docs.rs/chrono/latest/chrono/type.Duration.html) is supported by using `serde::chrono::*`, requiring the `chrono` feature
+    * [`jiff::SignedDuration`](https://docs.rs/jiff/latest/jiff/struct.SignedDuration.html) is supported by using `serde::jiff::time64::*`, requiring the `jiff` feature.
     <details>
     <summary>Example</summary>
 
@@ -506,13 +535,16 @@ Usage of all mentioned data types are covered in the following examples:
     struct MyRow {
         #[serde(with = "clickhouse::serde::time::time")]
         t0: Time,
+        // if you prefer using jiff:
+        #[serde(with = "clickhouse::serde::jiff::time64::nanos")]
+        t64ns_jiff: jiff::SignedDuration, // `Time64(9)`
     }
 
     ```
     </details>
 * `Tuple(A, B, ...)` maps to/from `(A, B, ...)` or a newtype around it.
 * `Array(_)` maps to/from any slice, e.g. `Vec<_>`, `&[_]`, and `UUID` (using `serde::uuid_vec`). Newtypes are also supported.
-  For `clickhouse::serde::{chrono,time}::*` helpers (e.g. `Date32` or `DateTime64(_)`) add `::vec` to map `Array(_)` to/from `Vec<_>`,
+  For `clickhouse::serde::{chrono,jiff,time}::*` helpers (e.g. `Date32` or `DateTime64(_)`) add `::vec` to map `Array(_)` to/from `Vec<_>`,
   or `::vec::option` to map `Array(Nullable(_))` to/from `Vec<Option<_>>`.
     <details>
     <summary>Example</summary>
