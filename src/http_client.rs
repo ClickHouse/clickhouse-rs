@@ -66,7 +66,9 @@ pub(crate) fn default() -> impl HttpClient {
 
 /// The default client, but with a user-provided rustls config.
 #[cfg(any(feature = "rustls-tls-aws-lc", feature = "rustls-tls-ring"))]
-pub(crate) fn with_rustls_config(config: rustls::ClientConfig) -> impl HttpClient {
+pub(crate) fn with_rustls_config(mut config: rustls::ClientConfig) -> impl HttpClient {
+    // hyper-rustls panics on a config with ALPN protocols. The client is HTTP/1.1 only and sends none.
+    config.alpn_protocols.clear();
     let builder = hyper_rustls::HttpsConnectorBuilder::new().with_tls_config(config);
     build(wrap_hyper_rustls_connector(builder, http_connector()))
 }
@@ -219,6 +221,25 @@ mod tests {
             .unwrap()
             .with_root_certificates(roots)
             .with_no_client_auth();
+
+        let response = with_rustls_config(config).request(get(port)).await.unwrap();
+        assert_eq!(response.status(), 200);
+    }
+
+    #[tokio::test]
+    async fn rustls_config_with_alpn_protocols() {
+        let port = spawn_server();
+
+        let mut roots = rustls::RootCertStore::empty();
+        roots
+            .add(CertificateDer::from_pem_slice(CA).unwrap())
+            .unwrap();
+        let mut config = rustls::ClientConfig::builder_with_provider(provider())
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
 
         let response = with_rustls_config(config).request(get(port)).await.unwrap();
         assert_eq!(response.status(), 200);

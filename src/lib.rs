@@ -216,6 +216,8 @@ impl Client {
     ///
     /// Everything else is set up like in [`Client::default()`].
     /// The `rustls-tls-webpki-roots` and `rustls-tls-native-roots` features are not needed for this.
+    ///
+    /// The client uses HTTP/1.1 only. It ignores the ALPN protocols set in the config.
     #[cfg(any(feature = "rustls-tls-aws-lc", feature = "rustls-tls-ring"))]
     #[cfg_attr(
         docsrs,
