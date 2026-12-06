@@ -2,9 +2,9 @@
 //! query.
 
 use crate::split::{
-    heredoc_end, is_space, is_word_byte, leading_keyword, skip_block_comment, skip_line_comment,
-    skip_quoted, skip_unicode_quoted, skip_whitespace_and_comments, starts_line_comment,
-    starts_unicode_quote, unicode_unquoted, utf8_space_len,
+    heredoc_end, is_one_of, is_space, is_word_byte, leading_keyword, skip_block_comment,
+    skip_line_comment, skip_quoted, skip_unicode_quoted, skip_whitespace_and_comments,
+    starts_line_comment, starts_unicode_quote, unicode_unquoted, utf8_space_len,
 };
 
 /// How the shim writes a result set.
@@ -257,10 +257,6 @@ fn find_format_clause(sql: &str) -> Option<(usize, usize, String)> {
     None
 }
 
-fn is_one_of(list: &[&str], word: &str) -> bool {
-    list.iter().any(|k| k.eq_ignore_ascii_case(word))
-}
-
 /// Where a word of `find_format_clause` comes.
 struct WordContext<'a> {
     /// The word is the first token of the statement.
@@ -349,7 +345,7 @@ const SET_OPERATORS: &[&str] = &["UNION", "EXCEPT", "INTERSECT"];
 /// word shows that `format` is an identifier: a column
 /// (`SELECT format res`), a table (`FROM format t`) or a sort key
 /// (`ORDER BY format DESC`). For an input-only format (`FORMAT
-/// JSONAsString`) the server gives the error of clickhouse-client. Format
+/// JSONAsString`) the server gives FORMAT_IS_NOT_SUITABLE_FOR_OUTPUT. Format
 /// names are case-insensitive.
 pub(crate) fn is_format_name(word: &str) -> bool {
     crate::formats::FORMAT_NAMES

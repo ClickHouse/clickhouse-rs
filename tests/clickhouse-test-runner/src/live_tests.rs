@@ -575,6 +575,18 @@ fn statement_forms() {
             0,
         ),
         (
+            "INSERT INTO `t` FORMAT CSV\n1\n2\n\nINSERT INTO t -- rows.\nFORMAT CSV\n3\n\n\
+             SELECT count() FROM t;",
+            "3\n",
+            0,
+        ),
+        (
+            "CREATE TEMPORARY TABLE s (select UInt8);\nINSERT INTO s (select) FORMAT CSV\n1\n2\n\n\
+             SELECT count() FROM s;",
+            "2\n",
+            0,
+        ),
+        (
             "INSERT INTO t FORMAT values (1);\nSELECT 7;\n\nSELECT 8;\nSELECT count() FROM t;",
             "8\n1\n",
             0,
@@ -777,8 +789,6 @@ impl Drop for OwnTable {
     }
 }
 
-/// After `SET dialect`, every statement runs as a query, without its
-/// trailing semicolon.
 /// `formats.rs` lists the output formats of the pinned server. On a server
 /// of another version (a trial run) the list can differ, so the test checks
 /// only the pinned version.
@@ -812,6 +822,8 @@ fn format_names_match_server() {
     );
 }
 
+/// After `SET dialect`, every statement runs as a query, without its
+/// trailing semicolon.
 #[test]
 fn other_dialect() {
     if !live() {

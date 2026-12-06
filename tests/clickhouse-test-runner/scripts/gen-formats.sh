@@ -4,7 +4,7 @@
 # the output-format clause of a query only when <word> is one of these names;
 # otherwise `format` is an identifier (a column, an alias or a table named
 # `format`), and the query goes to the server as it is (for an input-only
-# format such as JSONAsString, the server gives the error of clickhouse-client,
+# format such as JSONAsString, the server gives
 # FORMAT_IS_NOT_SUITABLE_FOR_OUTPUT). It needs only bash, curl, tr, sort and
 # sed (no Rust toolchain); the output is already in rustfmt style.
 #
