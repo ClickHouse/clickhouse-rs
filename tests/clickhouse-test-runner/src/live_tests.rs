@@ -239,8 +239,14 @@ fn output_formats() {
         // Text in Unicode quotes: no FORMAT clause and no end of statement.
         ("SELECT ‘FORMAT TSV;’", "FORMAT TSV;\n"),
         ("SELECT length(‘a;b’); SELECT 2", "3\n2\n"),
-        // `select` and `from` where an operand starts are names.
+        // `select` and `from` where an operand starts are names; SELECT after
+        // the DISTINCT of a set operator or after `|>` starts a query.
         ("SELECT 1 AS select, select FORMAT TSV", "1\t1\n"),
+        (
+            "WITH 2 AS format SELECT 2 INTERSECT DISTINCT SELECT format TSV",
+            "2\n",
+        ),
+        ("FROM (SELECT 1 AS format) |> SELECT format TSV", "1\n"),
         ("WITH 1 AS select SELECT select FORMAT TSV", "1\n"),
         ("SELECT 1 AS from FORMAT TSV", "1\n"),
         ("WITH 1 AS from SELECT from FORMAT TSV", "1\n"),
@@ -482,6 +488,7 @@ fn errors() {
         ),
         ("EXISTS FROM format t", 73),
         ("SELECT 1 FORMAT NoSuchFormat", 73),
+        ("SELECT 1 FORMAT JSONAsString", 399 % 256),
         ("SET implicit_select = 1; 1 + 2 FORMAT TSVWithNames", 62),
     ];
     for (query, want) in cases {
@@ -543,11 +550,13 @@ fn statement_forms() {
     );
     assert_eq!((got.as_str(), code), ("41\n414220\n", 0), "{err}");
 
-    // Where the INSERT data ends, as clickhouse-client 26.10: an INSERT ...
-    // SELECT without `input` ends at `;`; the empty line is looked for after
-    // one line end (here the data `\nSELECT 3;` is not CSV: 117); the data of
-    // the last INSERT goes to the end of the text; a table named `format`
-    // with VALUES and no data: 108.
+    // Where the INSERT data ends, as clickhouse-client 26.10: an INSERT of a
+    // query (SELECT, a query in parentheses, FROM-first) without `input` ends
+    // at `;`; the empty line is looked for after one line end (here the data
+    // `\nSELECT 3;` is not CSV: 117); the data of `FORMAT values` (not
+    // `Values`) ends at an empty line; the data of the last INSERT goes to
+    // the end of the text; a table named `format` with VALUES and no data:
+    // 108.
     let cases = [
         (
             "INSERT INTO t SELECT 1 FROM numbers(1) FORMAT CSV ;\nSELECT 7;",
@@ -555,6 +564,21 @@ fn statement_forms() {
             0,
         ),
         ("INSERT INTO t FORMAT CSV\n\nSELECT 3;", "", 117),
+        (
+            "INSERT INTO t (SELECT 1) FORMAT CSV ;\nSELECT 7;\nSELECT count() FROM t;",
+            "7\n1\n",
+            0,
+        ),
+        (
+            "INSERT INTO t FROM numbers(1) FORMAT CSV ;\nSELECT 7;\nSELECT count() FROM t;",
+            "7\n1\n",
+            0,
+        ),
+        (
+            "INSERT INTO t FORMAT values (1);\nSELECT 7;\n\nSELECT 8;\nSELECT count() FROM t;",
+            "8\n1\n",
+            0,
+        ),
         ("INSERT INTO t FORMAT Values\n\n", "", 0),
         ("INSERT INTO t FORMAT Values /* c */\n", "", 0),
         (
@@ -755,6 +779,39 @@ impl Drop for OwnTable {
 
 /// After `SET dialect`, every statement runs as a query, without its
 /// trailing semicolon.
+/// `formats.rs` lists the output formats of the pinned server. On a server
+/// of another version (a trial run) the list can differ, so the test checks
+/// only the pinned version.
+#[test]
+fn format_names_match_server() {
+    if !live() {
+        return;
+    }
+    let pinned = include_str!("../clickhouse-version")
+        .lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty() && !l.starts_with('#'))
+        .unwrap();
+    let version = String::from_utf8(server_tsv("SELECT version()")).unwrap();
+    if version.trim() != pinned {
+        eprintln!(
+            "skipped: the server is {}, formats.rs is of {pinned}",
+            version.trim()
+        );
+        return;
+    }
+    let names = String::from_utf8(server_tsv(
+        "SELECT DISTINCT lower(name) AS n FROM system.formats WHERE is_output ORDER BY n",
+    ))
+    .unwrap();
+    let names: Vec<&str> = names.lines().collect();
+    assert_eq!(
+        names,
+        crate::formats::FORMAT_NAMES,
+        "run scripts/gen-formats.sh"
+    );
+}
+
 #[test]
 fn other_dialect() {
     if !live() {

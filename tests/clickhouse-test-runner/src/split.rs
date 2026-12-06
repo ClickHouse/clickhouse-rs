@@ -258,6 +258,15 @@ fn insert_data_start(text: &str, start: usize, format_end: usize) -> Option<usiz
     if leading_keyword(&text[start..format_end]) != "INSERT" {
         return None;
     }
+    // A table named `format` (`INSERT INTO format VALUES (1)`).
+    let words = top_level_words(&text[start..format_end]);
+    if words
+        .last()
+        .is_some_and(|w| w.eq_ignore_ascii_case("FORMAT"))
+        && is_table_name(&text[start..format_end], &words, words.len() - 1)
+    {
+        return None;
+    }
     let mut i = format_end;
     if i >= b.len() || !matches!(b[i], b' ' | b'\t' | b'\n' | b'\r') {
         return None;
@@ -270,7 +279,10 @@ fn insert_data_start(text: &str, start: usize, format_end: usize) -> Option<usiz
         j += 1;
     }
     let word = &text[i..j];
-    if j == i || word.eq_ignore_ascii_case("Values") || is_clause_keyword(word) {
+    // clickhouse-client compares the name `Values` with case
+    // (`ClientBase::analyzeMultiQueryText`): the data of `FORMAT values`
+    // ends at an empty line, as for the other formats.
+    if j == i || word == "Values" || is_clause_keyword(word) {
         return None;
     }
     // A `;` just after the format name is the end of the statement: the
@@ -291,11 +303,7 @@ fn insert_data_start(text: &str, start: usize, format_end: usize) -> Option<usiz
     // `input` (`ParserInsertQuery`); otherwise its FORMAT clause is the
     // SELECT's, and the statement ends at `;` (`INSERT INTO t SELECT 1 FORMAT
     // CSV ;`).
-    if top_level_words(head)
-        .iter()
-        .any(|w| w.eq_ignore_ascii_case("SELECT"))
-        && !calls_input(head)
-    {
+    if insert_select(head) && !calls_input(head) {
         return None;
     }
     Some(j)
@@ -315,6 +323,56 @@ fn parser_data_start(b: &[u8], mut i: usize) -> usize {
         i += 1;
     }
     i
+}
+
+/// Tells whether the INSERT `head` inserts the result of a query: a
+/// top-level SELECT (`INSERT INTO t SELECT ...`, also after WITH), a query in
+/// parentheses (`INSERT INTO t (SELECT 1)`), or a FROM-first query (`INSERT
+/// INTO t FROM s`; not `FROM INFILE`).
+fn insert_select(head: &str) -> bool {
+    let words = top_level_words(head);
+    if words.iter().any(|w| w.eq_ignore_ascii_case("SELECT"))
+        || words
+            .windows(2)
+            .any(|w| w[0].eq_ignore_ascii_case("FROM") && !w[1].eq_ignore_ascii_case("INFILE"))
+    {
+        return true;
+    }
+    // A top-level `(` followed by SELECT or WITH.
+    let b = head.as_bytes();
+    let mut depth = 0i32;
+    let mut i = 0;
+    while i < b.len() {
+        let c = b[i];
+        match c {
+            b'\'' | b'"' | b'`' => i = skip_quoted(b, i),
+            _ if starts_unicode_quote(b, i) => i = skip_unicode_quoted(b, i),
+            _ if starts_line_comment(&b[i..]) => i = skip_line_comment(b, i),
+            _ if b[i..].starts_with(b"/*") => i = skip_block_comment(b, i),
+            b'$' => i = heredoc_end(b, i).unwrap_or(i + 1),
+            b'(' | b'[' => {
+                if depth == 0 && c == b'(' {
+                    let k = skip_whitespace_and_comments(b, i + 1);
+                    let mut m = k;
+                    while m < b.len() && is_word_byte(b[m]) {
+                        m += 1;
+                    }
+                    let word = &head[k..m];
+                    if word.eq_ignore_ascii_case("SELECT") || word.eq_ignore_ascii_case("WITH") {
+                        return true;
+                    }
+                }
+                depth += 1;
+                i += 1;
+            }
+            b')' | b']' => {
+                depth -= 1;
+                i += 1;
+            }
+            _ => i += 1,
+        }
+    }
+    false
 }
 
 /// Tells whether `sql` calls the table function `input` (at any depth), with
@@ -409,7 +467,7 @@ fn is_table_name(sql: &str, words: &[&str], k: usize) -> bool {
     }
     // `words[k]` is a slice of `sql`.
     let start = words[k].as_ptr() as usize - sql.as_ptr() as usize;
-    k == name + 1 && sql[..start].ends_with('.')
+    k == name + 1 && sql[..start].trim_end().ends_with('.')
 }
 
 /// Tells whether a FORMAT that follows `head` can be the FORMAT clause of an
@@ -964,6 +1022,21 @@ mod tests {
                 ],
             ),
             (
+                "insert of a query in parentheses takes no data",
+                "INSERT INTO t (SELECT 1) FORMAT CSV ;\nSELECT 7;",
+                &["INSERT INTO t (SELECT 1) FORMAT CSV ;", "SELECT 7;"],
+            ),
+            (
+                "insert of a from-first query takes no data",
+                "INSERT INTO t FROM numbers(1) FORMAT CSV ;\nSELECT 7;",
+                &["INSERT INTO t FROM numbers(1) FORMAT CSV ;", "SELECT 7;"],
+            ),
+            (
+                "format values in lower case ends at an empty line",
+                "INSERT INTO t FORMAT values (1);\nSELECT 7;\n\nSELECT 8;",
+                &["INSERT INTO t FORMAT values (1);\nSELECT 7;", "SELECT 8;"],
+            ),
+            (
                 "the data of a last insert goes to the end of the text",
                 "SELECT 1;\nINSERT INTO t FORMAT Values /* c */\n",
                 &["SELECT 1;", "INSERT INTO t FORMAT Values /* c */\n"],
@@ -1046,6 +1119,7 @@ mod tests {
             ),
             ("INSERT INTO TABLE format VALUES -- c", &[true]),
             ("INSERT INTO db.format VALUES -- c", &[true]),
+            ("INSERT INTO db . format VALUES -- c", &[true]),
             ("INSERT INTO format (x) VALUES -- c", &[true]),
             ("INSERT INTO table FORMAT Values -- c", &[true]),
             // An INSERT ... SELECT without `input` takes no data.

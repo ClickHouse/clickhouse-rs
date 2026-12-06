@@ -127,8 +127,12 @@ fn find_format_clause(sql: &str) -> Option<(usize, usize, String)> {
     // operator, an operand starts, so `format` there is an identifier. A `.`
     // does not change it (`t.x`, the number `2.`).
     let mut after_operand = false;
-    // The word before, when the token before is a word.
+    // The word before, when the token before is a word, and if that word is
+    // the DISTINCT of `UNION DISTINCT` (or EXCEPT, INTERSECT).
     let mut prev_word: Option<&str> = None;
+    let mut prev_set_distinct = false;
+    // The token before is the pipe `|>`.
+    let mut prev_pipe = false;
     // The first token of the statement, and a top-level SELECT or WITH
     // before.
     let first = skip_whitespace_and_comments(b, 0);
@@ -143,10 +147,14 @@ fn find_format_clause(sql: &str) -> Option<(usize, usize, String)> {
             continue;
         }
         let word_before = prev_word.take();
+        let set_distinct = std::mem::take(&mut prev_set_distinct);
+        let after_pipe = std::mem::take(&mut prev_pipe);
         match c {
             _ if is_space(c) => {
                 i += 1;
                 prev_word = word_before;
+                prev_set_distinct = set_distinct;
+                prev_pipe = after_pipe;
             }
             b'\'' | b'"' | b'`' => {
                 i = skip_quoted(b, i);
@@ -160,10 +168,14 @@ fn find_format_clause(sql: &str) -> Option<(usize, usize, String)> {
             _ if starts_line_comment(&b[i..]) => {
                 i = skip_line_comment(b, i);
                 prev_word = word_before;
+                prev_set_distinct = set_distinct;
+                prev_pipe = after_pipe;
             }
             _ if b[i..].starts_with(b"/*") => {
                 i = skip_block_comment(b, i);
                 prev_word = word_before;
+                prev_set_distinct = set_distinct;
+                prev_pipe = after_pipe;
             }
             b'$' => {
                 // A heredoc, or a `$` in a name (`$alias$name$`).
@@ -209,17 +221,27 @@ fn find_format_clause(sql: &str) -> Option<(usize, usize, String)> {
                         first: i == first,
                         after_dot: i > 0 && b[i - 1] == b'.',
                         word_before,
+                        set_distinct,
+                        after_pipe,
                         after_operand,
                         select_before,
                         with_before,
                     },
                 );
+                prev_set_distinct = word.eq_ignore_ascii_case("DISTINCT")
+                    && word_before.is_some_and(|w| is_one_of(SET_OPERATORS, w));
                 select_before |= depth == 0 && word.eq_ignore_ascii_case("SELECT");
                 with_before |= depth == 0 && word.eq_ignore_ascii_case("WITH");
                 prev_word = Some(word);
                 i = j;
             }
             b'.' => i += 1,
+            b'|' if b.get(i + 1) == Some(&b'>') => {
+                // The pipe of the pipe syntax (`FROM t |> SELECT x`).
+                i += 2;
+                after_operand = false;
+                prev_pipe = true;
+            }
             _ if c.is_ascii() => {
                 // `,`, `{` and the operators.
                 i += 1;
@@ -247,6 +269,11 @@ struct WordContext<'a> {
     after_dot: bool,
     /// The word just before, if the token before is a word.
     word_before: Option<&'a str>,
+    /// The word before is the DISTINCT of `UNION DISTINCT`, `EXCEPT
+    /// DISTINCT` or `INTERSECT DISTINCT`.
+    set_distinct: bool,
+    /// The token before is the pipe `|>`.
+    after_pipe: bool,
     /// An operand ends before the word.
     after_operand: bool,
     /// A top-level SELECT comes before the word.
@@ -294,11 +321,13 @@ fn word_ends_operand(word: &str, cx: WordContext<'_>) -> bool {
 
 /// Tells if `word` is the SELECT or the FROM (of a FROM-first query) that
 /// starts a query where an operand cannot end: after EXPLAIN or DESCRIBE
-/// (`EXPLAIN SELECT format x`, `DESC FROM format t`), and after the AS of
-/// `CREATE ... AS SELECT` (`CREATE VIEW v AS FROM format t`). That AS comes
-/// before any top-level SELECT or WITH; after them, a word after AS is an
-/// alias (`SELECT 1 AS from`, `WITH 1 AS select SELECT select`). Where an
-/// operand starts, `select` and `from` are names.
+/// (`EXPLAIN SELECT format x`, `DESC FROM format t`), after the DISTINCT of
+/// a set operator (`UNION DISTINCT SELECT format x`), after the pipe `|>`
+/// (`|> SELECT format x`), and after the AS of `CREATE ... AS SELECT`
+/// (`CREATE VIEW v AS FROM format t`). That AS comes before any top-level
+/// SELECT or WITH; after them, a word after AS is an alias (`SELECT 1 AS
+/// from`, `WITH 1 AS select SELECT select`). Where an operand starts,
+/// `select` and `from` are names.
 fn query_start(word: &str, cx: &WordContext<'_>) -> bool {
     if !word.eq_ignore_ascii_case("SELECT") && !word.eq_ignore_ascii_case("FROM") {
         return false;
@@ -307,14 +336,21 @@ fn query_start(word: &str, cx: &WordContext<'_>) -> bool {
     before("EXPLAIN")
         || before("DESC")
         || before("DESCRIBE")
+        || cx.set_distinct
+        || cx.after_pipe
         || (before("AS") && !cx.select_before && !cx.with_before)
 }
 
-/// Tells if `word` is the name of a format of the pinned server
+/// The set operators, after which `DISTINCT` or `ALL` and a query come.
+const SET_OPERATORS: &[&str] = &["UNION", "EXCEPT", "INTERSECT"];
+
+/// Tells if `word` is the name of an output format of the pinned server
 /// (`formats.rs`, from `system.formats`). After the word FORMAT, any other
 /// word shows that `format` is an identifier: a column
 /// (`SELECT format res`), a table (`FROM format t`) or a sort key
-/// (`ORDER BY format DESC`). Format names are case-insensitive.
+/// (`ORDER BY format DESC`). For an input-only format (`FORMAT
+/// JSONAsString`) the server gives the error of clickhouse-client. Format
+/// names are case-insensitive.
 pub(crate) fn is_format_name(word: &str) -> bool {
     crate::formats::FORMAT_NAMES
         .binary_search(&word.to_ascii_lowercase().as_str())
@@ -780,6 +816,40 @@ mod tests {
                 "TabSeparated",
                 true,
             ),
+            // SELECT after the DISTINCT of a set operator and after the pipe
+            // starts a query.
+            (
+                "WITH 2 AS format SELECT 1 UNION DISTINCT SELECT format TSV",
+                "WITH 2 AS format SELECT 1 UNION DISTINCT SELECT format TSV",
+                "TabSeparated",
+                true,
+            ),
+            (
+                "SELECT 1 INTERSECT DISTINCT SELECT format TSVWithNames",
+                "SELECT 1 INTERSECT DISTINCT SELECT format TSVWithNames",
+                "TabSeparated",
+                true,
+            ),
+            (
+                "FROM (SELECT 1 AS format) |> SELECT format TSV",
+                "FROM (SELECT 1 AS format) |> SELECT format TSV",
+                "TabSeparated",
+                true,
+            ),
+            (
+                "SELECT 1 UNION DISTINCT SELECT 1 FORMAT TSVWithNames",
+                "SELECT 1 UNION DISTINCT SELECT 1 ",
+                "TSVWithNames",
+                true,
+            ),
+            // An input-only format is not an output format name: the server
+            // gives FORMAT_IS_NOT_SUITABLE_FOR_OUTPUT.
+            (
+                "SELECT 1 FORMAT JSONAsString",
+                "SELECT 1 FORMAT JSONAsString",
+                "TabSeparated",
+                true,
+            ),
             // Format names are case-insensitive.
             ("SELECT 1 FORMAT tsv", "SELECT 1 ", "tsv", true),
             (
@@ -812,7 +882,7 @@ mod tests {
         ] {
             assert!(is_format_name(name), "{name}");
         }
-        for word in ["res", "t", "DESC", "SETTINGS", ""] {
+        for word in ["res", "t", "DESC", "SETTINGS", "JSONAsString", "Regexp", ""] {
             assert!(!is_format_name(word), "{word}");
         }
     }
