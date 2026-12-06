@@ -259,9 +259,10 @@ fn word_ends_operand(word: &str, cx: WordContext<'_>) -> bool {
         return true;
     }
     // The first word of a statement is its keyword (`FROM t SELECT x`,
-    // `FROM t`).
+    // `FROM t`). A statement follows `EXPLAIN`, so its keyword is read as a
+    // keyword after an operand (`EXPLAIN FROM t`).
     if cx.first {
-        return false;
+        return word.eq_ignore_ascii_case("EXPLAIN");
     }
     if !is_one_of(OPERAND_KEYWORDS, word) {
         return true;
@@ -294,12 +295,16 @@ fn format_name(sql: &str, j: usize) -> Option<(usize, String)> {
         // A quoted format name: FORMAT `Null`, also with no space before it
         // (FORMAT`Null`).
         let m = skip_quoted(b, k);
-        return unquote_identifier(&sql[k..m]).map(|name| (m, name));
+        return unquote_identifier(&sql[k..m])
+            .filter(|name| !name.is_empty())
+            .map(|name| (m, name));
     }
     if starts_unicode_quote(b, k) {
         // FORMAT “Null”: a name in Unicode quotes.
         let m = skip_unicode_quoted(b, k);
-        return unicode_unquoted(&sql[k..m], true).map(|name| (m, name.to_owned()));
+        return unicode_unquoted(&sql[k..m], true)
+            .filter(|name| !name.is_empty())
+            .map(|name| (m, name.to_owned()));
     }
     let mut m = k;
     while m < b.len() && is_word_byte(b[m]) {
@@ -595,7 +600,26 @@ mod tests {
                 "TSV",
                 true,
             ),
-            // A format name in Unicode quotes.
+            (
+                "EXPLAIN FROM format t",
+                "EXPLAIN FROM format t",
+                "TabSeparated",
+                true,
+            ),
+            // A format name in Unicode quotes; an empty quoted name is not a
+            // format name (the server gives SYNTAX_ERROR).
+            (
+                "SELECT 1 FORMAT “”",
+                "SELECT 1 FORMAT “”",
+                "TabSeparated",
+                true,
+            ),
+            (
+                "SELECT 1 FORMAT ``",
+                "SELECT 1 FORMAT ``",
+                "TabSeparated",
+                true,
+            ),
             (
                 "SELECT 1 FORMAT “TSVWithNames”",
                 "SELECT 1 ",
