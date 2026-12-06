@@ -2,8 +2,9 @@
 //! query.
 
 use crate::split::{
-    heredoc_end, is_clause_keyword, is_word_byte, leading_keyword, skip_block_comment,
+    heredoc_end, is_clause_keyword, is_space, is_word_byte, leading_keyword, skip_block_comment,
     skip_line_comment, skip_quoted, skip_whitespace_and_comments, starts_line_comment,
+    utf8_space_len,
 };
 
 /// How the shim writes a result set.
@@ -65,10 +66,12 @@ impl OutputFormat {
 /// The leading keywords of the statements that return a result set. The shim
 /// runs these with `Query::fetch_native` and the other statements with
 /// `Query::execute`. `KILL QUERY` and `KILL MUTATION` return the matched
-/// queries or mutations. `FROM` starts the FROM-first syntax
-/// (`FROM t SELECT x`) and the pipe syntax (`FROM t |> ...`).
+/// queries or mutations. `BACKUP` and `RESTORE` return the id and the status
+/// of the operation. `FROM` starts the FROM-first syntax (`FROM t SELECT x`)
+/// and the pipe syntax (`FROM t |> ...`).
 const RESULT_KEYWORDS: &[&str] = &[
-    "SELECT", "WITH", "SHOW", "DESC", "DESCRIBE", "EXISTS", "EXPLAIN", "CHECK", "KILL", "FROM",
+    "SELECT", "WITH", "SHOW", "DESC", "DESCRIBE", "EXISTS", "EXPLAIN", "CHECK", "KILL", "BACKUP",
+    "RESTORE", "FROM",
 ];
 
 pub(crate) fn returns_rows(sql: &str) -> bool {
@@ -92,25 +95,61 @@ pub(crate) fn split_output_format(sql: &str) -> (String, OutputFormat) {
     }
 }
 
+/// SQL words after which an operand comes: an expression, a name or a table.
+/// A `format` after such a word is an identifier, as in `SELECT format result`
+/// (the column `format` with the alias `result`), not the FORMAT clause. The
+/// FORMAT clause comes after a complete query, so never after these words.
+/// Words that are often column names (`table`, `offset`) are not here: in
+/// `ORDER BY table FORMAT Vertical` the word ends an operand.
+const OPERAND_KEYWORDS: &[&str] = &[
+    "SELECT", "DISTINCT", "FROM", "JOIN", "WHERE", "PREWHERE", "HAVING", "QUALIFY", "BY", "ON",
+    "USING", "AND", "OR", "NOT", "IN", "LIKE", "ILIKE", "BETWEEN", "AS", "WHEN", "THEN", "ELSE",
+    "CASE", "DIV", "MOD", "REGEXP",
+];
+
 /// Returns the position of a top-level `FORMAT <name>` clause.
 fn find_format_clause(sql: &str) -> Option<(usize, usize, String)> {
     let b = sql.as_bytes();
     let mut depth = 0i32;
+    // Tells if the token before can end an operand (a name, a literal, `)`,
+    // `*`), after which the FORMAT clause can come. After `SELECT`, `,` or an
+    // operator, an operand starts, so `format` there is an identifier. A `.`
+    // does not change it (`t.x`, the number `2.`).
+    let mut after_operand = false;
     let mut i = 0;
     while i < b.len() {
         let c = b[i];
+        let space = utf8_space_len(b, i);
+        if space > 0 {
+            i += space;
+            continue;
+        }
         match c {
-            b'\'' | b'"' | b'`' => i = skip_quoted(b, i),
+            _ if is_space(c) => i += 1,
+            b'\'' | b'"' | b'`' => {
+                i = skip_quoted(b, i);
+                after_operand = true;
+            }
             _ if starts_line_comment(&b[i..]) => i = skip_line_comment(b, i),
             _ if b[i..].starts_with(b"/*") => i = skip_block_comment(b, i),
-            b'$' => i = heredoc_end(b, i).unwrap_or(i + 1),
+            b'$' => {
+                // A heredoc, or a `$` in a name (`$alias$name$`).
+                i = heredoc_end(b, i).unwrap_or(i + 1);
+                after_operand = true;
+            }
             b'(' | b'[' => {
                 depth += 1;
                 i += 1;
+                after_operand = false;
             }
             b')' | b']' => {
                 depth -= 1;
                 i += 1;
+                after_operand = true;
+            }
+            b'}' | b'*' => {
+                i += 1;
+                after_operand = true;
             }
             _ if is_word_byte(c) => {
                 let mut j = i;
@@ -118,6 +157,7 @@ fn find_format_clause(sql: &str) -> Option<(usize, usize, String)> {
                     j += 1;
                 }
                 if depth == 0
+                    && after_operand
                     && b[i..j].eq_ignore_ascii_case(b"FORMAT")
                     && (i == 0 || b[i - 1] != b'.')
                     // `ORDER BY format DESC` ends the query too: a clause
@@ -128,12 +168,30 @@ fn find_format_clause(sql: &str) -> Option<(usize, usize, String)> {
                 {
                     return Some((i, m, name));
                 }
+                // A word after `.` is a name (`db.table`).
+                after_operand = (i > 0 && b[i - 1] == b'.') || !is_operand_keyword(&sql[i..j]);
                 i = j;
             }
-            _ => i += 1,
+            b'.' => i += 1,
+            _ if c.is_ascii() => {
+                // `,`, `{` and the operators.
+                i += 1;
+                after_operand = false;
+            }
+            _ => {
+                // A Unicode quote (`‘a’`, `“a”`) or a letter of a name.
+                i += 1;
+                after_operand = true;
+            }
         }
     }
     None
+}
+
+fn is_operand_keyword(word: &str) -> bool {
+    OPERAND_KEYWORDS
+        .iter()
+        .any(|k| k.eq_ignore_ascii_case(word))
 }
 
 /// Reads the format name after the FORMAT keyword that ends at `j`. Returns
@@ -141,11 +199,12 @@ fn find_format_clause(sql: &str) -> Option<(usize, usize, String)> {
 fn format_name(sql: &str, j: usize) -> Option<(usize, String)> {
     let b = sql.as_bytes();
     let k = skip_whitespace_and_comments(b, j);
-    if k == j || k >= b.len() {
+    if k >= b.len() {
         return None;
     }
     if b[k] == b'`' || b[k] == b'"' {
-        // A quoted format name: FORMAT `Null`.
+        // A quoted format name: FORMAT `Null`, also with no space before it
+        // (FORMAT`Null`).
         let m = skip_quoted(b, k);
         return unquote_identifier(&sql[k..m]).map(|name| (m, name));
     }
@@ -297,6 +356,98 @@ mod tests {
                 "TSV",
                 true,
             ),
+            // `format` where an operand starts is an identifier: the column
+            // `format` with the implicit alias `result`.
+            (
+                "WITH 17 AS format SELECT format result",
+                "WITH 17 AS format SELECT format result",
+                "TabSeparated",
+                true,
+            ),
+            (
+                "SELECT 1 AS x, format result FROM t",
+                "SELECT 1 AS x, format result FROM t",
+                "TabSeparated",
+                true,
+            ),
+            (
+                "SELECT 2 + format result",
+                "SELECT 2 + format result",
+                "TabSeparated",
+                true,
+            ),
+            (
+                "WITH 17 AS format SELECT format result FORMAT TSVWithNames",
+                "WITH 17 AS format SELECT format result ",
+                "TSVWithNames",
+                true,
+            ),
+            // The FORMAT clause after a name, a literal, `)`, `}` and `*`.
+            ("SELECT * FORMAT TSV", "SELECT * ", "TSV", true),
+            ("SELECT 'a' FORMAT TSV", "SELECT 'a' ", "TSV", true),
+            (
+                "SELECT {p:UInt8} FORMAT TSV",
+                "SELECT {p:UInt8} ",
+                "TSV",
+                true,
+            ),
+            (
+                "SELECT format('{}', 'a') FORMAT TSV",
+                "SELECT format('{}', 'a') ",
+                "TSV",
+                true,
+            ),
+            (
+                "SELECT 1\u{00A0}FORMAT\u{3000}TSV",
+                "SELECT 1\u{00A0}",
+                "TSV",
+                true,
+            ),
+            // Forms of upstream tests (01460, 01532, 01600, 01702, 03145).
+            (
+                "SELECT 1 AS $a$b$ FORMAT TSVWithNames",
+                "SELECT 1 AS $a$b$ ",
+                "TSVWithNames",
+                true,
+            ),
+            (
+                "SELECT 1 FROM t ORDER BY table\nFORMAT Vertical",
+                "SELECT 1 FROM t ORDER BY table\n",
+                "Vertical",
+                false,
+            ),
+            (
+                "SELECT 1 SETTINGS x=2. format Null",
+                "SELECT 1 SETTINGS x=2. ",
+                "Null",
+                true,
+            ),
+            (
+                "SHOW CREATE TABLE db.table FORMAT Null",
+                "SHOW CREATE TABLE db.table ",
+                "Null",
+                true,
+            ),
+            (
+                "SELECT ‘a\\’ AS “b\\” FORMAT Vertical",
+                "SELECT ‘a\\’ AS “b\\” ",
+                "Vertical",
+                false,
+            ),
+            // A quoted name with no space after FORMAT.
+            (
+                "SELECT 6 FORMAT`TSVWithNames`",
+                "SELECT 6 ",
+                "TSVWithNames",
+                true,
+            ),
+            ("SELECT 6 FORMAT\"TSV\";", "SELECT 6 ;", "TSV", true),
+            (
+                "BACKUP TABLE t TO Null FORMAT Null;",
+                "BACKUP TABLE t TO Null ;",
+                "Null",
+                true,
+            ),
         ];
         for (input, sql, name, supported) in cases {
             let (got_sql, f) = split_output_format(input);
@@ -322,6 +473,8 @@ mod tests {
         assert!(returns_rows("KILL MUTATION WHERE table = 't'"));
         assert!(returns_rows("kill query where query_id = 'x' sync"));
         assert!(returns_rows("// c\nSELECT 1"));
+        assert!(returns_rows("BACKUP TABLE system.one TO Null"));
+        assert!(returns_rows("restore TABLE t FROM Memory('b')"));
         assert!(!returns_rows("INSERT INTO t VALUES (1)"));
         assert!(!returns_rows("CREATE TABLE t (x UInt8) ENGINE = Memory"));
     }

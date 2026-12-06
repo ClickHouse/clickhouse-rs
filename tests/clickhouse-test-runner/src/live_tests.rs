@@ -49,12 +49,19 @@ fn shim(query: &str) -> (String, String, i32) {
 }
 
 fn shim_bytes(query: &str) -> (Vec<u8>, String, i32) {
-    let argv = vec![
-        "--host".to_owned(),
-        "localhost".to_owned(),
-        "--query".to_owned(),
-        query.to_owned(),
-    ];
+    shim_args_bytes(&[], query)
+}
+
+/// `shim` with more command-line arguments before `--query`.
+fn shim_args(args: &[&str], query: &str) -> (String, String, i32) {
+    let (out, err, code) = shim_args_bytes(args, query);
+    (String::from_utf8_lossy(&out).into_owned(), err, code)
+}
+
+fn shim_args_bytes(args: &[&str], query: &str) -> (Vec<u8>, String, i32) {
+    let mut argv = vec!["--host".to_owned(), "localhost".to_owned()];
+    argv.extend(args.iter().map(|a| a.to_string()));
+    argv.extend(["--query".to_owned(), query.to_owned()]);
     let (mut out, mut err) = (Vec::new(), Vec::new());
     let code = run(&argv, &mut std::io::empty(), &mut out, &mut err);
     (out, String::from_utf8_lossy(&err).into_owned(), code)
@@ -176,6 +183,16 @@ fn output_formats() {
         ("SELECT 1 FORMAT Null", ""),
         ("SELECT 1 FORMAT `Null`", ""),
         ("SELECT 1 FORMAT tsv SETTINGS max_threads = 1", "1\n"),
+        // A quoted format name with no space after FORMAT.
+        ("SELECT 6 FORMAT`TSVWithNames`", "6\n6\n"),
+        ("SELECT 6 FORMAT\"TSV\"", "6\n"),
+        // `format result` in the select list is the column `format` with the
+        // alias `result`, not the FORMAT clause.
+        ("WITH 17 AS format SELECT format result", "17\n"),
+        (
+            "WITH 17 AS format SELECT format result FORMAT TSVWithNames",
+            "result\n17\n",
+        ),
     ];
     for (query, want) in cases {
         let (got, err, code) = shim(query);
@@ -249,6 +266,98 @@ fn session_state() {
     .join("\n");
     let (got, err, code) = shim(&script);
     assert_eq!((got.as_str(), code), ("3\n15\nsystem\n1\n", 0), "{err}");
+
+    // Comments between the tokens of SET and USE, and a quoted setting name.
+    // The SET replaces the command-line setting for the next queries.
+    let script = [
+        "SET /* q */ max_threads=3;",
+        "SELECT getSetting('max_threads');",
+        "SET `max_insert_threads` = 7;",
+        "SELECT getSetting('max_insert_threads');",
+        "USE /* switch */ system;",
+        "SELECT currentDatabase();",
+    ]
+    .join("\n");
+    let (got, err, code) = shim_args(&["--max_threads=2", "--max_insert_threads=5"], &script);
+    assert_eq!((got.as_str(), code), ("3\n7\nsystem\n", 0), "{err}");
+}
+
+/// A server exception after some blocks of the result: as clickhouse-client,
+/// the shim writes the rows of the blocks before the error, after the echo of
+/// the statement. The values are the output of clickhouse-client 26.10.
+#[test]
+fn rows_before_a_late_error() {
+    if !live() {
+        return;
+    }
+    // 156 blocks of 1024 rows come before the block with 160000.
+    let (got, err, code) = shim(
+        "SELECT number + throwIf(number = 160000) AS n FROM numbers(180000) \
+         SETTINGS max_block_size = 1024, max_threads = 1",
+    );
+    assert_eq!(code, 395 % 256, "stderr: {err}");
+    assert!(err.contains("FUNCTION_THROW_IF_VALUE_IS_NON_ZERO"), "{err}");
+    let want: String = (0..159_744).map(|n| format!("{n}\n")).collect();
+    assert!(
+        got == want,
+        "{} lines, want {}; last {:?}",
+        got.lines().count(),
+        want.lines().count(),
+        got.lines().last()
+    );
+
+    let script = "-- { echo }\nSELECT number + throwIf(number = 2048) FROM numbers(4096) \
+                  SETTINGS max_block_size = 1024, max_threads = 1; \
+                  -- { serverError FUNCTION_THROW_IF_VALUE_IS_NON_ZERO }\nSELECT 5;";
+    let (got, err, code) = shim(script);
+    let rows: String = (0..2048).map(|n| format!("{n}\n")).collect();
+    let (head, tail) = script.split_once("\nSELECT 5;").unwrap();
+    let want = format!("{head}\n{rows}SELECT 5;{tail}\n5\n");
+    assert_eq!(code, 0, "stderr: {err}");
+    assert!(got == want, "got {:?}", &got[..got.len().min(400)]);
+}
+
+/// `BACKUP` and `RESTORE` return the id and the status of the operation.
+#[test]
+fn backup_and_restore() {
+    if !live() {
+        return;
+    }
+    let script = [
+        "DROP TABLE IF EXISTS shim_live_backup;",
+        "CREATE TABLE shim_live_backup (x UInt8) ENGINE = Memory;",
+        "INSERT INTO shim_live_backup VALUES (7);",
+        "BACKUP TABLE shim_live_backup TO Memory('shim_live_backup');",
+        "DROP TABLE shim_live_backup;",
+        "RESTORE TABLE shim_live_backup FROM Memory('shim_live_backup');",
+        "SELECT x FROM shim_live_backup;",
+        "BACKUP TABLE shim_live_backup TO Null FORMAT Null;",
+        "DROP TABLE shim_live_backup;",
+    ]
+    .join("\n");
+    let (got, err, code) = shim(&script);
+    assert_eq!(code, 0, "{err}");
+    let lines: Vec<&str> = got.lines().collect();
+    let status = |line: &str| {
+        let (id, status) = line.split_once('\t')?;
+        (id.len() == 36 && id.bytes().all(|c| c == b'-' || c.is_ascii_hexdigit()))
+            .then(|| status.to_owned())
+    };
+    assert_eq!(lines.len(), 3, "{got:?}");
+    assert_eq!(
+        status(lines[0]).as_deref(),
+        Some("BACKUP_CREATED"),
+        "{got:?}"
+    );
+    assert_eq!(status(lines[1]).as_deref(), Some("RESTORED"), "{got:?}");
+    assert_eq!(lines[2], "7", "{got:?}");
+
+    let (got, err, code) = shim("BACKUP TABLE system.one TO Null");
+    assert_eq!(code, 0, "{err}");
+    assert!(
+        got.ends_with("\tBACKUP_CREATED\n") && got.lines().count() == 1,
+        "{got:?}"
+    );
 }
 
 #[test]

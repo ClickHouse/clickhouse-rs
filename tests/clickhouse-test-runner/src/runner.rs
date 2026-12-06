@@ -12,8 +12,9 @@ use crate::format::{OutputFormat, returns_rows, split_output_format, unquote_ide
 use crate::log::InvocationLog;
 use crate::render::{Context, render_cell, write_string};
 use crate::split::{
-    Statement, is_word_byte, leading_keyword, leading_word_is_call, skip_quoted,
-    skip_whitespace_and_comments,
+    Statement, heredoc_end, is_word_byte, leading_keyword, leading_word_is_call,
+    skip_block_comment, skip_line_comment, skip_quoted, skip_whitespace_and_comments,
+    starts_line_comment,
 };
 use crate::value::decode_column;
 use clickhouse::Client;
@@ -171,9 +172,14 @@ impl<'a> Runner<'a> {
             return Err(Failure::Other(err.clone()));
         }
         self.log.add("query", &st.sql);
-        let result = self.execute(&st.sql).await;
+        let mut output = StatementOutput {
+            out,
+            echo: st.hint.echo_this.then_some(st.full.as_str()),
+        };
+        let result = self.execute(&st.sql, &mut output).await;
         // clickhouse-client parses a statement before it echoes it, so it does
-        // not echo a statement with a syntax error.
+        // not echo a statement with a syntax error. The server sends a syntax
+        // error before any rows.
         let unparsable = matches!(
             &result,
             Err(Failure::Server {
@@ -182,16 +188,9 @@ impl<'a> Runner<'a> {
             }) if !is_syntax_error_of_function(message)
         );
         if !unparsable {
-            self.echo(st, out)?;
+            output.write_echo()?;
         }
-        let result = match result {
-            Ok(text) => {
-                out.write_all(&text)?;
-                Ok(())
-            }
-            Err(e) => Err(e),
-        };
-        out.flush()?;
+        output.out.flush()?;
 
         match result {
             Ok(()) if st.hint.expects_error() => Err(Failure::Hint {
@@ -246,8 +245,8 @@ impl<'a> Runner<'a> {
         q
     }
 
-    /// Runs one statement and returns its output.
-    async fn execute(&mut self, sql: &str) -> Result<Vec<u8>, Failure> {
+    /// Runs one statement and writes its result to `out`, block by block.
+    async fn execute(&mut self, sql: &str, out: &mut StatementOutput<'_>) -> Result<(), Failure> {
         let other_dialect = self.other_dialect(sql);
         let sql = if other_dialect {
             // Over HTTP the server parses the request body as one query, and
@@ -260,7 +259,7 @@ impl<'a> Runner<'a> {
         };
         if !returns_rows(sql) && !other_dialect && !self.implicit_select(sql) {
             self.query(sql).execute().await?;
-            return Ok(Vec::new());
+            return Ok(());
         }
         let (query, mut format) = if other_dialect {
             // The FORMAT clause is SQL; other dialects can use the word
@@ -291,22 +290,25 @@ impl<'a> Runner<'a> {
             query
         };
         let mut cursor = self.query(&query).fetch_native()?;
-        let mut out = Vec::new();
         let mut header = format.names || format.types;
+        // As clickhouse-client, write each block when it arrives: when the
+        // server sends an exception after some blocks, the rows of those
+        // blocks are in the output before the error.
         while let Some(block) = cursor.next().await? {
+            let mut text = Vec::new();
             let columns = block.columns();
             if header {
                 header = false;
                 if format.names {
                     write_header(
-                        &mut out,
+                        &mut text,
                         columns.iter().map(|c| c.name_bytes().to_vec()),
                         format.raw,
                     );
                 }
                 if format.types {
                     write_header(
-                        &mut out,
+                        &mut text,
                         columns
                             .iter()
                             .map(|c| c.data_type().to_string().into_bytes()),
@@ -341,20 +343,27 @@ impl<'a> Runner<'a> {
             for row in 0..block.num_rows() {
                 for (i, (c, column)) in columns.iter().zip(&values).enumerate() {
                     if i > 0 {
-                        out.push(b'\t');
+                        text.push(b'\t');
                     }
-                    render_cell(&mut out, c.data_type(), &column[row], format.raw, &self.ctx)
-                        .map_err(|e| {
-                            Failure::Other(format!(
-                                "column {:?}: {e}",
-                                String::from_utf8_lossy(c.name_bytes())
-                            ))
-                        })?;
+                    render_cell(
+                        &mut text,
+                        c.data_type(),
+                        &column[row],
+                        format.raw,
+                        &self.ctx,
+                    )
+                    .map_err(|e| {
+                        Failure::Other(format!(
+                            "column {:?}: {e}",
+                            String::from_utf8_lossy(c.name_bytes())
+                        ))
+                    })?;
                 }
-                out.push(b'\n');
+                text.push(b'\n');
             }
+            out.write_block(&text)?;
         }
-        Ok(out)
+        Ok(())
     }
 
     /// Tells if the session uses another query language than SQL
@@ -402,6 +411,32 @@ impl<'a> Runner<'a> {
             _ => {}
         }
         Ok(())
+    }
+}
+
+/// Where the result of one statement goes. The echo of the statement (the
+/// `echo` test hints) comes before the first block of its result.
+struct StatementOutput<'o> {
+    out: &'o mut dyn Write,
+    /// The echo that is not written yet.
+    echo: Option<&'o str>,
+}
+
+impl StatementOutput<'_> {
+    fn write_echo(&mut self) -> std::io::Result<()> {
+        if let Some(text) = self.echo.take() {
+            self.out.write_all(text.as_bytes())?;
+            self.out.write_all(b"\n")?;
+        }
+        Ok(())
+    }
+
+    fn write_block(&mut self, text: &[u8]) -> std::io::Result<()> {
+        if text.is_empty() {
+            return Ok(());
+        }
+        self.write_echo()?;
+        self.out.write_all(text)
     }
 }
 
@@ -472,44 +507,111 @@ fn new_session_id() -> String {
     id
 }
 
-/// Returns the database name of a `USE` statement. A `{name:Identifier}`
-/// query parameter is replaced by its value.
+/// Returns the database name of a `USE [DATABASE] <name>` statement. A
+/// `{name:Identifier}` query parameter is replaced by its value. Comments can
+/// come between the tokens, as for the ClickHouse lexer.
 pub(crate) fn parse_use_database(sql: &str, params: &BTreeMap<String, String>) -> Option<String> {
-    let i = skip_whitespace_and_comments(sql.as_bytes(), 0) + "USE".len();
-    let mut rest = sql.get(i..)?.trim();
-    rest = rest.strip_suffix(';').unwrap_or(rest).trim();
-    if let Some((word, after)) = rest.split_once(' ')
-        && word.eq_ignore_ascii_case("DATABASE")
-    {
-        rest = after.trim();
-    }
-    match rest.as_bytes().first()? {
-        b'`' | b'"' => unquote_identifier(rest),
-        b'{' => {
-            let (name, _) = rest.trim_matches(['{', '}']).split_once(':')?;
-            params.get(name.trim()).cloned()
+    let text = without_comments(sql);
+    let b = text.as_bytes();
+    let mut i = skip_whitespace_and_comments(b, 0) + "USE".len();
+    i = skip_whitespace_and_comments(b, i);
+    let keyword_end = word_end(b, i);
+    if text[i..keyword_end].eq_ignore_ascii_case("DATABASE") {
+        // `USE database` uses the database named `database`.
+        let next = skip_whitespace_and_comments(b, keyword_end);
+        if next < b.len() && b[next] != b';' {
+            i = next;
         }
-        _ if rest.bytes().all(is_word_byte) => Some(rest.to_owned()),
-        _ => None,
     }
+    let (name, end) = match b.get(i)? {
+        b'`' | b'"' => {
+            let end = skip_quoted(b, i);
+            (unquote_identifier(&text[i..end])?, end)
+        }
+        b'{' => {
+            let end = i + text[i..].find('}')? + 1;
+            let (name, _) = text[i + 1..end - 1].split_once(':')?;
+            (params.get(name.trim())?.clone(), end)
+        }
+        _ => {
+            let end = word_end(b, i);
+            if end == i {
+                return None;
+            }
+            (text[i..end].to_owned(), end)
+        }
+    };
+    let mut rest = skip_whitespace_and_comments(b, end);
+    if rest < b.len() && b[rest] == b';' {
+        rest = skip_whitespace_and_comments(b, rest + 1);
+    }
+    (rest == b.len()).then_some(name)
+}
+
+/// Returns the end of the word that starts at `i` (`i` when no word starts
+/// there).
+fn word_end(b: &[u8], mut i: usize) -> usize {
+    while i < b.len() && is_word_byte(b[i]) {
+        i += 1;
+    }
+    i
+}
+
+/// Returns the text with each comment outside the quotes replaced by a space.
+fn without_comments(sql: &str) -> String {
+    let b = sql.as_bytes();
+    let mut out = String::with_capacity(sql.len());
+    let (mut i, mut copied) = (0, 0);
+    while i < b.len() {
+        let c = b[i];
+        let end = if c == b'\'' || c == b'"' || c == b'`' {
+            i = skip_quoted(b, i);
+            continue;
+        } else if c == b'$' {
+            i = heredoc_end(b, i).unwrap_or(i + 1);
+            continue;
+        } else if starts_line_comment(&b[i..]) {
+            skip_line_comment(b, i)
+        } else if b[i..].starts_with(b"/*") {
+            skip_block_comment(b, i)
+        } else {
+            i += 1;
+            continue;
+        };
+        out.push_str(&sql[copied..i]);
+        out.push(' ');
+        i = end;
+        copied = end;
+    }
+    out.push_str(&sql[copied..]);
+    out
 }
 
 /// Returns the settings that a `SET a = 1, b = 'x'` statement assigns, with
-/// their values (string values without quotes).
+/// their values (string values without quotes). Comments can come between the
+/// tokens, and a name can be quoted (`` SET `max_threads` = 1 ``).
 pub(crate) fn parse_set_assignments(sql: &str) -> BTreeMap<String, String> {
+    let sql = without_comments(sql);
     let i = skip_whitespace_and_comments(sql.as_bytes(), 0) + "SET".len();
     let body = sql.get(i..).unwrap_or("").trim();
     let body = body.strip_suffix(';').unwrap_or(body);
     let mut out = BTreeMap::new();
     let mut add = |part: &str| {
         if let Some((name, value)) = part.split_once('=') {
+            let name = name.trim();
+            let Some(name) = (match name.as_bytes().first() {
+                Some(b'`' | b'"') => unquote_identifier(name),
+                _ => Some(name.to_owned()),
+            }) else {
+                return;
+            };
             let value = value.trim();
             let value = if value.len() >= 2 && value.starts_with('\'') && value.ends_with('\'') {
                 &value[1..value.len() - 1]
             } else {
                 value
             };
-            out.insert(name.trim().to_owned(), value.to_owned());
+            out.insert(name, value.to_owned());
         }
     };
     let b = body.as_bytes();
@@ -547,6 +649,11 @@ mod tests {
             ("-- c\nUSE DATABASE db2", "db2"),
             ("USE {CLICKHOUSE_DATABASE:Identifier};", "test_x"),
             ("USE \"db3\"", "db3"),
+            ("USE /* switch */ system;", "system"),
+            ("USE -- c\n  db4 /* c */ ; -- c", "db4"),
+            ("USE DATABASE /* c */ `d b`", "d b"),
+            ("USE database", "database"),
+            ("USE {CLICKHOUSE_DATABASE:Identifier} -- c", "test_x"),
         ] {
             assert_eq!(
                 parse_use_database(input, &params).as_deref(),
@@ -555,6 +662,11 @@ mod tests {
             );
         }
         assert_eq!(parse_use_database("USE db1, db2", &params), None);
+        assert_eq!(parse_use_database("USE db1 db2", &params), None);
+        assert_eq!(
+            parse_use_database("USE /* only a comment */", &params),
+            None
+        );
     }
 
     #[test]
@@ -579,6 +691,19 @@ mod tests {
                 ("dialect".to_owned(), "kusto".to_owned()),
                 ("max_threads".to_owned(), "1".to_owned()),
                 ("x".to_owned(), "(1, 2)".to_owned()),
+            ])
+        );
+        // Comments between the tokens and quoted names: the key is the name of
+        // the setting.
+        assert_eq!(
+            parse_set_assignments(
+                "SET /* q */ max_threads=3, `max_block_size` = 10 -- c\n, \"dialect\" = /* d */ 'kusto', /* a, b = c */ y = 'p--q';"
+            ),
+            BTreeMap::from([
+                ("dialect".to_owned(), "kusto".to_owned()),
+                ("max_block_size".to_owned(), "10".to_owned()),
+                ("max_threads".to_owned(), "3".to_owned()),
+                ("y".to_owned(), "p--q".to_owned()),
             ])
         );
     }

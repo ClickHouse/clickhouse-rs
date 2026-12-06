@@ -252,7 +252,8 @@ tests read their own queries from `system.query_log`.
 - **Statement types.** Each statement is a `Client::query_raw()` query (not
   `Client::query()`, which reads `?` as a bind placeholder). Statements that
   start with `SELECT`, `WITH`, `FROM`, `SHOW`, `DESC`, `DESCRIBE`, `EXISTS`,
-  `EXPLAIN`, `CHECK` or `KILL` run with `Query::fetch_native()`; all other
+  `EXPLAIN`, `CHECK`, `KILL`, `BACKUP` or `RESTORE` run with
+  `Query::fetch_native()`; all other
   statements run with `Query::execute()`. An `INSERT` with inline data goes as
   one statement through `execute()`: the HTTP request body has the query and
   the data. After `SET dialect` to another language (KQL, PRQL, ...) or
@@ -311,7 +312,9 @@ tests read their own queries from `system.query_log`.
   `clickhouse-client` sends it).
 - **Errors.** An unexpected error stops the program. It writes the error to
   stderr (a server error with its code and name), and the exit code is the
-  error code modulo 256 (or 1). clickhouse-rs gives a server error as the text
+  error code modulo 256 (or 1). The program writes each block of a result
+  when it comes, so the rows before an error in the middle of a result are in
+  the output, as in `clickhouse-client`. clickhouse-rs gives a server error as the text
   of the exception (`Code: 60. DB::Exception: ...`); the program reads the
   code from it.
 - **Error names.** [`src/errorcodes.rs`](src/errorcodes.rs) maps the error
