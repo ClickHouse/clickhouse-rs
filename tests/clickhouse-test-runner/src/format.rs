@@ -233,22 +233,26 @@ fn word_ends_operand(
     word_before: Option<&str>,
     after_operand: bool,
 ) -> bool {
+    let before = |k: &str| word_before.is_some_and(|w| w.eq_ignore_ascii_case(k));
     // A word after `.` is a name (`db.table`), and a word after `AS` is an
-    // alias (`SELECT 1 AS div FORMAT TSV`).
-    if after_dot || word_before.is_some_and(|w| w.eq_ignore_ascii_case("AS")) {
+    // alias (`SELECT 1 AS not FORMAT TSV`), except the SELECT of
+    // `CREATE ... AS SELECT`.
+    if after_dot || (before("AS") && !word.eq_ignore_ascii_case("SELECT")) {
         return true;
     }
     if !is_one_of(OPERAND_KEYWORDS, word) {
         return true;
+    }
+    // `a IS [NOT] DISTINCT FROM b`: an operand comes next.
+    if before("DISTINCT") && word.eq_ignore_ascii_case("FROM") {
+        return false;
     }
     // A keyword after a complete operand, or a keyword that starts an
     // operand: an operand comes next.
     if after_operand || is_one_of(OPERAND_START_KEYWORDS, word) {
         return false;
     }
-    if word_before.is_some_and(|w| w.eq_ignore_ascii_case("NOT"))
-        && is_one_of(AFTER_NOT_KEYWORDS, word)
-    {
+    if before("NOT") && is_one_of(AFTER_NOT_KEYWORDS, word) {
         return false;
     }
     // Where an operand starts, a keyword that cannot start one is a name.
@@ -527,6 +531,32 @@ mod tests {
                 "SELECT 1 AS like, like FORMAT TSV",
                 "SELECT 1 AS like, like ",
                 "TSV",
+                true,
+            ),
+            // An alias that can also start an operand.
+            (
+                "SELECT 1 AS not FORMAT TSV",
+                "SELECT 1 AS not ",
+                "TSV",
+                true,
+            ),
+            (
+                "SELECT 3 AS distinct FORMAT TSV",
+                "SELECT 3 AS distinct ",
+                "TSV",
+                true,
+            ),
+            // FORMAT as an identifier after `AS SELECT` and `DISTINCT FROM`.
+            (
+                "EXPLAIN SYNTAX CREATE TABLE t ENGINE = Memory AS SELECT format res",
+                "EXPLAIN SYNTAX CREATE TABLE t ENGINE = Memory AS SELECT format res",
+                "TabSeparated",
+                true,
+            ),
+            (
+                "SELECT 1 AS format, 1 IS NOT DISTINCT FROM format res",
+                "SELECT 1 AS format, 1 IS NOT DISTINCT FROM format res",
+                "TabSeparated",
                 true,
             ),
             // A keyword after NOT, and FORMAT in Unicode quotes.

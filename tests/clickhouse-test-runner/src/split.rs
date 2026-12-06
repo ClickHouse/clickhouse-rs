@@ -270,6 +270,12 @@ fn insert_data_start(text: &str, start: usize, format_end: usize) -> Option<usiz
     if j == i || word.eq_ignore_ascii_case("Values") || is_clause_keyword(word) {
         return None;
     }
+    // A `;` just after the format name is the end of the statement: the
+    // parser refuses it ("You have excessive ';' symbol before data for
+    // INSERT", SYNTAX_ERROR), and clickhouse-client goes on after it.
+    if b.get(j) == Some(&b';') {
+        return None;
+    }
     // After a SELECT, the FORMAT clause comes at the end of the SELECT, so
     // after its top-level FROM: `INSERT INTO t SELECT * FROM input('x UInt8')
     // FORMAT TSV`. Before that FROM, `format` is in the select list
@@ -339,9 +345,10 @@ fn from_infile(sql: &str) -> bool {
 /// whitespace and comments after it, and a `;` or nothing after that. The
 /// parser of ClickHouse (`ParserInsertQuery`) then takes no data: "if values
 /// followed by semicolon, the data should be null". `FORMAT Values` takes no
-/// data only at the end of the text: the parser refuses a `;` just after a
-/// format name ("You have excessive ';' symbol before data for INSERT",
-/// SYNTAX_ERROR), so the server gives that error.
+/// data only when spaces and one line end follow it up to the end of the
+/// text: the parser refuses a `;` just after a format name ("You have
+/// excessive ';' symbol before data for INSERT", SYNTAX_ERROR), so the server
+/// gives that error.
 fn values_without_data(sql: &str) -> bool {
     if leading_keyword(sql) != "INSERT" {
         return false;
@@ -353,12 +360,16 @@ fn values_without_data(sql: &str) -> bool {
     let Some(last) = words.last().filter(|w| w.eq_ignore_ascii_case("VALUES")) else {
         return false;
     };
-    let format_name = words.len() > 1 && words[words.len() - 2].eq_ignore_ascii_case("FORMAT");
     // `last` is a slice of `sql`.
     let end = last.as_ptr() as usize - sql.as_ptr() as usize + last.len();
     let b = sql.as_bytes();
+    if words.len() > 1 && words[words.len() - 2].eq_ignore_ascii_case("FORMAT") {
+        // The data of `FORMAT Values` starts after the spaces and one line
+        // end; a comment there is data.
+        return parser_data_start(b, end) == b.len();
+    }
     let rest = skip_whitespace_and_comments(b, end);
-    rest == b.len() || (!format_name && b[rest..] == *b";")
+    rest == b.len() || b[rest..] == *b";"
 }
 
 /// Tells whether a FORMAT that follows `head` can be the FORMAT clause of an
@@ -521,6 +532,19 @@ pub(crate) fn starts_unicode_quote(b: &[u8], i: usize) -> bool {
 pub(crate) fn skip_unicode_quoted(b: &[u8], i: usize) -> usize {
     let close = [0xE2, 0x80, b[i + 2] + 1];
     find(&b[i + 3..], &close).map_or(b.len(), |k| i + 3 + k + close.len())
+}
+
+/// Returns the text in the Unicode quotes when all of `s` is one quoted
+/// text: a name in `“…”` (`identifier`) or a string in `‘…’`.
+pub(crate) fn unicode_unquoted(s: &str, identifier: bool) -> Option<&str> {
+    let (open, close) = if identifier {
+        ("“", "”")
+    } else {
+        ("‘", "’")
+    };
+    s.strip_prefix(open)?
+        .strip_suffix(close)
+        .filter(|inner| !inner.contains(close))
 }
 
 /// Returns the offset of the newline that ends the line comment at `i`.
@@ -918,6 +942,7 @@ mod tests {
             ("INSERT INTO t SELECT * FROM values('x UInt8', 1)", &[false]),
             ("INSERT INTO t SELECT * FROM s FORMAT CSV", &[false]),
             ("INSERT INTO t SELECT 'input(' FROM s FORMAT CSV", &[false]),
+            ("INSERT INTO t SELECT ‘input(’ FROM s FORMAT CSV", &[false]),
             (
                 "INSERT INTO t SELECT * FROM (SELECT x FROM input /* f */ ('x UInt8')) FORMAT CSV",
                 &[true],
@@ -934,7 +959,11 @@ mod tests {
             // `FORMAT Values` takes no data only at the end of the text. With
             // a `;` just after it, the server gives SYNTAX_ERROR.
             ("INSERT INTO t FORMAT Values", &[true]),
+            ("INSERT INTO t FORMAT Values\n", &[true]),
             ("INSERT INTO t FORMAT Values; SELECT 7", &[false, false]),
+            ("INSERT INTO t FORMAT Values -- c", &[false]),
+            // A `;` just after a format name ends the statement (no data).
+            ("INSERT INTO t FORMAT CSV; SELECT 7", &[false, false]),
         ];
         for (input, want) in cases {
             let got: Vec<bool> = split_statements(input)
@@ -957,6 +986,11 @@ mod tests {
                 "FROM in a heredoc",
                 "INSERT INTO t SELECT $$x FROM y$$ FROM (SELECT z)",
                 &["INSERT", "INTO", "t", "SELECT", "FROM"],
+            ),
+            (
+                "Unicode quotes",
+                "SELECT ‘b FROM c’, “d e” FROM t",
+                &["SELECT", "FROM", "t"],
             ),
             (
                 "a dollar sign in an identifier does not start a heredoc",
@@ -1033,6 +1067,10 @@ mod tests {
         let stmts = split_statements("SELECT x -- { serverError UNKNOWN_IDENTIFIER }\n;");
         assert_eq!(stmts.len(), 1);
         assert_eq!(stmts[0].hint.server_errors, vec![47]);
+        // A hint in Unicode quotes is text, not a hint.
+        let stmts = split_statements("SELECT ‘-- { serverError 60 }’; SELECT 2;");
+        assert_eq!(stmts.len(), 2);
+        assert!(!stmts[0].hint.expects_error());
     }
 
     #[test]

@@ -220,6 +220,13 @@ fn output_formats() {
             "0\n",
         ),
         ("SELECT 1 AS like, like FORMAT TSV", "1\t1\n"),
+        ("SELECT 1 AS not FORMAT TSV", "1\n"),
+        // `format res` after `DISTINCT FROM` is the column `format` with the
+        // alias `res`.
+        (
+            "SELECT 1 AS format, 1 IS DISTINCT FROM format res",
+            "1\t0\n",
+        ),
         // Text in Unicode quotes: no FORMAT clause and no end of statement.
         ("SELECT ‘FORMAT TSV;’", "FORMAT TSV;\n"),
         ("SELECT length(‘a;b’); SELECT 2", "3\n2\n"),
@@ -310,6 +317,17 @@ fn session_state() {
     .join("\n");
     let (got, err, code) = shim_args(&["--max_threads=2", "--max_insert_threads=5"], &script);
     assert_eq!((got.as_str(), code), ("3\n7\nsystem\n", 0), "{err}");
+
+    // A name and a value in Unicode quotes.
+    let script = [
+        "SET “max_threads” = ‘4’;",
+        "SELECT getSetting('max_threads');",
+        "USE “system”;",
+        "SELECT currentDatabase();",
+    ]
+    .join("\n");
+    let (got, err, code) = shim_args(&["--max_threads=2"], &script);
+    assert_eq!((got.as_str(), code), ("4\nsystem\n", 0), "{err}");
 }
 
 /// A server exception after some blocks of the result: as clickhouse-client,
@@ -620,6 +638,15 @@ fn insert_data_from_stdin() {
     assert_eq!((got.as_str(), code), ("7\n", 0), "{err}");
     let (_, err, code) = shim_stdin(&["--query", &format!("INSERT INTO {t} FORMAT Values")], b"");
     assert_eq!(code, 108, "{err}");
+    // A comment after `FORMAT Values` is data (no rows); a `;` just after
+    // any format name is a syntax error, and the next statement runs.
+    let script = format!("SELECT 1;\nINSERT INTO {t} FORMAT Values -- c");
+    let (got, err, code) = shim_stdin(&[], script.as_bytes());
+    assert_eq!((got.as_str(), code), ("1\n", 0), "{err}");
+    let script =
+        format!("INSERT INTO {t} FORMAT CSV; -- {{ clientError SYNTAX_ERROR }}\nSELECT 7;\n");
+    let (got, err, code) = shim_stdin(&[], script.as_bytes());
+    assert_eq!((got.as_str(), code), ("7\n", 0), "{err}");
     assert_eq!(rows(), "5\n6\n7\n11\n13\n32\n41\n71\n255\n");
 }
 

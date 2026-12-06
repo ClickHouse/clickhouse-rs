@@ -14,7 +14,7 @@ use crate::render::{Context, render_cell, write_string};
 use crate::split::{
     Statement, heredoc_end, is_word_byte, leading_keyword, leading_word_is_call,
     skip_block_comment, skip_line_comment, skip_quoted, skip_unicode_quoted,
-    skip_whitespace_and_comments, starts_line_comment, starts_unicode_quote,
+    skip_whitespace_and_comments, starts_line_comment, starts_unicode_quote, unicode_unquoted,
 };
 use crate::value::decode_column;
 use clickhouse::Client;
@@ -229,8 +229,11 @@ impl<'a> Runner<'a> {
             {
                 // A server error can satisfy a `clientError` hint (the server
                 // finds the syntax errors that clickhouse-client finds
-                // locally), but an error that the program finds itself
-                // satisfies only a `clientError` hint.
+                // locally), and a syntax error of the server can satisfy a
+                // `serverError` hint: the program cannot tell a syntax error
+                // of the statement from one that only the server finds (of a
+                // function argument, `RESPECT NULLS`, ...). An error that the
+                // program finds itself satisfies only a `clientError` hint.
                 let matched = if from_client {
                     st.hint.matches_client_error(code)
                 } else {
@@ -610,6 +613,10 @@ pub(crate) fn parse_use_database(sql: &str, params: &BTreeMap<String, String>) -
             let (name, _) = text[i + 1..end - 1].split_once(':')?;
             (params.get(name.trim())?.clone(), end)
         }
+        _ if starts_unicode_quote(b, i) => {
+            let end = skip_unicode_quoted(b, i);
+            (unicode_unquoted(&text[i..end], true)?.to_owned(), end)
+        }
         _ => {
             let end = word_end(b, i);
             if end == i {
@@ -681,7 +688,7 @@ pub(crate) fn parse_set_assignments(sql: &str) -> BTreeMap<String, String> {
             let name = name.trim();
             let Some(name) = (match name.as_bytes().first() {
                 Some(b'`' | b'"') => unquote_identifier(name),
-                _ => Some(name.to_owned()),
+                _ => Some(unicode_unquoted(name, true).unwrap_or(name).to_owned()),
             }) else {
                 return;
             };
@@ -689,7 +696,7 @@ pub(crate) fn parse_set_assignments(sql: &str) -> BTreeMap<String, String> {
             let value = if value.len() >= 2 && value.starts_with('\'') && value.ends_with('\'') {
                 &value[1..value.len() - 1]
             } else {
-                value
+                unicode_unquoted(value, false).unwrap_or(value)
             };
             out.insert(name, value.to_owned());
         }
@@ -745,6 +752,12 @@ mod tests {
                 "{input}"
             );
         }
+        // A name in Unicode quotes, and a `;` in Unicode quotes in the comment
+        // text.
+        assert_eq!(
+            parse_use_database("USE “system”; -- ‘;’", &params).as_deref(),
+            Some("system")
+        );
         assert_eq!(parse_use_database("USE db1, db2", &params), None);
         assert_eq!(parse_use_database("USE db1 db2", &params), None);
         assert_eq!(
@@ -788,6 +801,18 @@ mod tests {
                 ("max_block_size".to_owned(), "10".to_owned()),
                 ("max_threads".to_owned(), "3".to_owned()),
                 ("y".to_owned(), "p--q".to_owned()),
+            ])
+        );
+        // Text in Unicode quotes: a comma and a comment start in it are text.
+        assert_eq!(
+            parse_set_assignments(
+                "SET dialect = ‘clickhouse’, “max_threads” = 2, a = ‘x, /* y’, b = 3;"
+            ),
+            BTreeMap::from([
+                ("a".to_owned(), "x, /* y".to_owned()),
+                ("b".to_owned(), "3".to_owned()),
+                ("dialect".to_owned(), "clickhouse".to_owned()),
+                ("max_threads".to_owned(), "2".to_owned()),
             ])
         );
     }

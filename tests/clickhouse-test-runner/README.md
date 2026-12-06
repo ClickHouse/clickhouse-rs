@@ -244,7 +244,10 @@ tests read their own queries from `system.query_log`.
   inline data of an `INSERT` counts: `clickhouse-client` reads the hints in
   the query, its data and the trailing comment. Through
   clickhouse-rs the server finds all errors, so a server error can satisfy a
-  `clientError` hint. An error that the program finds itself
+  `clientError` hint, and a syntax error can satisfy a `serverError` hint
+  (`clickhouse-client` refuses that hint for a statement that it cannot
+  parse; the program cannot tell such a statement from one that only the
+  server refuses). An error that the program finds itself
   (`NO_DATA_TO_INSERT`) satisfies only a `clientError` or `error` hint, as in
   `clickhouse-client`. `-- { echo }` and `-- { echoOn }` (in any comment) start
   to print the statements and `-- { echoOff }` stops it; a statement with a
