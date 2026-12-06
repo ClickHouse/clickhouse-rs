@@ -360,3 +360,73 @@ async fn query_non_utf8() {
         "unexpected ArrowError kind: {e:?}"
     );
 }
+
+/// Serves `body` as the response of the first HTTP request on a local port.
+async fn serve_once(body: Vec<u8>) -> String {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+
+    tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let mut request = [0u8; 8192];
+        let _ = socket.read(&mut request).await.unwrap();
+        let head = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n", body.len());
+        socket.write_all(head.as_bytes()).await.unwrap();
+        socket.write_all(&body).await.unwrap();
+        socket.shutdown().await.unwrap();
+    });
+
+    url
+}
+
+#[tokio::test]
+async fn response_cut_after_a_batch_is_an_error() {
+    let batch = record_batch!(("a", Int32, [1, 2, 3])).unwrap();
+    let mut body = Vec::new();
+    {
+        let mut writer =
+            arrow::ipc::writer::StreamWriter::try_new(&mut body, &batch.schema()).unwrap();
+        writer.write(&batch).unwrap();
+        writer.finish().unwrap();
+    }
+    assert_eq!(body[body.len() - 8..], [0xFF, 0xFF, 0xFF, 0xFF, 0, 0, 0, 0]);
+
+    // complete response
+    let url = serve_once(body.clone()).await;
+    let batches = get_client()
+        .with_url(url)
+        .query("SELECT 1")
+        .fetch_arrow()
+        .unwrap()
+        .collect()
+        .await
+        .unwrap();
+    assert_eq!(batches, vec![batch]);
+
+    // cut exactly after the record batch: no end-of-stream marker
+    body.truncate(body.len() - 8);
+    let url = serve_once(body).await;
+    let err = get_client()
+        .with_url(url)
+        .query("SELECT 1")
+        .fetch_arrow()
+        .unwrap()
+        .collect()
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("end-of-stream"), "{err}");
+
+    // an empty body is not an error
+    let url = serve_once(Vec::new()).await;
+    let batches = get_client()
+        .with_url(url)
+        .query("SELECT 1")
+        .fetch_arrow()
+        .unwrap()
+        .collect()
+        .await
+        .unwrap();
+    assert!(batches.is_empty());
+}

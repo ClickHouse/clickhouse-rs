@@ -121,6 +121,7 @@ impl ArrowQueryExt for Query {
                 .fetch_bytes("ArrowStream")?,
             buffer: Buffer::default(),
             decoder: StreamDecoder::new(),
+            tail: Vec::with_capacity(EOS_MARKER.len()),
         })
     }
 }
@@ -371,7 +372,12 @@ pub struct ArrowCursor {
     cursor: BytesCursor,
     buffer: Buffer,
     decoder: StreamDecoder,
+    /// The last bytes received, to check for the end-of-stream marker.
+    tail: Vec<u8>,
 }
+
+/// The server ends each `ArrowStream` response with this marker, also if there are no rows.
+const EOS_MARKER: [u8; 8] = [0xFF, 0xFF, 0xFF, 0xFF, 0, 0, 0, 0];
 
 impl ArrowCursor {
     /// Return the response schema if it is available.
@@ -394,11 +400,22 @@ impl ArrowCursor {
         loop {
             if self.buffer.is_empty() {
                 if let Some(bytes) = ready!(self.cursor.poll_next(cx))? {
+                    self.tail.extend_from_slice(&bytes);
+                    let excess = self.tail.len().saturating_sub(EOS_MARKER.len());
+                    self.tail.drain(..excess);
                     self.buffer = bytes.into();
                     continue;
                 }
 
                 self.decoder.finish().map_err(wrap_arrow_err)?;
+
+                // A response cut exactly after a record batch is not caught by the decoder.
+                // An empty body (no result set) has no schema and is not an error.
+                if self.decoder.schema().is_some() && self.tail != EOS_MARKER {
+                    return Poll::Ready(Err(Error::Other(
+                        "the `ArrowStream` response ended before the end-of-stream marker".into(),
+                    )));
+                }
 
                 return Poll::Ready(Ok(None));
             }
