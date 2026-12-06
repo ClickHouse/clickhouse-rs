@@ -326,6 +326,8 @@ fn parser_data_start(b: &[u8], mut i: usize) -> usize {
 /// What an INSERT inserts, read where `ParserInsertQuery` reads it: after
 /// `INSERT INTO [TABLE]`, the table (`[db.]name`, or `FUNCTION f(...)`), the
 /// column list, `FROM INFILE ...`, `SETTINGS ...` and `PARTITION BY ...`.
+/// Text that the parser refuses (no INTO, a name in letters that are not
+/// ASCII) goes to the server, which reports the error.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum InsertBody {
     /// The VALUES keyword, which ends at the offset.
@@ -333,7 +335,7 @@ enum InsertBody {
     /// The FORMAT keyword, at the offset.
     Format(usize),
     /// A query: SELECT, WITH, a FROM-first query (`FROM s`, not `FROM
-    /// INFILE`), a query in parentheses (`(SELECT 1)`), or WATCH.
+    /// INFILE`), or a query in parentheses (`(SELECT 1)`).
     Query,
 }
 
@@ -344,10 +346,10 @@ fn insert_body(sql: &str) -> Option<InsertBody> {
     if !t.next()?.1.is_word("INSERT") {
         return None;
     }
-    let mut tok = t.next()?.1;
-    if tok.is_word("INTO") {
-        tok = t.next()?.1;
+    if !t.next()?.1.is_word("INTO") {
+        return None;
     }
+    let mut tok = t.next()?.1;
     // In `INSERT INTO table FORMAT ...`, TABLE is the keyword and FORMAT the
     // name of the table, as in the parser.
     if tok.is_word("TABLE") {
@@ -380,7 +382,7 @@ fn insert_body(sql: &str) -> Option<InsertBody> {
             Tok::Word(w) if w.eq_ignore_ascii_case("FORMAT") => {
                 return Some(InsertBody::Format(pos));
             }
-            Tok::Word(w) if is_one_of(&["SELECT", "WITH", "WATCH"], w) => {
+            Tok::Word(w) if is_one_of(&["SELECT", "WITH"], w) => {
                 return Some(InsertBody::Query);
             }
             Tok::Word(w) if w.eq_ignore_ascii_case("FROM") => {
@@ -405,8 +407,9 @@ pub(crate) fn is_one_of(list: &[&str], word: &str) -> bool {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Tok<'a> {
     Word(&'a str),
-    /// A quoted name or string, a heredoc, a query parameter (`{db:Identifier}`)
-    /// or a name in letters that are not ASCII.
+    /// A quoted name or string, a heredoc, a query parameter
+    /// (`{db:Identifier}`), or text that is not ASCII (the lexer refuses
+    /// it).
     Name,
     /// Text in parentheses or brackets. `query`: a query in parentheses
     /// (`(SELECT 1)`, also `((SELECT 1))`), not a column list such as
@@ -443,7 +446,7 @@ impl<'a> Tokens<'a> {
         let (end, tok) = match c {
             b'\'' | b'"' | b'`' => (skip_quoted(b, i), Tok::Name),
             _ if starts_unicode_quote(b, i) => (skip_unicode_quoted(b, i), Tok::Name),
-            b'$' => (heredoc_end(b, i).unwrap_or(i + 1), Tok::Name),
+            b'$' if heredoc_end(b, i).is_some() => (heredoc_end(b, i).unwrap(), Tok::Name),
             b'{' => (
                 b[i..]
                     .iter()
@@ -457,9 +460,11 @@ impl<'a> Tokens<'a> {
                     query: group_is_query(b, i),
                 },
             ),
-            _ if is_word_byte(c) => {
+            // The lexer of ClickHouse reads `$` as a letter of a word
+            // (`$format`, `a$format`).
+            _ if is_word_byte(c) || c == b'$' => {
                 let mut j = i;
-                while j < b.len() && is_word_byte(b[j]) {
+                while j < b.len() && (is_word_byte(b[j]) || b[j] == b'$') {
                     j += 1;
                 }
                 (j, Tok::Word(&self.s[i..j]))
@@ -509,8 +514,9 @@ fn group_end(b: &[u8], i: usize) -> usize {
 }
 
 /// Tells whether the `(` at `i` starts a query (`(SELECT 1)`, `((WITH ...`):
-/// its first word is SELECT or WITH, and a `)` or `,` does not follow it (a
-/// column named `select`).
+/// its first word is SELECT or WITH, and a `)`, `,` or `.` does not follow it
+/// (a column named `select`, or `select.x` of a Nested column; the parser also
+/// reads `(SELECT .5)` as columns).
 fn group_is_query(b: &[u8], i: usize) -> bool {
     if b[i] != b'(' {
         return false;
@@ -533,7 +539,7 @@ fn group_is_query(b: &[u8], i: usize) -> bool {
         return false;
     }
     let next = skip_whitespace_and_comments(b, m);
-    next < b.len() && b[next] != b')' && b[next] != b','
+    next < b.len() && !matches!(b[next], b')' | b',' | b'.')
 }
 
 /// Tells whether `sql` calls the table function `input` (at any depth), with
@@ -601,7 +607,22 @@ fn values_without_data(sql: &str) -> bool {
             }
             &sql[i..j] == "Values" && parser_data_start(b, j) == b.len()
         }
-        _ => false,
+        Some(InsertBody::Query) => {
+            // An INSERT of a query takes data only through `input`, after
+            // the `FORMAT Values` that ends the query.
+            let words = top_level_words(sql);
+            let n = words.len();
+            calls_input(sql)
+                && n >= 2
+                && words[n - 2].eq_ignore_ascii_case("FORMAT")
+                && words[n - 1] == "Values"
+                && {
+                    let last = words[n - 1];
+                    let end = last.as_ptr() as usize - sql.as_ptr() as usize + last.len();
+                    parser_data_start(b, end) == b.len()
+                }
+        }
+        None => false,
     }
 }
 
@@ -1193,6 +1214,32 @@ mod tests {
                 ],
             ),
             (
+                "a dollar sign is a letter of a table name",
+                "INSERT INTO $format VALUES (1);\nINSERT INTO a$format VALUES (2);\nSELECT 7;",
+                &[
+                    "INSERT INTO $format VALUES (1);",
+                    "INSERT INTO a$format VALUES (2);",
+                    "SELECT 7;",
+                ],
+            ),
+            (
+                "a table function and a table in unicode quotes",
+                "INSERT INTO FUNCTION null('x UInt8') FORMAT CSV\n1\n\n\
+                 INSERT INTO TABLE FUNCTION null('x UInt8') FORMAT CSV\n2\n\n\
+                 INSERT INTO “t” FORMAT CSV\n3\n\nSELECT 7;",
+                &[
+                    "INSERT INTO FUNCTION null('x UInt8') FORMAT CSV\n1",
+                    "INSERT INTO TABLE FUNCTION null('x UInt8') FORMAT CSV\n2",
+                    "INSERT INTO “t” FORMAT CSV\n3",
+                    "SELECT 7;",
+                ],
+            ),
+            (
+                "a nested column of a column named select",
+                "INSERT INTO n (select.x) FORMAT TSV\n[1]\n\nSELECT 7;",
+                &["INSERT INTO n (select.x) FORMAT TSV\n[1]", "SELECT 7;"],
+            ),
+            (
                 "insert of a query in two parentheses",
                 "INSERT INTO t ((SELECT 1)) FORMAT CSV ;\nSELECT 7;",
                 &["INSERT INTO t ((SELECT 1)) FORMAT CSV ;", "SELECT 7;"],
@@ -1300,6 +1347,14 @@ mod tests {
             ),
             ("INSERT INTO t (SELECT 1) FORMAT Values", &[false]),
             ("INSERT INTO t (select) FORMAT CSV", &[true]),
+            (
+                "INSERT INTO t SELECT * FROM input('x UInt8') FORMAT Values",
+                &[true],
+            ),
+            (
+                "INSERT INTO t SELECT * FROM input('x UInt8') FORMAT Values -- c",
+                &[false],
+            ),
         ];
         for (input, want) in cases {
             let got: Vec<bool> = split_statements(input)

@@ -276,7 +276,8 @@ tests read their own queries from `system.query_log`.
   one statement through `execute()`: the HTTP request body has the query and
   the data. An `INSERT` with no data in its text (nothing after
   `FORMAT <name>` up to the end of the text, or nothing but a `;` after
-  `VALUES`) takes its data from stdin, as in
+  `VALUES`; an `INSERT` of a query only with `input`) takes its data from
+  stdin, as in
   `clickhouse-client --query 'INSERT ... FORMAT CSV' < file`: the program
   sends the query and the data with `Client::insert_formatted_with()`. With
   no data in stdin (always when the statements come from stdin), the
