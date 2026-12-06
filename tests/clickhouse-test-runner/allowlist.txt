@@ -6,7 +6,7 @@
 #   # <test>  # [<id>]  known failure of group <id> (see the end of this
 #                       file); it does not run
 #
-# Running: 9679.
+# Running: 9680.
 # Known failures: 1154 in 26 groups (22 client, 4 shim).
 
 00001_select_1
@@ -2492,6 +2492,7 @@
 02265_rename_join_ordinary_to_atomic
 02266_auto_add_nullable
 02267_empty_arrays_read_reverse
+02267_insert_empty_data
 02267_special_operator_parse_alias_check
 02267_type_inference_for_insert_into_function_null
 02268_json_wrong_root_type_in_schema_inference

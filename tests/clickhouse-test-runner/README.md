@@ -355,7 +355,7 @@ not listed; see [`AGENTS.md`](AGENTS.md#environment-causes). The program does
 not try `.sh` tests.
 
 At the pinned version 26.10.4.207, of the 12,961 `.sql` and `.sql.j2` tests,
-9,679 run and 1,154 are known failures in 26 groups: 22 client groups (854
+9,680 run and 1,154 are known failures in 26 groups: 22 client groups (854
 tests) and 4 shim groups (300 tests). The other tests cannot pass for an
 environment cause, are long tests (the sweep of "Grow the allowlist" gives
 `--no-long`), or the runner skips them on this server (tests that need
