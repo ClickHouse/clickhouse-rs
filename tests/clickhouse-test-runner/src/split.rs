@@ -376,12 +376,15 @@ fn insert_body(sql: &str) -> Option<InsertBody> {
             if !t.next()?.1.is_word("BY") {
                 return None;
             }
+            let start = t.i;
             let mut prev = t.next()?.1;
+            let mut prev2 = None;
             next = t.next();
-            while let Some((_, k)) = next
-                && !((starts_insert_body(k) || k.is_word("SETTINGS")) && completes_operand(prev))
+            while let Some((p, k)) = next
+                && !((starts_insert_body(k) || k.is_word("SETTINGS"))
+                    && expression_ends(&sql[start..p], k, prev, prev2))
             {
-                prev = k;
+                (prev2, prev) = (Some(prev), k);
                 next = t.next();
             }
         }
@@ -414,18 +417,22 @@ fn insert_body(sql: &str) -> Option<InsertBody> {
         return Some(InsertBody::Infile);
     }
     // `SETTINGS a = 1, ...`, up to the body. The values are not checked, for
-    // the reason of PARTITION BY. A value can be a name (`param_x = format
-    // FORMAT CSV`), so a word of the body comes only after a complete
-    // operand. A value is never in parentheses (the parser refuses `a =
-    // (SELECT 1)`), so a query in parentheses is always the body.
+    // the reason of PARTITION BY. A value is a literal or a name, with no
+    // operators: any word can be one (`param_x = format FORMAT CSV`,
+    // `param_x = all VALUES`), so a word of the body comes after a word or
+    // a literal, not after `=`, `,` or a sign. A value is never in
+    // parentheses (the parser refuses `a = (SELECT 1)`), so a query in
+    // parentheses is always the body.
     if next.is_some_and(|(_, k)| k.is_word("SETTINGS")) {
         let mut prev = t.next()?.1;
+        let mut prev2 = None;
         next = t.next();
         while let Some((_, k)) = next
             && !(matches!(k, Tok::Group { query: true })
-                || (starts_insert_body(k) && completes_operand(prev)))
+                || (starts_insert_body(k)
+                    && (!matches!(prev, Tok::Punct(_)) || number_dot(prev, prev2))))
         {
-            prev = k;
+            (prev2, prev) = (Some(prev), k);
             next = t.next();
         }
     }
@@ -451,25 +458,41 @@ fn starts_insert_body(tok: Tok<'_>) -> bool {
     }
 }
 
-/// The words after which an operand comes in an expression of the INSERT
-/// header (`x IN (SELECT 1)`, `x IS NOT DISTINCT FROM 1`).
-const EXPRESSION_OPERATOR_KEYWORDS: &[&str] = &[
-    "AND", "OR", "NOT", "IN", "LIKE", "ILIKE", "BETWEEN", "IS", "AS", "CASE", "WHEN", "THEN",
-    "ELSE", "DIV", "MOD", "REGEXP", "INTERVAL", "GLOBAL", "ANY", "ALL", "EXISTS", "DISTINCT",
-];
+/// The words before a query in parentheses that is an operand, which the
+/// rules of the FORMAT clause do not know (`x = SOME (SELECT 1)`, `x
+/// SIMILAR TO (SELECT 'a')`).
+const SUBQUERY_OPERATOR_KEYWORDS: &[&str] = &["ANY", "ALL", "SOME", "EXISTS", "TO"];
 
-/// Tells whether the token `prev` of an expression of the INSERT header ends
-/// an operand, so that the next clause can follow it: a name, a literal, an
-/// alias or a group, not an operator (`1 (SELECT 1)` and `x AS w (SELECT 1)`
-/// are an expression and a query). The parser reads `x (SELECT 1)` as a
-/// function call and refuses the INSERT; here the query ends the expression,
-/// and the server reports the syntax error.
-fn completes_operand(prev: Tok<'_>) -> bool {
-    match prev {
-        Tok::Name | Tok::Group { .. } => true,
-        Tok::Word(w) => !is_one_of(EXPRESSION_OPERATOR_KEYWORDS, w),
-        Tok::Punct(_) => false,
+/// Tells whether the PARTITION BY expression `expr` ends before the clause
+/// or query `next`: `expr` ends with a complete operand. This reads `expr`
+/// as an element of a select list, with the rules of the FORMAT clause
+/// (`can_start_format_clause`): a keyword where an operand starts is a name
+/// (`x + mod`), a word after `AS` is an alias (`x AS mod`), `2.` is a number,
+/// and an operand comes after `IS [NOT] DISTINCT FROM`. `prev` and `prev2` are
+/// the last two tokens of `expr`; after the `.` of a name, a name comes
+/// (`t.format`). The parser reads `x (SELECT 1)` as a function call and
+/// refuses the INSERT; here the query ends the expression, and the server
+/// reports the syntax error.
+fn expression_ends(expr: &str, next: Tok<'_>, prev: Tok<'_>, prev2: Option<Tok<'_>>) -> bool {
+    if prev == Tok::Punct(b'.') && !number_dot(prev, prev2) {
+        return false;
     }
+    if matches!(next, Tok::Group { .. })
+        && let Tok::Word(w) = prev
+        && is_one_of(SUBQUERY_OPERATOR_KEYWORDS, w)
+        && !prev2.is_some_and(|k| k.is_word("AS"))
+    {
+        return false;
+    }
+    let head = format!("SELECT 0, {expr} FORMAT");
+    crate::format::can_start_format_clause(&head, head.len() - "FORMAT".len())
+}
+
+/// Tells whether `prev` is the `.` that ends a number (`2.`), the token
+/// before it `prev2`.
+fn number_dot(prev: Tok<'_>, prev2: Option<Tok<'_>>) -> bool {
+    prev == Tok::Punct(b'.')
+        && matches!(prev2, Some(Tok::Word(w)) if w.as_bytes()[0].is_ascii_digit())
 }
 
 pub(crate) fn is_one_of(list: &[&str], word: &str) -> bool {
@@ -1548,6 +1571,33 @@ mod tests {
         for (name, input, want) in cases {
             assert_eq!(sqls(input), *want, "{name}");
         }
+        // The end of the PARTITION BY expression and of the SETTINGS values
+        // (clickhouse-client 26.10.4.207: the inline data ends at the empty
+        // line, then `SELECT 7`).
+        for header in [
+            "FUNCTION null('x UInt8') PARTITION BY x + mod",
+            "FUNCTION null('x UInt8') PARTITION BY x AS mod",
+            "FUNCTION null('x UInt8') PARTITION BY 2.",
+            "FUNCTION null('x UInt8') PARTITION BY x IS NOT DISTINCT FROM (SELECT 1)",
+            "FUNCTION null('x UInt8') PARTITION BY x IS DISTINCT FROM format",
+            "FUNCTION null('x UInt8') PARTITION BY x = SOME (SELECT 1)",
+            "FUNCTION null('x UInt8') PARTITION BY x = ANY (SELECT 1)",
+            "FUNCTION null('x UInt8') PARTITION BY x SIMILAR TO (SELECT 'a')",
+            "FUNCTION null('x UInt8') PARTITION BY NOT format",
+            "FUNCTION null('x UInt8') PARTITION BY t.format",
+            "t SETTINGS param_x = all",
+            "t SETTINGS param_x = mod",
+            "t SETTINGS param_x = not",
+            "t SETTINGS param_x = 2.",
+            "t SETTINGS max_threads = 1, format = 2",
+        ] {
+            let insert = format!("INSERT INTO {header} FORMAT CSV\n1");
+            assert_eq!(
+                sqls(&format!("{insert}\n\nSELECT 7;")),
+                [insert.as_str(), "SELECT 7;"],
+                "{header}"
+            );
+        }
     }
 
     /// An INSERT with data in its text. With data in stdin too,
@@ -1879,6 +1929,12 @@ mod tests {
                 &[true],
             ),
             ("INSERT INTO t SETTINGS param_x = values VALUES", &[true]),
+            ("INSERT INTO t SETTINGS param_x = all VALUES", &[true]),
+            ("INSERT INTO t SETTINGS param_x = mod VALUES", &[true]),
+            (
+                "INSERT INTO FUNCTION null('x UInt8') PARTITION BY x + mod VALUES",
+                &[true],
+            ),
             (
                 "INSERT INTO t SETTINGS max_threads = 1 (SELECT 1, 2)",
                 &[false],
