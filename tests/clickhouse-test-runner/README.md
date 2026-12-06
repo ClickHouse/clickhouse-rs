@@ -289,13 +289,15 @@ tests read their own queries from `system.query_log`.
   `INSERT` fails with `NO_DATA_TO_INSERT`, or does nothing when
   `throw_if_no_data_to_insert` is 0 (on the command line or in a `SET`).
   With `--query`, an `INSERT` with data in its text also looks at stdin
-  (when it is not a terminal), as in `clickhouse-client`: with data there
-  and `async_insert` 1 (the default; on the command line or in a `SET`), it
-  fails with `NOT_IMPLEMENTED`, and the data stays for the next `INSERT`
-  with no data in its text. With `async_insert` 0, `clickhouse-client`
-  inserts both data; the program does not send both, and stops with an
-  error of its own. It does not read `async_insert` in the `SETTINGS` of
-  the `INSERT`. The
+  (when it is not a terminal; it waits for the first bytes only), as in
+  `clickhouse-client`: with data there and `async_insert` 1 (the default;
+  on the command line or in a `SET`), it fails with `NOT_IMPLEMENTED`, and
+  the data stays for the next `INSERT` with no data in its text. With
+  `async_insert` 0, `clickhouse-client` inserts both data; the program does
+  not send both, and stops with an error of its own. It also stops when the
+  `INSERT` has `SETTINGS` or a `compatibility` setting is set (on the
+  command line or in a `SET`): these can change `async_insert`, and the
+  program does not read them for it. The
   program reads the parts of an `INSERT` in the order of the ClickHouse parser
   (table, columns, `FROM INFILE`, `SETTINGS`, then `VALUES`, `FORMAT` or a
   query; `PARTITION BY` after a table function); an `INSERT` that the parser
@@ -374,11 +376,12 @@ tests read their own queries from `system.query_log`.
   with each query (`Query::with_setting`), as in `clickhouse-client`. A `SET`
   of the same setting in the test replaces the command-line value. The
   program reads `throw_if_no_data_to_insert` and `async_insert` itself, as
-  `clickhouse-client`. It reads the value of a `SET` as the parser does: a
-  string without its quotes and escapes; `DEFAULT` is the default of the
-  setting (not the command-line value); a Bool is `0` or `1` in any number
-  form (`00`, `0x0`), `true` or `false`, or no value (`SET async_insert` is
-  true). `--param_<name>=<value>` gives a query parameter
+  `clickhouse-client` (which also sends `async_insert` to the server; the
+  program does not). It reads the value of a `SET` as the parser does: a
+  string without its quotes and escapes (a heredoc as it is); `DEFAULT` is
+  the default of the setting (not the command-line value); a Bool is `0` or
+  `1` in any number form (`00`, `0x0`), `true` or `false`, or no value (`SET
+  async_insert` is true). `--param_<name>=<value>` gives a query parameter
   (`Query::with_setting("param_<name>", value)`, the raw value, as
   `clickhouse-client` sends it). A `SET param_<name> = ...` replaces it: the
   session holds the new value, so the parameter no longer goes with each

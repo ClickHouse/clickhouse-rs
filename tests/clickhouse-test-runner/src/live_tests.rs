@@ -1057,7 +1057,7 @@ fn set_values_of_the_session() {
     }
 
     // A Bool value: a number that is 0 or 1 in any form.
-    for value in ["00", "0x0", "-0", "0.0", "'0'", "'FALSE'"] {
+    for value in ["00", "0x0", "0x0p0", "-0", "0.0", "'0'", "'FALSE'"] {
         let script = format!(
             "CREATE TEMPORARY TABLE x (v UInt8); SET throw_if_no_data_to_insert = {value}; \
              INSERT INTO x VALUES; SELECT count() FROM x;"
@@ -1069,6 +1069,8 @@ fn set_values_of_the_session() {
     assert_eq!((got.as_str(), code), ("2\n", 0), "{err}");
 
     // DEFAULT is the default of the setting, not the command-line value.
+    // (Contrast cases: the shim read the word `DEFAULT` as true before, and
+    // that is the default of both settings.)
     let script = "CREATE TEMPORARY TABLE x (v UInt8); \
                   SET throw_if_no_data_to_insert = DEFAULT; INSERT INTO x VALUES; SELECT 1;";
     let (got, err, code) = shim_args(&["--throw_if_no_data_to_insert=0"], script);
@@ -1076,6 +1078,11 @@ fn set_values_of_the_session() {
     let script = "SET implicit_select = 1; SELECT 5; SET implicit_select = DEFAULT; 1 + 1";
     let (got, err, code) = shim(script);
     assert_eq!((got.as_str(), code), ("5\n", 62), "{err}");
+
+    // A heredoc value.
+    let script = "SET param_d = $$system$$; USE {d:Identifier}; SELECT currentDatabase();";
+    let (got, err, code) = shim(script);
+    assert_eq!((got.as_str(), code), ("system\n", 0), "{err}");
 
     // A Bool setting with no value is true (the syntax of newer servers).
     if on_pinned_server() {
@@ -1158,4 +1165,90 @@ fn inline_data_and_stdin() {
         assert_eq!((got.as_str(), code), ("", 1), "{script}: {err}");
         assert!(err.contains("not supported with async_insert = 0"), "{err}");
     }
+    // The SETTINGS of the INSERT or a compatibility setting can make it
+    // synchronous (clickhouse-client: `1\n2\n`): the shim does not give the
+    // error of clickhouse-client there, and stops.
+    for (args, insert) in [
+        (
+            &[][..],
+            "INSERT INTO x SETTINGS async_insert = 0 VALUES (1);",
+        ),
+        (
+            &[][..],
+            "SET compatibility = '24.1'; INSERT INTO x VALUES (1);",
+        ),
+        (&["--compatibility=24.1"][..], "INSERT INTO x VALUES (1);"),
+    ] {
+        let script = format!("{create} {insert} SELECT v FROM x");
+        let (got, err, code) = shim_stdin(&[args, &["--query", &script]].concat(), b"(2)");
+        assert_eq!((got.as_str(), code), ("", 1), "{script}: {err}");
+        assert!(err.contains("clickhouse-test-runner: "), "{err}");
+    }
+}
+
+/// A terminal as stdin: as clickhouse-client, an INSERT with inline data
+/// does not look for data there.
+#[test]
+fn inline_data_and_a_terminal() {
+    if !live() {
+        return;
+    }
+    let argv: Vec<String> = [
+        "--host",
+        "localhost",
+        "--query",
+        "CREATE TEMPORARY TABLE x (v UInt8); INSERT INTO x VALUES (1); SELECT v FROM x",
+    ]
+    .iter()
+    .map(|a| a.to_string())
+    .collect();
+    let (mut out, mut err) = (Vec::new(), Vec::new());
+    let code = crate::run_input(
+        &argv,
+        None,
+        crate::Input {
+            stdin: &mut &b"(2)"[..],
+            terminal: true,
+        },
+        &mut out,
+        &mut err,
+    );
+    assert_eq!(
+        (String::from_utf8_lossy(&out).as_ref(), code),
+        ("1\n", 0),
+        "{}",
+        String::from_utf8_lossy(&err)
+    );
+}
+
+/// An INSERT with inline data waits only for the first bytes of stdin, not
+/// for its end (clickhouse-client 26.10 fails at once for `(printf '(2)';
+/// sleep 8) | clickhouse-client -q '... VALUES (1)'`).
+#[test]
+fn inline_data_and_endless_stdin() {
+    if !live() {
+        return;
+    }
+    // A reader that gives `(2)`, and fails the test when it is read again.
+    struct Endless(bool);
+    impl std::io::Read for Endless {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            assert!(!self.0, "stdin was read after its first bytes");
+            self.0 = true;
+            buf[..3].copy_from_slice(b"(2)");
+            Ok(3)
+        }
+    }
+    let argv: Vec<String> = [
+        "--host",
+        "localhost",
+        "--query",
+        "CREATE TEMPORARY TABLE x (v UInt8); INSERT INTO x VALUES (1);",
+    ]
+    .iter()
+    .map(|a| a.to_string())
+    .collect();
+    let (mut out, mut err) = (Vec::new(), Vec::new());
+    let code = run(&argv, &mut Endless(false), &mut out, &mut err);
+    assert_eq!(code, 48, "{}", String::from_utf8_lossy(&err));
 }

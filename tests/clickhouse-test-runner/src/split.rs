@@ -664,6 +664,14 @@ fn values_data(sql: &str) -> Option<bool> {
     }
 }
 
+/// Tells whether `word` (any case) is a word of `sql` outside quotes,
+/// heredocs, comments and parentheses.
+pub(crate) fn has_top_level_word(sql: &str, word: &str) -> bool {
+    top_level_words(sql)
+        .iter()
+        .any(|w| w.eq_ignore_ascii_case(word))
+}
+
 /// Returns the words of `sql` outside quotes, heredocs, comments and
 /// parentheses.
 fn top_level_words(sql: &str) -> Vec<&str> {
@@ -1464,10 +1472,6 @@ mod tests {
         }
     }
 
-    /// Which statements are INSERTs that take their data from stdin. The
-    /// rules are those of `ParserInsertQuery` (ClickHouse 26.10); each `true`
-    /// case reads stdin in clickhouse-client 26.10, or fails with
-    /// NO_DATA_TO_INSERT when stdin is empty.
     /// An INSERT with data in its text. With data in stdin too,
     /// clickhouse-client 26.10 refuses it (NOT_IMPLEMENTED, `async_insert`
     /// is 1 by default) or inserts both.
@@ -1521,6 +1525,10 @@ mod tests {
         }
     }
 
+    /// Which statements are INSERTs that take their data from stdin. The
+    /// rules are those of `ParserInsertQuery` (ClickHouse 26.10); each `true`
+    /// case reads stdin in clickhouse-client 26.10, or fails with
+    /// NO_DATA_TO_INSERT when stdin is empty.
     #[test]
     fn insert_needs_data() {
         let cases: &[(&str, &[bool])] = &[

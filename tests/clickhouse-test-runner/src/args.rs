@@ -24,6 +24,9 @@ pub(crate) struct Options {
     /// `--async_insert` (1 by default): clickhouse-client then refuses an
     /// INSERT with inline data when stdin also has data.
     pub(crate) async_insert: bool,
+    /// A `--compatibility` value was given: it can change the default of
+    /// `async_insert`.
+    pub(crate) compatibility: bool,
 }
 
 impl Default for Options {
@@ -41,6 +44,7 @@ impl Default for Options {
             params: BTreeMap::new(),
             throw_if_no_data_to_insert: true,
             async_insert: true,
+            compatibility: false,
         }
     }
 }
@@ -225,6 +229,8 @@ pub(crate) fn parse_args(argv: &[String]) -> Result<Options, String> {
                     // The shim reads it only for an INSERT with inline data
                     // and data in stdin (`Runner`).
                     opts.async_insert = bool_setting(&value);
+                } else if setting == "compatibility" {
+                    opts.compatibility = !value.is_empty();
                 } else if SERVER_SETTINGS.contains(&setting.as_str()) {
                     opts.settings.insert(setting, value);
                 }

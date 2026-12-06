@@ -12,8 +12,8 @@ use crate::format::{OutputFormat, returns_rows, split_output_format};
 use crate::log::InvocationLog;
 use crate::render::{Context, render_cell, write_string};
 use crate::split::{
-    Statement, dollar_token_end, is_word_byte, leading_keyword, leading_word_is_call,
-    skip_block_comment, skip_line_comment, skip_quoted, skip_unicode_quoted,
+    Statement, dollar_token_end, has_top_level_word, heredoc_end, is_word_byte, leading_keyword,
+    leading_word_is_call, skip_block_comment, skip_line_comment, skip_quoted, skip_unicode_quoted,
     skip_whitespace_and_comments, starts_line_comment, starts_unicode_quote, unicode_unquoted,
     unquote_identifier, word_end,
 };
@@ -138,11 +138,16 @@ pub(crate) struct Runner<'a> {
     /// `async_insert`, from the command line or a `SET`. clickhouse-client
     /// reads it to refuse an INSERT with inline data and data in stdin.
     async_insert: bool,
+    /// A `compatibility` from the command line or a `SET`: it can change the
+    /// default of `async_insert`.
+    compatibility: bool,
     /// stdin is a terminal: clickhouse-client does not look for data there
     /// for an INSERT with inline data.
     stdin_terminal: bool,
-    /// The data that was read from stdin and not sent yet.
-    stdin: Option<Vec<u8>>,
+    /// The start of stdin that was read and not sent yet.
+    stdin_head: Vec<u8>,
+    /// All of stdin was read.
+    stdin_end: bool,
 }
 
 impl<'a> Runner<'a> {
@@ -178,8 +183,10 @@ impl<'a> Runner<'a> {
             implicit: false,
             throw_if_no_data: opts.throw_if_no_data_to_insert,
             async_insert: opts.async_insert,
+            compatibility: opts.compatibility,
             stdin_terminal,
-            stdin: None,
+            stdin_head: Vec::new(),
+            stdin_end: false,
         }
     }
 
@@ -217,7 +224,7 @@ impl<'a> Runner<'a> {
         let result = if st.needs_data {
             self.insert_data(&st.sql, data).await
         } else if st.inline_data && self.stdin_has_data(data)? {
-            Err(self.inline_and_stdin_data())
+            Err(self.inline_and_stdin_data(&st.sql))
         } else {
             self.execute(&st.sql, &mut output).await
         };
@@ -319,10 +326,12 @@ impl<'a> Runner<'a> {
     /// `Client::insert_formatted_with()`; the server reads the query from the
     /// URL and the data from the request body.
     async fn insert_data(&mut self, sql: &str, data: &mut dyn Read) -> Result<(), Failure> {
-        let bytes = match self.stdin.take() {
-            Some(bytes) => bytes,
-            None => read_stdin(data)?,
-        };
+        let mut bytes = std::mem::take(&mut self.stdin_head);
+        if !self.stdin_end {
+            data.read_to_end(&mut bytes)
+                .map_err(|e| Failure::Other(format!("read stdin: {e}")))?;
+            self.stdin_end = true;
+        }
         self.log.add("stdin_data_bytes", &bytes.len().to_string());
         if bytes.is_empty() {
             if !self.throw_if_no_data {
@@ -346,16 +355,29 @@ impl<'a> Runner<'a> {
     }
 
     /// Tells whether stdin has data for an INSERT with inline data. As
-    /// clickhouse-client, it does not look at a terminal, and the data stays
-    /// for the next INSERT that has no data in its text.
+    /// clickhouse-client (`isStdinNotEmptyAndValid`), it does not look at a
+    /// terminal, and it waits only for the first bytes, not for the end of
+    /// stdin. The data stays for the next INSERT that has no data in its
+    /// text.
     fn stdin_has_data(&mut self, data: &mut dyn Read) -> Result<bool, Failure> {
-        if self.stdin_terminal {
-            return Ok(false);
+        if self.stdin_terminal || self.stdin_end {
+            return Ok(!self.stdin_head.is_empty());
         }
-        if self.stdin.is_none() {
-            self.stdin = Some(read_stdin(data)?);
+        if !self.stdin_head.is_empty() {
+            return Ok(true);
         }
-        Ok(self.stdin.as_ref().is_some_and(|b| !b.is_empty()))
+        let mut buf = vec![0; 64 * 1024];
+        let n = loop {
+            match data.read(&mut buf) {
+                Ok(n) => break n,
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(e) => return Err(Failure::Other(format!("read stdin: {e}"))),
+            }
+        };
+        buf.truncate(n);
+        self.stdin_end = n == 0;
+        self.stdin_head = buf;
+        Ok(n > 0)
     }
 
     /// The failure of an INSERT with inline data when stdin also has data.
@@ -363,21 +385,31 @@ impl<'a> Runner<'a> {
     /// (`ClientBase::processParsedSingleQuery`; `async_insert` is 1 by
     /// default), and sends both data otherwise. The shim does not send both
     /// (one HTTP body of the two needs a separator that depends on the
-    /// format), so it stops with an error of its own there.
-    fn inline_and_stdin_data(&self) -> Failure {
-        if self.async_insert {
-            return Failure::Client {
-                code: NOT_IMPLEMENTED,
-                message: "Code: 48. DB::Exception: Processing async inserts with both inlined and \
-                          external data (from stdin or infile) is not supported. (NOT_IMPLEMENTED)"
+    /// format), so it stops with an error of its own there. It also stops
+    /// when it cannot tell whether the INSERT is asynchronous: the `SETTINGS`
+    /// of the statement and `compatibility` can change `async_insert`.
+    fn inline_and_stdin_data(&self, sql: &str) -> Failure {
+        if !self.async_insert {
+            return Failure::Other(
+                "clickhouse-test-runner: an INSERT with inline data and data in stdin is not \
+                 supported with async_insert = 0 (clickhouse-client inserts both)"
                     .to_owned(),
-            };
+            );
         }
-        Failure::Other(
-            "clickhouse-test-runner: an INSERT with inline data and data in stdin is not \
-             supported with async_insert = 0 (clickhouse-client inserts both)"
+        if self.compatibility || has_top_level_word(sql, "SETTINGS") {
+            return Failure::Other(
+                "clickhouse-test-runner: an INSERT with inline data and data in stdin is not \
+                 supported with SETTINGS in the INSERT or a compatibility setting \
+                 (clickhouse-client inserts both when they make async_insert 0)"
+                    .to_owned(),
+            );
+        }
+        Failure::Client {
+            code: NOT_IMPLEMENTED,
+            message: "Code: 48. DB::Exception: Processing async inserts with both inlined and \
+                      external data (from stdin or infile) is not supported. (NOT_IMPLEMENTED)"
                 .to_owned(),
-        )
+        }
     }
 
     /// Runs one statement and writes its result to `out`, block by block.
@@ -556,6 +588,7 @@ impl<'a> Runner<'a> {
                             self.throw_if_no_data = default || set_bool(&value)
                         }
                         "async_insert" => self.async_insert = default || set_bool(&value),
+                        "compatibility" => self.compatibility = !default && !value.is_empty(),
                         _ => {}
                     }
                 }
@@ -642,14 +675,6 @@ fn is_command(sql: &str) -> bool {
         )
 }
 
-/// Reads all of stdin.
-fn read_stdin(data: &mut dyn Read) -> Result<Vec<u8>, Failure> {
-    let mut bytes = Vec::new();
-    data.read_to_end(&mut bytes)
-        .map_err(|e| Failure::Other(format!("read stdin: {e}")))?;
-    Ok(bytes)
-}
-
 /// Reads the value of a Bool setting in a `SET` that the server accepted (a
 /// value of `parse_set_assignments`). The server takes a number as a Bool
 /// when it is 0 or 1 in any form (`00`, `0x0`, `-0`, `0.0`, `1_0` is 10 and
@@ -661,7 +686,8 @@ fn set_bool(value: &str) -> bool {
     }
     let lower = digits.to_ascii_lowercase();
     let mantissa = if let Some(hex) = lower.strip_prefix("0x") {
-        hex
+        // A hexadecimal float has its exponent after `p` (`0x1p-3`).
+        hex.split('p').next().unwrap_or_default()
     } else if let Some(bin) = lower.strip_prefix("0b") {
         bin
     } else {
@@ -809,6 +835,11 @@ pub(crate) fn parse_set_assignments(sql: &str) -> BTreeMap<String, String> {
             None => "1".to_owned(),
             Some(v) => match v.as_bytes().first() {
                 Some(b'\'' | b'`' | b'"') => unquote_identifier(v).unwrap_or_else(|| v.to_owned()),
+                // A heredoc is a string with no escapes: `$tag$text$tag$`.
+                Some(b'$') if heredoc_end(v.as_bytes(), 0) == Some(v.len()) => {
+                    let tag = v[1..].find('$').map_or(0, |k| k + 2);
+                    v[tag..v.len() - tag].to_owned()
+                }
                 _ => unicode_unquoted(v, false)
                     .or_else(|| unicode_unquoted(v, true))
                     .unwrap_or(v)
@@ -827,6 +858,15 @@ pub(crate) fn parse_set_assignments(sql: &str) -> BTreeMap<String, String> {
             }
             _ if starts_unicode_quote(b, j) => {
                 j = skip_unicode_quoted(b, j);
+                continue;
+            }
+            // A word, also with `$` in it, and a heredoc (`$$a, b$$`).
+            c if is_word_byte(c) => {
+                j = word_end(b, j);
+                continue;
+            }
+            b'$' => {
+                j = dollar_token_end(b, j);
                 continue;
             }
             b'(' | b'[' | b'{' => depth += 1,
@@ -962,6 +1002,15 @@ mod tests {
                 ),
             ])
         );
+        // A heredoc is a string with no escapes, also with a comma in it.
+        assert_eq!(
+            parse_set_assignments("SET param_d = $$sys\\tem$$, param_e = $t$a, b$t$, x = 1"),
+            BTreeMap::from([
+                ("param_d".to_owned(), "sys\\tem".to_owned()),
+                ("param_e".to_owned(), "a, b".to_owned()),
+                ("x".to_owned(), "1".to_owned()),
+            ])
+        );
         // A map is one value.
         assert_eq!(
             parse_set_assignments("SET param_m = {'a': [1, 2], 'b': {3: 4}}, max_threads = 1"),
@@ -997,13 +1046,13 @@ mod tests {
     #[test]
     fn bool_values_of_set() {
         for value in [
-            "0", "00", "0x0", "0X00", "0b0", "0.0", "0e0", "0E5", "-0", "+0", "0_0", "false",
-            "FALSE", "False",
+            "0", "00", "0x0", "0X00", "0x0p0", "0x0P3", "0b0", "0.0", "0e0", "0E5", "-0", "+0",
+            "0_0", "false", "FALSE", "False",
         ] {
             assert!(!set_bool(value), "{value}");
         }
         for value in [
-            "1", "01", "0x1", "0b1", "1.0", "1e0", "true", "TRUE", "True",
+            "1", "01", "0x1", "0x1p0", "0b1", "1.0", "1e0", "true", "TRUE", "True",
         ] {
             assert!(set_bool(value), "{value}");
         }
