@@ -355,18 +355,12 @@ fn insert_body(sql: &str) -> Option<InsertBody> {
             return None;
         }
         let mut next = t.next();
-        // `PARTITION BY <expression>`, up to the next clause.
+        // `PARTITION BY <expression>`.
         if next.is_some_and(|(_, k)| k.is_word("PARTITION")) {
             if !t.next()?.1.is_word("BY") {
                 return None;
             }
-            next = t.next();
-            while let Some((_, k)) = next
-                && !starts_insert_body(k)
-                && !k.is_word("SETTINGS")
-            {
-                next = t.next();
-            }
+            next = Some(expression_end(&mut t)?);
         }
         next
     } else {
@@ -376,8 +370,10 @@ fn insert_body(sql: &str) -> Option<InsertBody> {
             return None;
         }
         let mut peek = t;
-        while matches!(peek.next(), Some((_, Tok::Punct(b'.')))) {
-            peek.next()?;
+        if matches!(peek.next(), Some((_, Tok::Punct(b'.')))) {
+            if !matches!(peek.next()?.1, Tok::Word(_) | Tok::Name) {
+                return None;
+            }
             t = peek;
         }
         t.next()
@@ -394,14 +390,8 @@ fn insert_body(sql: &str) -> Option<InsertBody> {
     {
         return Some(InsertBody::Infile);
     }
-    // `SETTINGS a = 1, ...`, up to the body.
     if next.is_some_and(|(_, k)| k.is_word("SETTINGS")) {
-        next = t.next();
-        while let Some((_, k)) = next
-            && !starts_insert_body(k)
-        {
-            next = t.next();
-        }
+        next = Some(settings_end(&mut t)?);
     }
     let (pos, tok) = next?;
     match tok {
@@ -412,6 +402,100 @@ fn insert_body(sql: &str) -> Option<InsertBody> {
         // Another token: the parser refuses the INSERT (`INSERT INTO t typo
         // VALUES`), and the server reports the error.
         _ => None,
+    }
+}
+
+/// Reads the list of `SETTINGS a = 1, ...` (`ParserSetQuery`) after the
+/// SETTINGS keyword: names (`a`, `a.b`, quoted), each with `=` and a value (a
+/// literal with an optional sign, a string, a query parameter, a map, an
+/// array or tuple, `DEFAULT`, `disk(...)`) or with no value (`= true`).
+/// Returns the token after the list, or `None` when the parser refuses it
+/// (`SETTINGS max_threads = 1 typo`) or the text ends.
+fn settings_end<'a>(t: &mut Tokens<'a>) -> Option<(usize, Tok<'a>)> {
+    loop {
+        if !matches!(t.next()?.1, Tok::Word(_) | Tok::Name) {
+            return None;
+        }
+        let mut next = t.next()?;
+        while next.1 == Tok::Punct(b'.') {
+            if !matches!(t.next()?.1, Tok::Word(_) | Tok::Name) {
+                return None;
+            }
+            next = t.next()?;
+        }
+        if next.1 == Tok::Punct(b'=') {
+            let mut value = t.next()?.1;
+            if matches!(value, Tok::Punct(b'-' | b'+')) {
+                value = t.next()?.1;
+            }
+            // `.5`
+            if value == Tok::Punct(b'.') {
+                value = t.next()?.1;
+            }
+            next = t.next()?;
+            match value {
+                Tok::Word(w) if w.eq_ignore_ascii_case("disk") => {
+                    if matches!(next.1, Tok::Group { .. }) {
+                        next = t.next()?;
+                    }
+                }
+                Tok::Word(_) | Tok::Name | Tok::Group { .. } => {}
+                Tok::Punct(_) => return None,
+            }
+        }
+        if next.1 != Tok::Punct(b',') {
+            return Some(next);
+        }
+    }
+}
+
+/// Reads the expression of `PARTITION BY` (`ParserExpressionWithOptionalAlias`
+/// with no alias without AS): operands (a word, a name or a literal, a group,
+/// a call `f(...)`) joined by operators (punctuation and the keyword
+/// operators), then `AS <alias>`. Returns the token after it, which can be the
+/// column list; `None` when the text ends. Two operands with no operator
+/// between them (`PARTITION BY v w`) end the expression at the second one,
+/// which the caller refuses.
+fn expression_end<'a>(t: &mut Tokens<'a>) -> Option<(usize, Tok<'a>)> {
+    // Words that join two operands, and words before an operand.
+    const INFIX: &[&str] = &[
+        "AND", "OR", "NOT", "IS", "IN", "LIKE", "ILIKE", "BETWEEN", "DIV", "MOD", "REGEXP",
+        "GLOBAL", "WHEN", "THEN", "ELSE",
+    ];
+    const PREFIX: &[&str] = &["NOT", "CASE", "WHEN", "THEN", "ELSE"];
+    let mut operand = true;
+    // The token before is a word: a `(` after it is a call.
+    let mut call = false;
+    loop {
+        let (pos, tok) = t.next()?;
+        let was_call = std::mem::take(&mut call);
+        if operand {
+            match tok {
+                Tok::Word(w) if is_one_of(PREFIX, w) => {}
+                Tok::Word(_) => {
+                    operand = false;
+                    call = true;
+                }
+                Tok::Name | Tok::Group { .. } => operand = false,
+                Tok::Punct(b';' | b',') => return Some((pos, tok)),
+                // A sign, or another operator that the server checks.
+                Tok::Punct(_) => {}
+            }
+            continue;
+        }
+        match tok {
+            Tok::Group { .. } if was_call => {}
+            Tok::Word(w) if w.eq_ignore_ascii_case("AS") => {
+                if !matches!(t.next()?.1, Tok::Word(_) | Tok::Name) {
+                    return None;
+                }
+                return t.next();
+            }
+            Tok::Word(w) if is_one_of(INFIX, w) => operand = true,
+            Tok::Word(w) if w.eq_ignore_ascii_case("END") => {}
+            Tok::Punct(c) if c != b';' && c != b',' => operand = true,
+            _ => return Some((pos, tok)),
+        }
     }
 }
 
@@ -486,6 +570,20 @@ impl<'a> Tokens<'a> {
                     query: group_is_query(b, i),
                 },
             ),
+            // A number: `1`, `0.5`, `1e-5`, `0x1F`.
+            _ if c.is_ascii_digit() => {
+                let mut j = word_end(b, i);
+                if b.get(j) == Some(&b'.') {
+                    j = word_end(b, j + 1);
+                }
+                if matches!(b[j - 1], b'e' | b'E')
+                    && matches!(b.get(j), Some(b'-' | b'+'))
+                    && b.get(j + 1).is_some_and(u8::is_ascii_digit)
+                {
+                    j = word_end(b, j + 1);
+                }
+                (j, Tok::Word(&self.s[i..j]))
+            }
             // The lexer of ClickHouse reads `$` as a letter of a word
             // (`$format`, `a$format`).
             _ if is_word_byte(c) || c == b'$' => {
@@ -676,9 +774,11 @@ fn top_level_words(sql: &str) -> Vec<&str> {
 }
 
 /// SQL words that can follow a column or an alias named `format`, as in
-/// `INSERT INTO t SELECT format FROM s`. No input or output format has such a
-/// name, so after FORMAT they show an identifier, not the FORMAT clause.
+/// `INSERT INTO t SELECT format FROM s` or `SELECT ALL format FORMAT CSV`. No
+/// input or output format has such a name, so after FORMAT they show an
+/// identifier, not the FORMAT clause.
 const CLAUSE_KEYWORDS: &[&str] = &[
+    "FORMAT",
     "FROM",
     "WHERE",
     "PREWHERE",
@@ -1400,6 +1500,17 @@ mod tests {
                 &["SELECT 1 AS a$x$;", "SELECT 2 AS b$x$"],
             ),
             (
+                // A `;` just after the format name ends the INSERT
+                // (SYNTAX_ERROR), also after a column `format` at the start of
+                // the select list.
+                "a column named format after SELECT ALL",
+                "INSERT INTO t FROM input('format String') SELECT ALL format FORMAT CSV;\nSELECT 1;",
+                &[
+                    "INSERT INTO t FROM input('format String') SELECT ALL format FORMAT CSV;",
+                    "SELECT 1;",
+                ],
+            ),
+            (
                 // The lexer reads `1` as a number: `$a$` starts a heredoc.
                 "a number ends at a dollar sign",
                 "SELECT 1$a$; SELECT 2 AS $a$",
@@ -1572,6 +1683,32 @@ mod tests {
                 "INSERT INTO t SELECT DISTINCT format FROM input('format UInt8') FORMAT CSV",
                 &[true],
             ),
+            // FORMAT where the select list starts (`SELECT ALL`, `TOP 1`,
+            // `DISTINCT ON (...)`) and after LIMIT or OFFSET is a name.
+            (
+                "INSERT INTO t FROM input('format String') SELECT ALL format FORMAT CSV",
+                &[true],
+            ),
+            (
+                "INSERT INTO t FROM input('format String') SELECT TOP 1 format FORMAT CSV",
+                &[true],
+            ),
+            (
+                "INSERT INTO t FROM input('format String') SELECT DISTINCT ON (format) format FORMAT CSV",
+                &[true],
+            ),
+            (
+                "INSERT INTO t FROM input('format UInt8') SELECT toString(format) LIMIT format FORMAT CSV",
+                &[true],
+            ),
+            (
+                "INSERT INTO t FROM input('format UInt8') SELECT toString(format) OFFSET format FORMAT CSV",
+                &[true],
+            ),
+            (
+                "INSERT INTO t SELECT * FROM input('format String') LIMIT 1 FORMAT CSV",
+                &[true],
+            ),
             // The format name is the next token after FORMAT.
             ("INSERT INTO t FORMAT \"CSV\"", &[true]),
             ("INSERT INTO t FORMAT /* c */ CSV", &[true]),
@@ -1587,6 +1724,32 @@ mod tests {
             ),
             ("INSERT INTO t (a, b,) VALUES", &[true]),
             (
+                "INSERT INTO t SETTINGS async_insert = true, `max_threads` = 2 VALUES",
+                &[true],
+            ),
+            ("INSERT INTO t SETTINGS async_insert VALUES", &[true]),
+            ("INSERT INTO t SETTINGS a.b = 1 VALUES", &[true]),
+            (
+                "INSERT INTO t SETTINGS max_threads = DEFAULT VALUES",
+                &[true],
+            ),
+            (
+                "INSERT INTO t SETTINGS x = 0.5, y = 1e-5, z = .5, w = -1 VALUES",
+                &[true],
+            ),
+            (
+                "INSERT INTO FUNCTION null('v UInt8') PARTITION BY v AS w VALUES",
+                &[true],
+            ),
+            (
+                "INSERT INTO FUNCTION null('v UInt8') PARTITION BY v % 2 + intDiv(v, 3) VALUES",
+                &[true],
+            ),
+            (
+                "INSERT INTO FUNCTION null('v UInt8') PARTITION BY (v, 1) (v) VALUES",
+                &[true],
+            ),
+            (
                 "INSERT INTO t (a) FROM INFILE '/dev/null' COMPRESSION 'none' SETTINGS max_threads = 1 FORMAT CSV",
                 &[false],
             ),
@@ -1595,6 +1758,27 @@ mod tests {
             ("INSERT INTO t typo VALUES", &[false]),
             ("INSERT INTO t (a) typo VALUES", &[false]),
             ("INSERT INTO FUNCTION null('v UInt8') typo VALUES", &[false]),
+            (
+                "INSERT INTO t SETTINGS max_threads = 1 typo VALUES",
+                &[false],
+            ),
+            (
+                "INSERT INTO t SETTINGS max_threads = 1 typo FORMAT CSV",
+                &[false],
+            ),
+            (
+                "INSERT INTO t SETTINGS max_threads = 1 + 1 VALUES",
+                &[false],
+            ),
+            ("INSERT INTO default.t.x VALUES", &[false]),
+            (
+                "INSERT INTO FUNCTION null('v UInt8') PARTITION BY v w VALUES",
+                &[false],
+            ),
+            (
+                "INSERT INTO FUNCTION null('v UInt8') PARTITION BY v w z VALUES",
+                &[false],
+            ),
         ];
         for (input, want) in cases {
             let got: Vec<bool> = split_statements(input)

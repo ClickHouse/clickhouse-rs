@@ -870,17 +870,27 @@ fn lexer_and_insert_forms() {
             format!("INSERT INTO {t} FROM input('v String') SELECT v AS format FORMAT CSV"),
             b"seven\n",
         ),
+        (
+            format!("INSERT INTO {t} FROM input('format String') SELECT ALL format FORMAT CSV"),
+            b"eight\n",
+        ),
     ] {
         let (got, err, code) = shim_stdin(&["--query", &query], data);
         assert_eq!((got.as_str(), code), ("", 0), "{query}: {err}");
     }
-    assert_eq!(rows(), "five\nfour\none\nseven\nsix\nthree\ntwo\n");
+    assert_eq!(rows(), "eight\nfive\nfour\none\nseven\nsix\nthree\ntwo\n");
 
     // An INSERT that the parser refuses goes to the server, also with no
     // data and `throw_if_no_data_to_insert` 0.
-    let query = format!("INSERT INTO {t} typo VALUES");
-    let (_, err, code) = shim_stdin(&["--throw_if_no_data_to_insert=0", "--query", &query], b"");
-    assert_eq!(code, 62, "{err}");
+    for query in [
+        format!("INSERT INTO {t} typo VALUES"),
+        format!("INSERT INTO {t} SETTINGS max_threads = 1 typo VALUES"),
+        format!("INSERT INTO default.{t}.x VALUES"),
+    ] {
+        let (_, err, code) =
+            shim_stdin(&["--throw_if_no_data_to_insert=0", "--query", &query], b"");
+        assert_eq!(code, 62, "{query}: {err}");
+    }
 
     // `*` after an operand is the multiplication, and after `TOP 1` or
     // `DISTINCT ON (...)` the asterisk; `$` is a letter of a word; the escapes

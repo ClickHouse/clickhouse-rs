@@ -100,12 +100,14 @@ pub(crate) fn split_output_format(sql: &str) -> (String, OutputFormat) {
 /// A `format` after such a word is an identifier, as in `SELECT format result`
 /// (the column `format` with the alias `result`), not the FORMAT clause. The
 /// FORMAT clause comes after a complete query, so never after these words.
-/// Words that are often column names (`table`, `offset`) are not here: in
-/// `ORDER BY table FORMAT Vertical` the word ends an operand.
+/// Where an operand starts, these words are names (`ORDER BY offset FORMAT
+/// Vertical`, `word_ends_operand`). Words that are often column names and
+/// can also be an alias (`table`) are not here: in `ORDER BY x table FORMAT
+/// Vertical` the word ends an operand.
 const OPERAND_KEYWORDS: &[&str] = &[
     "SELECT", "DISTINCT", "FROM", "JOIN", "WHERE", "PREWHERE", "HAVING", "QUALIFY", "BY", "ON",
     "USING", "AND", "OR", "NOT", "IN", "LIKE", "ILIKE", "BETWEEN", "AS", "WHEN", "THEN", "ELSE",
-    "CASE", "DIV", "MOD", "REGEXP",
+    "CASE", "DIV", "MOD", "REGEXP", "LIMIT", "OFFSET",
 ];
 
 /// The words of `OPERAND_KEYWORDS` that can also start an operand. The other
@@ -154,9 +156,9 @@ struct Prev<'a> {
     top: bool,
     /// The ON of `DISTINCT ON`.
     distinct_on: bool,
-    /// The end of `TOP <n>`, `TOP (<n>)`, `WITH TIES` or `DISTINCT ON (...)`:
-    /// the select list starts after it.
-    list_start: bool,
+    /// The end of `TOP <n>` or `TOP (<n>)`, and the WITH after it.
+    top_count: bool,
+    top_with: bool,
 }
 
 /// Calls `f` with the start and the end of each top-level FORMAT word of
@@ -171,8 +173,9 @@ fn scan_format_keywords<T>(sql: &str, mut f: impl FnMut(usize, usize) -> Option<
     // identifier. A `.` does not change it (`t.x`, the number `2.`).
     let mut after_operand = false;
     let mut prev = Prev::default();
-    // The depth of the `(` of `TOP (<n>)` or `DISTINCT ON (...)`.
-    let mut list_paren: Option<i32> = None;
+    // The depth of the `(` of `TOP (<n>)` or `DISTINCT ON (...)`, and if it
+    // is the one of TOP.
+    let mut list_paren: Option<(i32, bool)> = None;
     // The first token of the statement, and a top-level SELECT or WITH
     // before.
     let first = skip_whitespace_and_comments(b, 0);
@@ -217,7 +220,7 @@ fn scan_format_keywords<T>(sql: &str, mut f: impl FnMut(usize, usize) -> Option<
             }
             b'(' | b'[' => {
                 if c == b'(' && (before.top || before.distinct_on) {
-                    list_paren = Some(depth);
+                    list_paren = Some((depth, before.top));
                 }
                 depth += 1;
                 i += 1;
@@ -226,10 +229,15 @@ fn scan_format_keywords<T>(sql: &str, mut f: impl FnMut(usize, usize) -> Option<
             b')' | b']' => {
                 depth -= 1;
                 i += 1;
+                // After `TOP (<n>)` and `DISTINCT ON (...)` the select list
+                // starts.
                 after_operand = true;
-                if list_paren == Some(depth) {
+                if let Some((d, top)) = list_paren
+                    && d == depth
+                {
                     list_paren = None;
-                    prev.list_start = true;
+                    after_operand = false;
+                    prev.top_count = top;
                 }
             }
             b'}' => {
@@ -242,10 +250,7 @@ fn scan_format_keywords<T>(sql: &str, mut f: impl FnMut(usize, usize) -> Option<
                 // alias `TSV`). Elsewhere it is the asterisk of all columns
                 // (`SELECT *`, `t.*`, `count(*)`, `SELECT ALL *`, `SELECT TOP
                 // 1 *`, `SELECT DISTINCT ON (a) *`), which ends an operand.
-                let asterisk = !after_operand
-                    || before.dot
-                    || before.list_start
-                    || word_before.is_some_and(|w| w.eq_ignore_ascii_case("ALL"));
+                let asterisk = !after_operand || before.dot;
                 i += 1;
                 after_operand = asterisk;
             }
@@ -277,6 +282,13 @@ fn scan_format_keywords<T>(sql: &str, mut f: impl FnMut(usize, usize) -> Option<
                 );
                 let is = |k: &str| word.eq_ignore_ascii_case(k);
                 let after = |k: &str| word_before.is_some_and(|w| w.eq_ignore_ascii_case(k));
+                // The select list starts after `SELECT ALL`, `TOP <n>` and its
+                // `WITH TIES` (not the `WITH TIES` of `FETCH` or `LIMIT`): an
+                // operand comes next (`SELECT ALL format x`).
+                let top_count = before.top && word.as_bytes()[0].is_ascii_digit();
+                if (is("ALL") && after("SELECT")) || top_count || (is("TIES") && before.top_with) {
+                    after_operand = false;
+                }
                 prev = Prev {
                     word: Some(word),
                     set_distinct: is("DISTINCT")
@@ -285,8 +297,8 @@ fn scan_format_keywords<T>(sql: &str, mut f: impl FnMut(usize, usize) -> Option<
                         && word_before
                             .is_some_and(|w| is_one_of(&["SELECT", "DISTINCT", "ALL"], w)),
                     distinct_on: is("ON") && after("DISTINCT"),
-                    list_start: (before.top && word.as_bytes()[0].is_ascii_digit())
-                        || (is("TIES") && after("WITH")),
+                    top_count,
+                    top_with: is("WITH") && before.top_count,
                     ..Prev::default()
                 };
                 select_before |= depth == 0 && is("SELECT");
@@ -863,6 +875,70 @@ mod tests {
             ),
             ("SELECT one.* FORMAT TSV", "SELECT one.* ", "TSV", true),
             ("SELECT TOP 1 * FORMAT TSV", "SELECT TOP 1 * ", "TSV", true),
+            (
+                "SELECT TOP (1) WITH TIES * FORMAT TSV",
+                "SELECT TOP (1) WITH TIES * ",
+                "TSV",
+                true,
+            ),
+            // The `WITH TIES` of FETCH and LIMIT ends the query (02790).
+            (
+                "SELECT 1 ORDER BY 1 FETCH FIRST 5 ROWS WITH TIES FORMAT TSV",
+                "SELECT 1 ORDER BY 1 FETCH FIRST 5 ROWS WITH TIES ",
+                "TSV",
+                true,
+            ),
+            (
+                "SELECT 1 ORDER BY 1 LIMIT 1 WITH TIES FORMAT TSV",
+                "SELECT 1 ORDER BY 1 LIMIT 1 WITH TIES ",
+                "TSV",
+                true,
+            ),
+            // Where the select list starts, `format` is a name.
+            (
+                "WITH 7 AS format SELECT ALL format TSV",
+                "WITH 7 AS format SELECT ALL format TSV",
+                "TabSeparated",
+                true,
+            ),
+            (
+                "WITH 7 AS format SELECT TOP 1 format TSV",
+                "WITH 7 AS format SELECT TOP 1 format TSV",
+                "TabSeparated",
+                true,
+            ),
+            (
+                "WITH 7 AS format SELECT TOP (1) format TSV",
+                "WITH 7 AS format SELECT TOP (1) format TSV",
+                "TabSeparated",
+                true,
+            ),
+            (
+                "WITH 7 AS format SELECT DISTINCT ON (1) format TSV",
+                "WITH 7 AS format SELECT DISTINCT ON (1) format TSV",
+                "TabSeparated",
+                true,
+            ),
+            // LIMIT and OFFSET are keywords after an operand, and names
+            // where an operand starts.
+            (
+                "SELECT number FROM numbers(3) ORDER BY number LIMIT 1 OFFSET 1 FORMAT TSV",
+                "SELECT number FROM numbers(3) ORDER BY number LIMIT 1 OFFSET 1 ",
+                "TSV",
+                true,
+            ),
+            (
+                "WITH 1 AS offset SELECT offset FORMAT TSV",
+                "WITH 1 AS offset SELECT offset ",
+                "TSV",
+                true,
+            ),
+            (
+                "SELECT 1 offset FORMAT TSV",
+                "SELECT 1 offset FORMAT TSV",
+                "TabSeparated",
+                true,
+            ),
             (
                 "SELECT TOP (1) * FORMAT TSV",
                 "SELECT TOP (1) * ",
