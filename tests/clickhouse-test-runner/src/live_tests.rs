@@ -84,6 +84,14 @@ fn render_matches_server() {
         "arrayJoin([1e15, 1e21, 1.5e-7, 0.1 + 0.2, nan, inf, -inf, -0., 5e-324, 1e-6, 123456789012345680000])",
         "toFloat32(0.1), toFloat32(3.4028235e38), toFloat32(16777216), toFloat32(1e-7), toFloat32(-0.)",
         "toBFloat16(1.5), toBFloat16(0.1), toBFloat16(1e20), toBFloat16(-3.14159)",
+        // Two shortest texts equally near the value (x.25 and x.75 in these
+        // ranges): the server takes the even last digit.
+        "toFloat32(3812504.25), toFloat64(2056305566268863.25)",
+        "toFloat32(2097152 + number * 0.25), -toFloat32(4194300 - number * 0.25) FROM numbers(4096)",
+        "toFloat64(pow(2, 50) + number * 0.25), toFloat64(pow(2, 52) - number * 0.5) FROM numbers(4096)",
+        // Any bit pattern.
+        "reinterpretAsFloat32(toUInt32(sipHash64(number) % 4294967296)), reinterpretAsFloat64(sipHash64(number, 1)) FROM numbers(20000)",
+        "[reinterpretAsFloat32(toUInt32(sipHash64(number, 2) % 4294967296))], reinterpret(toUInt16(number), 'BFloat16') FROM numbers(65536)",
         // `0/0` and `sqrt(-1)` are NaN with the sign bit set; the server writes `nan`.
         "0/0, -(0/0), sqrt(-1), [0/0], tuple(0/0), toFloat32(0/0), toBFloat16(0/0), toNullable(0/0)",
         // Decimals.
@@ -180,6 +188,17 @@ fn output_formats() {
         ),
         ("SELECT 'x\\ty' FORMAT TSVRaw", "x\ty\n"),
         ("SELECT ['x\\ty'] FORMAT TSVRaw", "['x\\ty']\n"),
+        // A top-level Enum label is not escaped either; a nested one is.
+        (
+            "SELECT CAST('a\\tb' AS Enum8('a\\tb' = 1)) FORMAT TSVRaw",
+            "a\tb\n",
+        ),
+        (
+            "SELECT CAST('a\\\\b\\nc' AS Nullable(Enum16('a\\\\b\\nc' = 1000))), \
+             CAST(NULL AS Nullable(Enum8('a' = 1))), [CAST('a\\tb' AS Enum8('a\\tb' = 1))] \
+             FORMAT TSVRaw",
+            "a\\b\nc\t\\N\t['a\\tb']\n",
+        ),
         ("SELECT 1 FORMAT Null", ""),
         ("SELECT 1 FORMAT `Null`", ""),
         ("SELECT 1 FORMAT tsv SETTINGS max_threads = 1", "1\n"),
@@ -323,16 +342,16 @@ fn backup_and_restore() {
     if !live() {
         return;
     }
+    let table = OwnTable::new("shim_live_backup");
+    let t = table.name();
     let script = [
-        "DROP TABLE IF EXISTS shim_live_backup;",
-        "CREATE TABLE shim_live_backup (x UInt8) ENGINE = Memory;",
-        "INSERT INTO shim_live_backup VALUES (7);",
-        "BACKUP TABLE shim_live_backup TO Memory('shim_live_backup');",
-        "DROP TABLE shim_live_backup;",
-        "RESTORE TABLE shim_live_backup FROM Memory('shim_live_backup');",
-        "SELECT x FROM shim_live_backup;",
-        "BACKUP TABLE shim_live_backup TO Null FORMAT Null;",
-        "DROP TABLE shim_live_backup;",
+        format!("CREATE TABLE {t} (x UInt8) ENGINE = Memory;"),
+        format!("INSERT INTO {t} VALUES (7);"),
+        format!("BACKUP TABLE {t} TO Memory('{t}');"),
+        format!("DROP TABLE {t};"),
+        format!("RESTORE TABLE {t} FROM Memory('{t}');"),
+        format!("SELECT x FROM {t};"),
+        format!("BACKUP TABLE {t} TO Null FORMAT Null;"),
     ]
     .join("\n");
     let (got, err, code) = shim(&script);
@@ -443,25 +462,72 @@ fn statement_forms() {
         "CREATE TEMPORARY TABLE t (s String);\nINSERT INTO t FORMAT TSV\nA\nAB \n\nSELECT hex(s) FROM t;",
     );
     assert_eq!((got.as_str(), code), ("41\n414220\n", 0), "{err}");
+}
 
-    // The mutation cannot finish ('x' is not a number), so it waits until
-    // KILL MUTATION stops it, and KILL MUTATION writes it as a row.
-    let script = [
-        "DROP TABLE IF EXISTS shim_live_kill;",
-        "CREATE TABLE shim_live_kill (v String) ENGINE = MergeTree ORDER BY tuple();",
-        "INSERT INTO shim_live_kill VALUES ('x');",
-        "ALTER TABLE shim_live_kill MODIFY COLUMN v UInt64 SETTINGS mutations_sync = 2; -- { serverError UNFINISHED }",
-        "KILL MUTATION WHERE database = currentDatabase() AND table = 'shim_live_kill';",
-        "DROP TABLE shim_live_kill;",
-    ]
-    .join("\n");
-    let (got, err, code) = shim(&script);
-    assert_eq!(code, 0, "{err}");
-    assert!(
-        got.starts_with("waiting\tdefault\tshim_live_kill\tmutation_2.txt\t")
-            && got.lines().count() == 1,
-        "{got:?}"
-    );
+/// `KILL MUTATION` returns rows. Two runs at the same time (for example, of
+/// this test on one server) each use and drop only their own table.
+#[test]
+fn kill_mutation() {
+    if !live() {
+        return;
+    }
+    let runs: Vec<_> = (0..2)
+        .map(|_| {
+            std::thread::spawn(|| {
+                let table = OwnTable::new("shim_live_kill");
+                let t = table.name();
+                // The mutation cannot finish ('x' is not a number), so it
+                // waits until KILL MUTATION stops it, and KILL MUTATION writes
+                // it as a row.
+                let script = [
+                    format!("CREATE TABLE {t} (v String) ENGINE = MergeTree ORDER BY tuple();"),
+                    format!("INSERT INTO {t} VALUES ('x');"),
+                    format!(
+                        "ALTER TABLE {t} MODIFY COLUMN v UInt64 SETTINGS mutations_sync = 2; \
+                         -- {{ serverError UNFINISHED }}"
+                    ),
+                    format!("KILL MUTATION WHERE database = currentDatabase() AND table = '{t}';"),
+                ]
+                .join("\n");
+                let (got, err, code) = shim(&script);
+                assert_eq!(code, 0, "{err}");
+                assert!(
+                    got.starts_with(&format!("waiting\tdefault\t{t}\tmutation_2.txt\t"))
+                        && got.lines().count() == 1,
+                    "{got:?}"
+                );
+            })
+        })
+        .collect();
+    for run in runs {
+        run.join().unwrap();
+    }
+}
+
+/// A table of one test run, with a name that no other run uses. Dropped at the
+/// end of the test, also when the test fails.
+struct OwnTable(String);
+
+impl OwnTable {
+    fn new(prefix: &str) -> Self {
+        static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Self(format!("{prefix}_{}_{nanos}_{n}", std::process::id()))
+    }
+
+    fn name(&self) -> &str {
+        &self.0
+    }
+}
+
+impl Drop for OwnTable {
+    fn drop(&mut self) {
+        let _ = shim(&format!("DROP TABLE IF EXISTS {}", self.0));
+    }
 }
 
 /// After `SET dialect`, every statement runs as a query, without its

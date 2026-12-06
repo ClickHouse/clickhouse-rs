@@ -40,7 +40,7 @@ pub(crate) struct Context {
 }
 
 /// Renders one top-level value. With `raw` (the `TSVRaw` formats), a
-/// top-level string is written without escapes.
+/// top-level string or Enum label is written without escapes.
 pub(crate) fn render_cell(
     out: &mut Vec<u8>,
     ty: &DataTypeNode,
@@ -48,21 +48,33 @@ pub(crate) fn render_cell(
     raw: bool,
     ctx: &Context,
 ) -> Result<(), String> {
-    if raw
-        && let Value::Bytes(s) = v
-        && is_string_type(ty)
-    {
-        out.extend_from_slice(s);
-        return Ok(());
+    if raw {
+        match (crate::value::unwrap_value_type(ty), v) {
+            (DataTypeNode::String | DataTypeNode::FixedString(_), Value::Bytes(s)) => {
+                out.extend_from_slice(s);
+                return Ok(());
+            }
+            (enum_ty @ DataTypeNode::Enum(_, names), Value::Int(n)) => {
+                out.extend_from_slice(enum_name(enum_ty, names, *n)?.as_bytes());
+                return Ok(());
+            }
+            _ => {}
+        }
     }
     render_value(out, ty, v, false, ctx)
 }
 
-fn is_string_type(ty: &DataTypeNode) -> bool {
-    matches!(
-        crate::value::unwrap_value_type(ty),
-        DataTypeNode::String | DataTypeNode::FixedString(_)
-    )
+/// The label of the value `n` of the Enum type `ty`.
+fn enum_name<'a>(
+    ty: &DataTypeNode,
+    names: &'a std::collections::HashMap<i16, String>,
+    n: i128,
+) -> Result<&'a str, String> {
+    i16::try_from(n)
+        .ok()
+        .and_then(|n| names.get(&n))
+        .map(String::as_str)
+        .ok_or_else(|| format!("clickhouse-test-runner: no name for the value {n} of {ty}"))
 }
 
 fn mismatch(ty: &DataTypeNode, v: &Value<'_>) -> String {
@@ -117,13 +129,7 @@ pub(crate) fn render_value(
         }
         (T::String | T::FixedString(_), Value::Bytes(s)) => write_string(out, s, nested),
         (T::Enum(_, names), Value::Int(n)) => {
-            let name = i16::try_from(*n)
-                .ok()
-                .and_then(|n| names.get(&n))
-                .ok_or_else(|| {
-                    format!("clickhouse-test-runner: no name for the value {n} of {ty}")
-                })?;
-            write_string(out, name.as_bytes(), nested)
+            write_string(out, enum_name(ty, names, *n)?.as_bytes(), nested)
         }
         (T::UUID, Value::Uuid(u)) => write_quoted_if(out, &u.to_string(), nested),
         (T::IPv4, Value::Ipv4(ip)) => write_quoted_if(out, &ip.to_string(), nested),
@@ -240,7 +246,8 @@ fn write_quoted_if(out: &mut Vec<u8>, s: &str, nested: bool) {
 }
 
 /// Writes a float as ClickHouse does: the shortest text that reads back as
-/// the same value, in positional notation when the decimal exponent is in
+/// the same value (of those, the nearest one; on a tie, the one with the even
+/// last digit), in positional notation when the decimal exponent is in
 /// [-6, 21), else in scientific notation without a `+` sign or exponent
 /// padding (`1e21`, `1.5e-7`). This is the layout of JavaScript's
 /// `Number.prototype.toString`.
@@ -256,15 +263,38 @@ pub(crate) fn format_float64(f: f64) -> String {
     if f == 0.0 {
         return if f.is_sign_negative() { "-0" } else { "0" }.into();
     }
-    // `{:e}` writes the shortest digits that read back as the same value.
-    layout_float(&format!("{f:e}"))
+    layout_float(&shortest_digits(f))
 }
 
 pub(crate) fn format_float32(f: f32) -> String {
     if f.is_nan() || f.is_infinite() || f == 0.0 {
         return format_float64(f64::from(f));
     }
-    layout_float(&format!("{f:e}"))
+    layout_float(&shortest_digits(f))
+}
+
+/// The shortest digits that read back as `f`, in the form of `{:e}`
+/// (`d.dddde-X`). When two texts of that length are equally near `f`, the
+/// server (Dragonbox) takes the one with the even last digit, and `{:e}` can
+/// take the other one (`3812504.3` for the `Float32` 3812504.25). `{:.Ne}`
+/// rounds the exact value of `f` to
+/// N + 1 digits, ties to even: when that text also reads back as `f`, it is the
+/// text of the server.
+fn shortest_digits<T>(f: T) -> String
+where
+    T: Copy + PartialEq + std::fmt::LowerExp + std::str::FromStr,
+{
+    let shortest = format!("{f:e}");
+    let mantissa = shortest
+        .split_once('e')
+        .map_or(shortest.as_str(), |(m, _)| m);
+    let len = mantissa.bytes().filter(u8::is_ascii_digit).count();
+    let nearest = format!("{f:.*e}", len.saturating_sub(1));
+    if nearest != shortest && nearest.parse::<T>().is_ok_and(|g| g == f) {
+        nearest
+    } else {
+        shortest
+    }
 }
 
 /// Lays out `d.ddddde-X` (the output of `{:e}`) as JavaScript does.
@@ -650,6 +680,81 @@ mod tests {
         assert_eq!(format_float32(0.1), "0.1");
         assert_eq!(format_float32(3.402_823_5e38), "3.4028235e38");
         assert_eq!(format_float32(16_777_216.0), "16777216");
+    }
+
+    /// Two shortest texts are equally near the value: the server takes the one
+    /// with the even last digit. The expected text is what ClickHouse 26.10
+    /// writes for FORMAT TSV.
+    #[test]
+    #[expect(
+        clippy::excessive_precision,
+        reason = "each literal is the exact value, half-way between two shortest texts"
+    )]
+    fn float_ties() {
+        for (f, want) in [
+            (3_812_504.25f32, "3812504.2"),
+            (-3_812_504.25, "-3812504.2"),
+            (2_097_152.25, "2097152.2"),
+            // The larger text has the even digit: no change.
+            (3_812_504.75, "3812504.8"),
+            (2_097_153.75, "2097153.8"),
+            // No tie: one nearest text.
+            (3_812_504.5, "3812504.5"),
+            (1.1, "1.1"),
+        ] {
+            assert_eq!(format_float32(f), want, "{f:e}");
+        }
+        for (f, want) in [
+            (2_056_305_566_268_863.25f64, "2056305566268863.2"),
+            (1_125_899_906_842_624.25, "1125899906842624.2"),
+            (1_125_899_906_842_625.75, "1125899906842625.8"),
+            (1_125_899_906_842_624.5, "1125899906842624.5"),
+        ] {
+            assert_eq!(format_float64(f), want, "{f:e}");
+        }
+        // BFloat16 is written as its Float32 value. 0x4a69 = 3817472: no tie.
+        assert_eq!(render("BFloat16", Value::BFloat16(0x4a69)), "3817472");
+        assert_eq!(
+            render(
+                "Array(Float32)",
+                Value::Array(vec![Value::Float32(3_812_504.25)])
+            ),
+            "[3812504.2]"
+        );
+    }
+
+    /// The Raw formats write a top-level Enum label without escapes, as a
+    /// top-level string. A nested label is quoted and escaped in every format.
+    #[test]
+    fn raw_enum_labels() {
+        let cell = |name: &str, v: Value<'_>, raw: bool| {
+            let mut out = Vec::new();
+            render_cell(&mut out, &ty(name), &v, raw, &Context::default()).unwrap();
+            String::from_utf8(out).unwrap()
+        };
+        let enum8 = "Enum8('a\\tb\\\\c\\'d' = 1, 'x' = 2)";
+        assert_eq!(cell(enum8, Value::Int(1), true), "a\tb\\c'd");
+        assert_eq!(cell(enum8, Value::Int(1), false), "a\\tb\\\\c\\'d");
+        let nullable = "Nullable(Enum16('a\\nb' = 1000))";
+        assert_eq!(cell(nullable, Value::Int(1000), true), "a\nb");
+        assert_eq!(cell(nullable, Value::Null, true), "\\N");
+        assert_eq!(
+            cell(
+                &format!("Array({enum8})"),
+                Value::Array(vec![Value::Int(1)]),
+                true
+            ),
+            "['a\\tb\\\\c\\'d']"
+        );
+        let mut out = Vec::new();
+        let err = render_cell(
+            &mut out,
+            &ty(enum8),
+            &Value::Int(3),
+            true,
+            &Context::default(),
+        );
+        assert!(err.is_err());
     }
 
     #[test]

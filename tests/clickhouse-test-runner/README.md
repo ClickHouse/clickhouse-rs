@@ -105,7 +105,8 @@ The runner writes the output of a failed test next to the test, in
 
 The unit tests of the harness need no server. The live tests compare the
 output of the program with the server's own `TabSeparated` output, and need
-the server of step 1:
+the server of step 1. A live test that makes a table gives it a name of its
+own run, and drops only that table, so that two runs can use one server:
 
 ```bash
 (cd tests/clickhouse-test-runner && cargo test)
@@ -281,7 +282,8 @@ tests read their own queries from `system.query_log`.
 - **Rendering.** The program writes the values as the server writes
   `TabSeparated`: escaped strings and `\N` at the top level, quoted strings
   and `NULL` inside `Array`, `Tuple` and `Map`; the shortest float text in the
-  layout of the server (`1e21`, `1.5e-7`, `nan`, `-0`); decimals without
+  layout of the server (`1e21`, `1.5e-7`, `nan`, `-0`; of two shortest texts
+  equally near the value, the one with the even last digit); decimals without
   trailing zeros; `DateTime64(P)` with P digits; `Time` up to `999:59:59`;
   IPv6 as `formatIPv6` writes it. A `DateTime` with a time zone in its type is
   written in that zone (with the `chrono-tz` rules); a `DateTime` without a
@@ -301,8 +303,8 @@ tests read their own queries from `system.query_log`.
   `FORMAT Null` (the server sends no rows; for `EXPLAIN` the server still
   sends the plan, and the program writes it), and it keeps the clause in
   another language than SQL. The type line of `...WithNamesAndTypes` is the
-  `DataTypeNode` of the client. The `TSVRaw...` formats write the header
-  lines without escapes, as their rows.
+  `DataTypeNode` of the client. The `TSVRaw...` formats write top-level
+  strings and `Enum` labels, and the header lines, without escapes.
 - **Settings.** Of the settings on the command line, only `log_comment`,
   `max_insert_threads`, `max_threads` and `send_logs_level` go to the server,
   with each query (`Query::with_setting`), as in `clickhouse-client`. A `SET`
