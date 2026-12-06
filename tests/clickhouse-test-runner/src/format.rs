@@ -259,10 +259,16 @@ fn word_ends_operand(word: &str, cx: WordContext<'_>) -> bool {
         return true;
     }
     // The first word of a statement is its keyword (`FROM t SELECT x`,
-    // `FROM t`). A statement follows `EXPLAIN`, so its keyword is read as a
-    // keyword after an operand (`EXPLAIN FROM t`).
+    // `FROM t`).
     if cx.first {
-        return word.eq_ignore_ascii_case("EXPLAIN");
+        return false;
+    }
+    // A FROM-first query after EXPLAIN or DESCRIBE (`EXPLAIN FROM t`,
+    // `DESC FROM t`): its FROM is a keyword.
+    if word.eq_ignore_ascii_case("FROM")
+        && (before("EXPLAIN") || before("DESC") || before("DESCRIBE"))
+    {
+        return false;
     }
     if !is_one_of(OPERAND_KEYWORDS, word) {
         return true;
@@ -603,6 +609,19 @@ mod tests {
             (
                 "EXPLAIN FROM format t",
                 "EXPLAIN FROM format t",
+                "TabSeparated",
+                true,
+            ),
+            (
+                "DESC FROM format t",
+                "DESC FROM format t",
+                "TabSeparated",
+                true,
+            ),
+            // EXPLAIN with no statement: the server gives SYNTAX_ERROR.
+            (
+                "EXPLAIN FORMAT JSON",
+                "EXPLAIN FORMAT JSON",
                 "TabSeparated",
                 true,
             ),

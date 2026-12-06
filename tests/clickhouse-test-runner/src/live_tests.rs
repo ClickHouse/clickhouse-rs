@@ -226,8 +226,9 @@ fn output_formats() {
         // FROM-first queries on a table named `format`.
         (
             "CREATE TEMPORARY TABLE format (x UInt8); INSERT INTO format VALUES (5); \
-             FROM format t SELECT t.x; FROM format t",
-            "5\n5\n",
+             FROM format t SELECT t.x; FROM format t; EXPLAIN FROM format t; \
+             DESC FROM format t",
+            "5\n5\nOutput: x\n\nReadFromMemoryStorage\n   Output: x\nx\tUInt8\t\t\t\t\t\n",
         ),
         // `format res` after `DISTINCT FROM` is the column `format` with the
         // alias `res`.
@@ -445,6 +446,13 @@ fn errors() {
         ("-- { echo }\nSELECT 1;\n1\nSELECT 3;\n3\n", 0),
         "{err}"
     );
+    // An empty quoted format name and an EXPLAIN with no statement are
+    // syntax errors of the server, as with clickhouse-client.
+    let (got, err, code) = shim(
+        "SELECT 1 FORMAT “”; -- { clientError SYNTAX_ERROR }\n\
+         EXPLAIN FORMAT JSON; -- { clientError SYNTAX_ERROR }\nSELECT 2;",
+    );
+    assert_eq!((got.as_str(), code), ("2\n", 0), "{err}");
 
     // A `;` in parentheses ends a statement that does not parse. As
     // clickhouse-client, the hint on its line is satisfied and the
