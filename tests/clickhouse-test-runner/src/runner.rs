@@ -8,13 +8,14 @@
 //! because some tests read their own queries from `system.query_log`.
 
 use crate::args::{Options, bool_setting, http_port};
-use crate::format::{OutputFormat, returns_rows, split_output_format, unquote_identifier};
+use crate::format::{OutputFormat, returns_rows, split_output_format};
 use crate::log::InvocationLog;
 use crate::render::{Context, render_cell, write_string};
 use crate::split::{
-    Statement, heredoc_end, is_word_byte, leading_keyword, leading_word_is_call,
+    Statement, dollar_token_end, is_word_byte, leading_keyword, leading_word_is_call,
     skip_block_comment, skip_line_comment, skip_quoted, skip_unicode_quoted,
     skip_whitespace_and_comments, starts_line_comment, starts_unicode_quote, unicode_unquoted,
+    unquote_identifier, word_end,
 };
 use crate::value::decode_column;
 use clickhouse::Client;
@@ -636,15 +637,6 @@ pub(crate) fn parse_use_database(sql: &str, params: &BTreeMap<String, String>) -
     (rest == b.len()).then_some(name)
 }
 
-/// Returns the end of the word that starts at `i` (`i` when no word starts
-/// there).
-fn word_end(b: &[u8], mut i: usize) -> usize {
-    while i < b.len() && is_word_byte(b[i]) {
-        i += 1;
-    }
-    i
-}
-
 /// Returns the text with each comment outside the quotes replaced by a space.
 fn without_comments(sql: &str) -> String {
     let b = sql.as_bytes();
@@ -658,8 +650,12 @@ fn without_comments(sql: &str) -> String {
         } else if starts_unicode_quote(b, i) {
             i = skip_unicode_quoted(b, i);
             continue;
+        } else if is_word_byte(c) {
+            // A word, also with `$` in it: `a$x$` does not start a heredoc.
+            i = word_end(b, i);
+            continue;
         } else if c == b'$' {
-            i = heredoc_end(b, i).unwrap_or(i + 1);
+            i = dollar_token_end(b, i);
             continue;
         } else if starts_line_comment(&b[i..]) {
             skip_line_comment(b, i)
@@ -749,6 +745,11 @@ mod tests {
             ("USE DATABASE /* c */ `d b`", "d b"),
             ("USE database", "database"),
             ("USE {CLICKHOUSE_DATABASE:Identifier} -- c", "test_x"),
+            // The escapes of a quoted name, and `$` in a word.
+            ("USE `sys\\x74em`", "system"),
+            ("USE \"sys\\x74em\";", "system"),
+            ("USE `a\\db`", "a\\db"),
+            ("USE a$b", "a$b"),
         ] {
             assert_eq!(
                 parse_use_database(input, &params).as_deref(),

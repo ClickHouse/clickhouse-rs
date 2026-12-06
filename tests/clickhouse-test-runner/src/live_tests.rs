@@ -42,6 +42,48 @@ fn server_output(query: &str, format: &str) -> Vec<u8> {
     })
 }
 
+/// Tells whether the server is of the pinned version (`clickhouse-version`).
+fn on_pinned_server() -> bool {
+    let pinned = include_str!("../clickhouse-version")
+        .lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty() && !l.starts_with('#'))
+        .unwrap();
+    String::from_utf8(server_tsv("SELECT version()"))
+        .unwrap()
+        .trim()
+        == pinned
+}
+
+/// The server's own answer for a query with these settings: its
+/// TabSeparated text and 0, or no text and the exit code of its error.
+fn server_answer(settings: &[(&str, &str)], query: &str) -> (String, i32) {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        let client = settings
+            .iter()
+            .fold(clickhouse::Client::default().with_url(URL), |c, (k, v)| {
+                c.with_setting(*k, *v)
+            });
+        let result = match client.query_raw(query).fetch_bytes("TabSeparated") {
+            Ok(mut cursor) => cursor.collect().await,
+            Err(e) => Err(e),
+        };
+        match result {
+            Ok(bytes) => (String::from_utf8(bytes.to_vec()).unwrap(), 0),
+            Err(clickhouse::error::Error::BadResponse(message)) => {
+                let code = crate::runner::server_error_code(&message)
+                    .unwrap_or_else(|| panic!("no error code for {query}: {message}"));
+                (String::new(), code % 256)
+            }
+            Err(e) => panic!("{query}: {e}"),
+        }
+    })
+}
+
 /// Runs the shim with `--query` and returns stdout, stderr and the exit code.
 fn shim(query: &str) -> (String, String, i32) {
     let (out, err, code) = shim_bytes(query);
@@ -477,23 +519,40 @@ fn errors() {
     assert_eq!((got.as_str(), code), ("2\n", 0), "{err}");
 
     // FORMAT before a word that is not a format name stays in the query: the
-    // server reports the error, with the code of clickhouse-client (47:
-    // the column `format` with the alias `res`; 73: `EXISTS FROM` asks for
-    // the table `FROM`, then FORMAT t). An expression alone
-    // (`implicit_select`) has no FORMAT clause (62).
+    // server reports the error. On the pinned server the code is the one of
+    // clickhouse-client (47: the column `format` with the alias `res`; 73:
+    // `EXISTS FROM` asks for the table `FROM`, then FORMAT t). An expression
+    // alone (`implicit_select`) has no FORMAT clause (62). On a server of
+    // another version (the version trial of the workflow), the shim must give
+    // the answer of that server for the same text: 26.11 explains the first
+    // query.
+    let pinned = on_pinned_server();
+    let none: &[(&str, &str)] = &[];
+    let implicit_select: &[(&str, &str)] = &[("implicit_select", "1")];
     let cases = [
         (
+            none,
             "EXPLAIN SYNTAX CREATE TABLE select ENGINE = Memory AS SELECT format res",
             47,
         ),
-        ("EXISTS FROM format t", 73),
-        ("SELECT 1 FORMAT NoSuchFormat", 73),
-        ("SELECT 1 FORMAT JSONAsString", 399 % 256),
-        ("SET implicit_select = 1; 1 + 2 FORMAT TSVWithNames", 62),
+        (none, "EXISTS FROM format t", 73),
+        (none, "SELECT 1 FORMAT NoSuchFormat", 73),
+        (none, "SELECT 1 FORMAT JSONAsString", 399 % 256),
+        (implicit_select, "1 + 2 FORMAT TSVWithNames", 62),
     ];
-    for (query, want) in cases {
-        let (got, err, code) = shim(query);
-        assert_eq!((got.as_str(), code), ("", want), "{query}: {err}");
+    for (settings, query, code_on_pinned) in cases {
+        let script: String = settings
+            .iter()
+            .map(|(name, value)| format!("SET {name} = {value}; "))
+            .chain([query.to_owned()])
+            .collect();
+        let want = if pinned {
+            (String::new(), code_on_pinned)
+        } else {
+            server_answer(settings, query)
+        };
+        let (got, err, code) = shim(&script);
+        assert_eq!((got, code), want, "{query}: {err}");
     }
 
     // A `;` in parentheses ends a statement that does not parse. As
@@ -761,6 +820,75 @@ fn insert_data_from_stdin() {
     let (got, err, code) = shim_stdin(&[], script.as_bytes());
     assert_eq!((got.as_str(), code), ("7\n", 0), "{err}");
     assert_eq!(rows(), "5\n6\n7\n11\n13\n32\n41\n71\n255\n");
+}
+
+/// Statements that the shim reads as the ClickHouse lexer and the parser of
+/// INSERT (`ParserInsertQuery`) do. The values are the results of
+/// clickhouse-client 26.10 for the same input.
+#[test]
+fn lexer_and_insert_forms() {
+    if !live() {
+        return;
+    }
+    let table = OwnTable::new("shim_live_forms");
+    let t = table.name();
+    let rows = || String::from_utf8(server_tsv(&format!("SELECT v FROM {t} ORDER BY v"))).unwrap();
+    let (_, err, code) = shim(&format!("CREATE TABLE {t} (v String) ENGINE = Memory"));
+    assert_eq!(code, 0, "{err}");
+
+    // The format name is the next token after FORMAT, also after a comment,
+    // in quotes or after Unicode whitespace: the data ends at the empty line,
+    // and the next statement runs.
+    let script = format!(
+        "INSERT INTO {t} FORMAT /* rows */ CSV\none\n\n\
+         INSERT INTO {t} FORMAT \"CSV\"\ntwo\n\n\
+         INSERT INTO {t} FORMAT\u{00A0}CSV\nthree\n\n\
+         SELECT count() FROM {t};\n"
+    );
+    let (got, err, code) = shim_stdin(&[], script.as_bytes());
+    assert_eq!((got.as_str(), code), ("3\n", 0), "{err}");
+    assert_eq!(rows(), "one\nthree\ntwo\n");
+
+    // An INSERT of a FROM-first query with `input`, also with a table named
+    // `infile` in the query, reads stdin.
+    for (query, data) in [
+        (
+            format!("INSERT INTO {t} FROM input('v String') SELECT v FORMAT CSV"),
+            &b"four\n"[..],
+        ),
+        (
+            format!(
+                "INSERT INTO {t} WITH infile AS (SELECT 1) SELECT r.v FROM infile CROSS JOIN input('v String') AS r FORMAT CSV"
+            ),
+            b"five\n",
+        ),
+    ] {
+        let (got, err, code) = shim_stdin(&["--query", &query], data);
+        assert_eq!((got.as_str(), code), ("", 0), "{query}: {err}");
+    }
+    assert_eq!(rows(), "five\nfour\none\nthree\ntwo\n");
+
+    // An INSERT that the parser refuses goes to the server, also with no
+    // data and `throw_if_no_data_to_insert` 0.
+    let query = format!("INSERT INTO {t} typo VALUES");
+    let (_, err, code) = shim_stdin(&["--throw_if_no_data_to_insert=0", "--query", &query], b"");
+    assert_eq!(code, 62, "{err}");
+
+    // `*` after an operand is the multiplication; `$` is a letter of a word;
+    // the escapes of a quoted name.
+    for (query, want) in [
+        ("WITH 3 AS format SELECT 2 * format TSV", ("6\n", 0)),
+        ("SELECT 6 AS f$format TSV", ("", 62)),
+        ("SELECT 1 AS a$x$; SELECT 2 AS b$x$", ("1\n2\n", 0)),
+        ("SELECT 1 FORMAT `T\\x53VWithNames`", ("1\n1\n", 0)),
+        (
+            "USE `sys\\x74em`; SELECT currentDatabase()",
+            ("system\n", 0),
+        ),
+    ] {
+        let (got, err, code) = shim(query);
+        assert_eq!((got.as_str(), code), want, "{query}: {err}");
+    }
 }
 
 /// A table of one test run, with a name that no other run uses. Dropped at the

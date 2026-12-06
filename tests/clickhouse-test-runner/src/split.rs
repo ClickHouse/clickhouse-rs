@@ -201,10 +201,7 @@ fn scan_statement_end(text: &str, start: usize) -> (usize, End) {
             _ if starts_unicode_quote(b, i) => i = skip_unicode_quoted(b, i),
             b'-' | b'#' | b'/' if starts_line_comment(&b[i..]) => i = skip_line_comment(b, i),
             b'/' if b[i..].starts_with(b"/*") => i = skip_block_comment(b, i),
-            b'$' => match heredoc_end(b, i) {
-                Some(end) => i = end,
-                None => i += 1,
-            },
+            b'$' => i = dollar_token_end(b, i),
             b'(' | b'[' => {
                 parens += 1;
                 i += 1;
@@ -216,10 +213,7 @@ fn scan_statement_end(text: &str, start: usize) -> (usize, End) {
             b';' if parens <= 0 => return (i, End::Sql),
             b';' => return (i, End::Unparsable),
             _ if is_word_byte(c) => {
-                let mut j = i;
-                while j < b.len() && is_word_byte(b[j]) {
-                    j += 1;
-                }
+                let j = word_end(b, i);
                 if parens <= 0
                     && b[i..j].eq_ignore_ascii_case(b"FORMAT")
                     && let Some(data_start) = insert_data_start(text, start, j)
@@ -264,24 +258,17 @@ fn insert_data_start(text: &str, start: usize, format_end: usize) -> Option<usiz
         // (`INSERT INTO format VALUES (1)`).
         Some(InsertBody::Format(p)) if start + p == keyword => false,
         Some(InsertBody::Query) => true,
+        // `FROM INFILE`: the data comes from the file.
         _ => return None,
     };
-    let mut i = format_end;
-    if i >= b.len() || !matches!(b[i], b' ' | b'\t' | b'\n' | b'\r') {
-        return None;
-    }
-    while i < b.len() && matches!(b[i], b' ' | b'\t' | b'\n' | b'\r') {
-        i += 1;
-    }
-    let mut j = i;
-    while j < b.len() && is_word_byte(b[j]) {
-        j += 1;
-    }
-    let word = &text[i..j];
+    // The format name is the name token after FORMAT (`ParserIdentifier`),
+    // also after a comment or Unicode whitespace, or in quotes (`FORMAT
+    // "CSV"`). The data starts after that token.
+    let (name, j, quoted) = read_identifier(text, format_end)?;
     // clickhouse-client compares the name `Values` with case
     // (`ClientBase::analyzeMultiQueryText`): the data of `FORMAT values`
     // ends at an empty line, as for the other formats.
-    if j == i || word == "Values" || is_clause_keyword(word) {
+    if name == "Values" || (!quoted && is_clause_keyword(&name)) {
         return None;
     }
     // A `;` just after the format name is the end of the statement: the
@@ -296,11 +283,13 @@ fn insert_data_start(text: &str, start: usize, format_end: usize) -> Option<usiz
         // query's, and the statement ends at `;` (`INSERT INTO t SELECT 1
         // FORMAT CSV ;`). The FORMAT clause comes at the end of the query,
         // so after its top-level FROM: `INSERT INTO t SELECT * FROM
-        // input('x UInt8') FORMAT TSV`. Before that FROM, `format` is in the
-        // select list (`SELECT format x FROM s`, `SELECT format DIV 2 FROM
-        // s`).
+        // input('x UInt8') FORMAT TSV`, or of a FROM-first query: `INSERT
+        // INTO t FROM input('x UInt8') SELECT x FORMAT TSV`. Before that FROM,
+        // and just after SELECT or `,`, `format` is in the select list
+        // (`SELECT format x FROM s`, `SELECT format DIV 2 FROM s`, `FROM
+        // input('format UInt8') SELECT format FORMAT CSV`).
         let head = &text[start..keyword];
-        if !calls_input(head) || !format_after_select_from(head) {
+        if !calls_input(head) || !format_after_select_from(head) || starts_select_item(head) {
             return None;
         }
     }
@@ -324,10 +313,11 @@ fn parser_data_start(b: &[u8], mut i: usize) -> usize {
 }
 
 /// What an INSERT inserts, read where `ParserInsertQuery` reads it: after
-/// `INSERT INTO [TABLE]`, the table (`[db.]name`, or `FUNCTION f(...)`), the
-/// column list, `FROM INFILE ...`, `SETTINGS ...` and `PARTITION BY ...`.
-/// Text that the parser refuses (no INTO, a name in letters that are not
-/// ASCII) goes to the server, which reports the error.
+/// `INSERT INTO [TABLE]`, the table (`[db.]name`, or `FUNCTION f(...)
+/// [PARTITION BY ...]`), the column list, `FROM INFILE ...` and `SETTINGS
+/// ...`, in this order. Text that the parser refuses (no INTO, a name in
+/// letters that are not ASCII, another word before VALUES) is not read as an
+/// INSERT here: it goes to the server, which reports the error.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum InsertBody {
     /// The VALUES keyword, which ends at the offset.
@@ -337,11 +327,16 @@ enum InsertBody {
     /// A query: SELECT, WITH, a FROM-first query (`FROM s`, not `FROM
     /// INFILE`), or a query in parentheses (`(SELECT 1)`).
     Query,
+    /// `FROM INFILE`: the data comes from a file of the client, not from the
+    /// text or from stdin.
+    Infile,
 }
 
 /// Reads what the INSERT `sql` inserts. Returns `None` when `sql` is not an
-/// INSERT, or when the text ends first.
+/// INSERT that the parser accepts up to that point, or when the text ends
+/// first.
 fn insert_body(sql: &str) -> Option<InsertBody> {
+    let b = sql.as_bytes();
     let mut t = Tokens { s: sql, i: 0 };
     if !t.next()?.1.is_word("INSERT") {
         return None;
@@ -355,11 +350,26 @@ fn insert_body(sql: &str) -> Option<InsertBody> {
     if tok.is_word("TABLE") {
         tok = t.next()?.1;
     }
-    if tok.is_word("FUNCTION") {
+    let mut next = if tok.is_word("FUNCTION") {
         t.next()?;
         if !matches!(t.next()?.1, Tok::Group { .. }) {
             return None;
         }
+        let mut next = t.next();
+        // `PARTITION BY <expression>`, up to the next clause.
+        if next.is_some_and(|(_, k)| k.is_word("PARTITION")) {
+            if !t.next()?.1.is_word("BY") {
+                return None;
+            }
+            next = t.next();
+            while let Some((_, k)) = next
+                && !starts_insert_body(k)
+                && !k.is_word("SETTINGS")
+            {
+                next = t.next();
+            }
+        }
+        next
     } else {
         // The name of the table: a word, a quoted name or a query parameter,
         // and `.` and a name after the database.
@@ -371,31 +381,48 @@ fn insert_body(sql: &str) -> Option<InsertBody> {
             peek.next()?;
             t = peek;
         }
+        t.next()
+    };
+    // The column list.
+    if let Some((p, Tok::Group { query: false })) = next
+        && b[p] == b'('
+    {
+        next = t.next();
     }
-    loop {
-        let (pos, tok) = t.next()?;
-        match tok {
-            Tok::Group { query: true } => return Some(InsertBody::Query),
-            Tok::Word(w) if w.eq_ignore_ascii_case("VALUES") => {
-                return Some(InsertBody::Values(pos + w.len()));
-            }
-            Tok::Word(w) if w.eq_ignore_ascii_case("FORMAT") => {
-                return Some(InsertBody::Format(pos));
-            }
-            Tok::Word(w) if is_one_of(&["SELECT", "WITH"], w) => {
-                return Some(InsertBody::Query);
-            }
-            Tok::Word(w) if w.eq_ignore_ascii_case("FROM") => {
-                let mut peek = t;
-                if !peek.next().is_some_and(|(_, k)| k.is_word("INFILE")) {
-                    return Some(InsertBody::Query);
-                }
-                t = peek;
-            }
-            // The column list, and the words and values of FROM INFILE,
-            // SETTINGS and PARTITION BY.
-            _ => {}
+    let mut peek = t;
+    if next.is_some_and(|(_, k)| k.is_word("FROM"))
+        && peek.next().is_some_and(|(_, k)| k.is_word("INFILE"))
+    {
+        return Some(InsertBody::Infile);
+    }
+    // `SETTINGS a = 1, ...`, up to the body.
+    if next.is_some_and(|(_, k)| k.is_word("SETTINGS")) {
+        next = t.next();
+        while let Some((_, k)) = next
+            && !starts_insert_body(k)
+        {
+            next = t.next();
         }
+    }
+    let (pos, tok) = next?;
+    match tok {
+        Tok::Word(w) if w.eq_ignore_ascii_case("VALUES") => Some(InsertBody::Values(pos + w.len())),
+        Tok::Word(w) if w.eq_ignore_ascii_case("FORMAT") => Some(InsertBody::Format(pos)),
+        Tok::Group { query: true } => Some(InsertBody::Query),
+        _ if starts_insert_body(tok) => Some(InsertBody::Query),
+        // Another token: the parser refuses the INSERT (`INSERT INTO t typo
+        // VALUES`), and the server reports the error.
+        _ => None,
+    }
+}
+
+/// Tells whether `tok` starts the body of an INSERT: VALUES, FORMAT, or a
+/// query (SELECT, WITH, FROM, a query in parentheses).
+fn starts_insert_body(tok: Tok<'_>) -> bool {
+    match tok {
+        Tok::Word(w) => is_one_of(&["VALUES", "FORMAT", "SELECT", "WITH", "FROM"], w),
+        Tok::Group { query } => query,
+        _ => false,
     }
 }
 
@@ -463,10 +490,7 @@ impl<'a> Tokens<'a> {
             // The lexer of ClickHouse reads `$` as a letter of a word
             // (`$format`, `a$format`).
             _ if is_word_byte(c) || c == b'$' => {
-                let mut j = i;
-                while j < b.len() && (is_word_byte(b[j]) || b[j] == b'$') {
-                    j += 1;
-                }
+                let j = word_end(b, i);
                 (j, Tok::Word(&self.s[i..j]))
             }
             _ if !c.is_ascii() => {
@@ -495,7 +519,8 @@ fn group_end(b: &[u8], i: usize) -> usize {
             _ if starts_unicode_quote(b, k) => k = skip_unicode_quoted(b, k),
             _ if starts_line_comment(&b[k..]) => k = skip_line_comment(b, k),
             _ if b[k..].starts_with(b"/*") => k = skip_block_comment(b, k),
-            b'$' => k = heredoc_end(b, k).unwrap_or(k + 1),
+            c if is_word_byte(c) => k = word_end(b, k),
+            b'$' => k = dollar_token_end(b, k),
             b'(' | b'[' => {
                 depth += 1;
                 k += 1;
@@ -530,10 +555,7 @@ fn group_is_query(b: &[u8], i: usize) -> bool {
             break;
         }
     }
-    let mut m = k;
-    while m < b.len() && is_word_byte(b[m]) {
-        m += 1;
-    }
+    let m = word_end(b, k);
     let word = &b[k..m];
     if !word.eq_ignore_ascii_case(b"SELECT") && !word.eq_ignore_ascii_case(b"WITH") {
         return false;
@@ -555,18 +577,15 @@ fn calls_input(sql: &str) -> bool {
             _ if starts_unicode_quote(b, i) => i = skip_unicode_quoted(b, i),
             _ if starts_line_comment(&b[i..]) => i = skip_line_comment(b, i),
             _ if b[i..].starts_with(b"/*") => i = skip_block_comment(b, i),
-            b'$' => i = heredoc_end(b, i).unwrap_or(i + 1),
             _ if is_word_byte(c) => {
-                let mut j = i;
-                while j < b.len() && is_word_byte(b[j]) {
-                    j += 1;
-                }
+                let j = word_end(b, i);
                 if &sql[i..j] == "input" && b.get(skip_whitespace_and_comments(b, j)) == Some(&b'(')
                 {
                     return true;
                 }
                 i = j;
             }
+            b'$' => i = dollar_token_end(b, i),
             _ => i += 1,
         }
     }
@@ -574,11 +593,11 @@ fn calls_input(sql: &str) -> bool {
 }
 
 /// Tells whether an INSERT reads its data from a file of the client (`FROM
-/// INFILE`): then it takes no data from the text or from stdin.
+/// INFILE` after the table and the columns): then it takes no data from the
+/// text or from stdin. A table named `infile` in the query of an INSERT
+/// (`SELECT ... FROM infile`) is not that clause.
 fn from_infile(sql: &str) -> bool {
-    top_level_words(sql)
-        .windows(2)
-        .any(|w| w[0].eq_ignore_ascii_case("FROM") && w[1].eq_ignore_ascii_case("INFILE"))
+    insert_body(sql) == Some(InsertBody::Infile)
 }
 
 /// Tells whether `sql` is an INSERT that ends with VALUES, with only
@@ -600,48 +619,67 @@ fn values_without_data(sql: &str) -> bool {
             // `FORMAT Values` (clickhouse-client compares the name with
             // case). Its data starts after the spaces and one line end; a
             // comment there is data.
-            let i = skip_whitespace_and_comments(b, p + "FORMAT".len());
-            let mut j = i;
-            while j < b.len() && is_word_byte(b[j]) {
-                j += 1;
-            }
-            &sql[i..j] == "Values" && parser_data_start(b, j) == b.len()
+            read_identifier(sql, p + "FORMAT".len())
+                .is_some_and(|(name, j, _)| name == "Values" && parser_data_start(b, j) == b.len())
         }
         Some(InsertBody::Query) => {
             // An INSERT of a query takes data only through `input`, after
             // the `FORMAT Values` that ends the query.
-            let words = top_level_words(sql);
-            let n = words.len();
             calls_input(sql)
-                && n >= 2
-                && words[n - 2].eq_ignore_ascii_case("FORMAT")
-                && words[n - 1] == "Values"
-                && {
-                    let last = words[n - 1];
-                    let end = last.as_ptr() as usize - sql.as_ptr() as usize + last.len();
-                    parser_data_start(b, end) == b.len()
-                }
+                && top_level_words(sql)
+                    .iter()
+                    .rfind(|w| w.eq_ignore_ascii_case("FORMAT"))
+                    .and_then(|w| {
+                        read_identifier(sql, w.as_ptr() as usize - sql.as_ptr() as usize + w.len())
+                    })
+                    .is_some_and(|(name, end, _)| {
+                        name == "Values" && parser_data_start(b, end) == b.len()
+                    })
         }
-        None => false,
+        Some(InsertBody::Infile) | None => false,
     }
 }
 
 /// Tells whether a FORMAT that follows `head` can be the FORMAT clause of an
-/// INSERT: `head` has no top-level SELECT, or a top-level FROM follows its
-/// last top-level SELECT.
+/// INSERT: `head` has no top-level SELECT, or its last top-level SELECT has a
+/// top-level FROM, after it or before it (a FROM-first query: `FROM
+/// input('x UInt8') SELECT x`). A set operator (UNION, EXCEPT, INTERSECT)
+/// starts another query, so a FROM of the query before it does not count.
 fn format_after_select_from(head: &str) -> bool {
     let mut after_select = false;
     let mut saw_from = false;
+    // A top-level FROM since the start of the query.
+    let mut from_first = false;
     for w in top_level_words(head) {
         if w.eq_ignore_ascii_case("SELECT") {
             after_select = true;
-            saw_from = false;
+            saw_from = from_first;
+            from_first = false;
         } else if w.eq_ignore_ascii_case("FROM") {
             saw_from = true;
+            from_first = true;
+        } else if is_one_of(SET_OPERATORS, w) {
+            from_first = false;
         }
     }
     !after_select || saw_from
 }
+
+/// Tells whether an item of a select list starts at the end of `head`: it
+/// ends with a `,`, or with a top-level SELECT, DISTINCT or ALL.
+fn starts_select_item(head: &str) -> bool {
+    let tail = trim_end(head);
+    if tail.ends_with(',') {
+        return true;
+    }
+    top_level_words(head).last().is_some_and(|w| {
+        is_one_of(&["SELECT", "DISTINCT", "ALL"], w)
+            && w.as_ptr() as usize + w.len() == tail.as_ptr() as usize + tail.len()
+    })
+}
+
+/// The set operators, which join two queries.
+pub(crate) const SET_OPERATORS: &[&str] = &["UNION", "EXCEPT", "INTERSECT"];
 
 /// Returns the words of `sql` outside quotes, heredocs, comments and
 /// parentheses.
@@ -657,7 +695,6 @@ fn top_level_words(sql: &str) -> Vec<&str> {
             _ if starts_unicode_quote(b, i) => i = skip_unicode_quoted(b, i),
             _ if starts_line_comment(&b[i..]) => i = skip_line_comment(b, i),
             _ if b[i..].starts_with(b"/*") => i = skip_block_comment(b, i),
-            b'$' => i = heredoc_end(b, i).unwrap_or(i + 1),
             b'(' | b'[' => {
                 depth += 1;
                 i += 1;
@@ -666,16 +703,14 @@ fn top_level_words(sql: &str) -> Vec<&str> {
                 depth -= 1;
                 i += 1;
             }
-            _ if is_word_byte(c) => {
-                let mut j = i;
-                while j < b.len() && is_word_byte(b[j]) {
-                    j += 1;
-                }
+            _ if is_word_byte(c) || is_dollar_word(b, i) => {
+                let j = word_end(b, i);
                 if depth == 0 {
                     words.push(&sql[i..j]);
                 }
                 i = j;
             }
+            b'$' => i = dollar_token_end(b, i),
             _ => i += 1,
         }
     }
@@ -937,6 +972,123 @@ fn leading_word(b: &[u8]) -> (usize, usize) {
 
 pub(crate) fn is_word_byte(c: u8) -> bool {
     c == b'_' || c.is_ascii_alphanumeric()
+}
+
+/// Returns the end of the word that starts at `i`, or `i` when no word
+/// starts there. As in the ClickHouse lexer, `$` is a letter of a word
+/// (`a$b`, `f$format`): it does not end the word, and it does not start a
+/// heredoc there.
+pub(crate) fn word_end(b: &[u8], mut i: usize) -> usize {
+    while i < b.len() && (is_word_byte(b[i]) || b[i] == b'$') {
+        i += 1;
+    }
+    i
+}
+
+/// Returns the end of the token at the `$` at `i`, as the ClickHouse lexer
+/// reads it: a heredoc (`$tag$ ... $tag$`), a word (`$a`, `$a$b$`), or a `$`
+/// alone.
+pub(crate) fn dollar_token_end(b: &[u8], i: usize) -> usize {
+    if let Some(end) = heredoc_end(b, i) {
+        return end;
+    }
+    if is_dollar_word(b, i) {
+        word_end(b, i)
+    } else {
+        i + 1
+    }
+}
+
+/// Tells whether a word starts at the `$` at `i` (`$a`, `$a$b$`): a letter
+/// follows it, and it does not start a heredoc.
+pub(crate) fn is_dollar_word(b: &[u8], i: usize) -> bool {
+    b[i] == b'$' && b.get(i + 1).is_some_and(|&c| is_word_byte(c)) && heredoc_end(b, i).is_none()
+}
+
+/// Reads the name (an identifier, `ParserIdentifier` of ClickHouse) that
+/// starts after `i`, after whitespace and comments: a word, a name in
+/// backquotes or double quotes (with the escapes of ClickHouse,
+/// `unquote_identifier`), or a name in `“…”` (no escapes). Returns the name,
+/// the end of its token, and whether it is quoted. An empty quoted name is not
+/// a name: the parser refuses it.
+pub(crate) fn read_identifier(text: &str, i: usize) -> Option<(String, usize, bool)> {
+    let b = text.as_bytes();
+    let k = skip_whitespace_and_comments(b, i);
+    let c = *b.get(k)?;
+    let (name, end, quoted) = if c == b'`' || c == b'"' {
+        let m = skip_quoted(b, k);
+        (unquote_identifier(&text[k..m])?, m, true)
+    } else if starts_unicode_quote(b, k) {
+        let m = skip_unicode_quoted(b, k);
+        (unicode_unquoted(&text[k..m], true)?.to_owned(), m, true)
+    } else if is_word_byte(c) || is_dollar_word(b, k) {
+        let m = word_end(b, k);
+        (text[k..m].to_owned(), m, false)
+    } else {
+        return None;
+    };
+    (!name.is_empty()).then_some((name, end, quoted))
+}
+
+/// Returns the name in a quoted identifier (`` `a b` `` or `"a b"`, all of
+/// `s`), decoded as the ClickHouse parser does
+/// (`readBackQuotedStringWithSQLStyle`, `parseComplexEscapeSequence`): a
+/// doubled quote is a quote; `\xHH` is the byte HH; `\N` is nothing; `\a`,
+/// `\b`, `\e`, `\f`, `\n`, `\r`, `\t`, `\v` and `\0` are control characters;
+/// a backslash before `\`, `'`, `"`, `` ` ``, `/`, `=` or a control character
+/// is removed; before any other character it stays (`\d` is `\d`).
+pub(crate) fn unquote_identifier(s: &str) -> Option<String> {
+    let b = s.as_bytes();
+    let q = *b.first()?;
+    if b.len() < 2 || b[b.len() - 1] != q {
+        return None;
+    }
+    let inner = &b[1..b.len() - 1];
+    let mut out = Vec::with_capacity(inner.len());
+    let mut i = 0;
+    while i < inner.len() {
+        let c = inner[i];
+        if c == b'\\' {
+            let e = *inner.get(i + 1)?;
+            i += 2;
+            match e {
+                b'x' => {
+                    let hex = inner.get(i..i + 2)?;
+                    if !hex.iter().all(u8::is_ascii_hexdigit) {
+                        return None;
+                    }
+                    out.push(u8::from_str_radix(std::str::from_utf8(hex).ok()?, 16).ok()?);
+                    i += 2;
+                }
+                b'N' => {}
+                _ => {
+                    let d = match e {
+                        b'a' => 0x07,
+                        b'b' => 0x08,
+                        b'e' => 0x1B,
+                        b'f' => 0x0C,
+                        b'n' => b'\n',
+                        b'r' => b'\r',
+                        b't' => b'\t',
+                        b'v' => 0x0B,
+                        b'0' => 0,
+                        _ => e,
+                    };
+                    if !matches!(d, b'\\' | b'\'' | b'"' | b'`' | b'/' | b'=') && d > 31 {
+                        out.push(b'\\');
+                    }
+                    out.push(d);
+                }
+            }
+        } else if c == q && inner.get(i + 1) == Some(&q) {
+            out.push(q);
+            i += 2;
+        } else {
+            out.push(c);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).ok()
 }
 
 #[cfg(test)]
@@ -1260,6 +1412,48 @@ mod tests {
                 &["INSERT INTO t FORMAT Values\n\n"],
             ),
             ("a last query is trimmed", "SELECT 1\n\n", &["SELECT 1"]),
+            (
+                // The format name is the next token after FORMAT.
+                "a comment, quotes or Unicode whitespace before the format name",
+                "INSERT INTO x FORMAT /* rows */ CSV\none\n\n\
+                 INSERT INTO x FORMAT -- c\nCSV\ntwo\n\n\
+                 INSERT INTO x FORMAT \"CSV\"\nthree\n\n\
+                 INSERT INTO x FORMAT `CSV`\nfour\n\n\
+                 INSERT INTO x FORMAT\u{00A0}CSV\nfive\n\nSELECT 1;",
+                &[
+                    "INSERT INTO x FORMAT /* rows */ CSV\none",
+                    "INSERT INTO x FORMAT -- c\nCSV\ntwo",
+                    "INSERT INTO x FORMAT \"CSV\"\nthree",
+                    "INSERT INTO x FORMAT `CSV`\nfour",
+                    "INSERT INTO x FORMAT\u{00A0}CSV\nfive",
+                    "SELECT 1;",
+                ],
+            ),
+            (
+                "a quoted Values format ends at a semicolon",
+                "INSERT INTO t FORMAT \"Values\" (1);\nSELECT 7;",
+                &["INSERT INTO t FORMAT \"Values\" (1);", "SELECT 7;"],
+            ),
+            (
+                "a dollar sign in a word does not start a heredoc",
+                "SELECT 1 AS a$x$; SELECT 2 AS b$x$",
+                &["SELECT 1 AS a$x$;", "SELECT 2 AS b$x$"],
+            ),
+            (
+                "a word that ends with format is not the format keyword",
+                "INSERT INTO t SELECT x AS f$format CSV FROM input('x UInt8');\nSELECT 7;",
+                &[
+                    "INSERT INTO t SELECT x AS f$format CSV FROM input('x UInt8');",
+                    "SELECT 7;",
+                ],
+            ),
+            (
+                // With FROM INFILE the parser takes no data: the next line is
+                // the rest of the statement (SYNTAX_ERROR).
+                "insert from infile has no inline data",
+                "INSERT INTO t FROM INFILE 'f' FORMAT CSV\n1\n\nSELECT 7;",
+                &["INSERT INTO t FROM INFILE 'f' FORMAT CSV\n1\n\nSELECT 7;"],
+            ),
         ];
         for (name, input, want) in cases {
             assert_eq!(sqls(input), *want, "{name}");
@@ -1355,6 +1549,60 @@ mod tests {
                 "INSERT INTO t SELECT * FROM input('x UInt8') FORMAT Values -- c",
                 &[false],
             ),
+            // A FROM-first query with input, a table named `infile`, and a
+            // column named `format` in the select list.
+            (
+                "INSERT INTO t FROM input('a UInt8') SELECT a FORMAT CSV",
+                &[true],
+            ),
+            (
+                "INSERT INTO t WITH infile AS (SELECT 1) SELECT r.a FROM infile CROSS JOIN input('a UInt8') AS r FORMAT CSV",
+                &[true],
+            ),
+            ("INSERT INTO t SELECT * FROM infile", &[false]),
+            (
+                "INSERT INTO t FROM input('format UInt8') SELECT format FORMAT CSV",
+                &[true],
+            ),
+            (
+                "INSERT INTO t FROM input('a UInt8, format UInt8') SELECT a, format FORMAT CSV",
+                &[true],
+            ),
+            (
+                "INSERT INTO t FROM numbers(1) SELECT 1 UNION ALL SELECT format FROM input('format UInt8') FORMAT CSV",
+                &[true],
+            ),
+            (
+                "INSERT INTO t SELECT 1 FROM numbers(1) UNION ALL SELECT format x FROM input('format UInt8, x UInt8') FORMAT CSV",
+                &[true],
+            ),
+            (
+                "INSERT INTO t FROM input('a UInt8') SELECT a FORMAT \"Values\"",
+                &[true],
+            ),
+            // The format name is the next token after FORMAT.
+            ("INSERT INTO t FORMAT \"CSV\"", &[true]),
+            ("INSERT INTO t FORMAT /* c */ CSV", &[true]),
+            ("INSERT INTO t FORMAT \"Values\"", &[true]),
+            // The other parts of the INSERT, in the order of the parser.
+            (
+                "INSERT INTO FUNCTION null('x UInt8') PARTITION BY x % 2 VALUES",
+                &[true],
+            ),
+            (
+                "INSERT INTO t SETTINGS async_insert = 0, max_threads = 'auto' VALUES",
+                &[true],
+            ),
+            ("INSERT INTO t (a, b,) VALUES", &[true]),
+            (
+                "INSERT INTO t (a) FROM INFILE '/dev/null' COMPRESSION 'none' SETTINGS max_threads = 1 FORMAT CSV",
+                &[false],
+            ),
+            // A word that the parser refuses before VALUES: the INSERT goes to
+            // the server, which gives SYNTAX_ERROR.
+            ("INSERT INTO t typo VALUES", &[false]),
+            ("INSERT INTO t (a) typo VALUES", &[false]),
+            ("INSERT INTO FUNCTION null('v UInt8') typo VALUES", &[false]),
         ];
         for (input, want) in cases {
             let got: Vec<bool> = split_statements(input)
@@ -1384,14 +1632,59 @@ mod tests {
                 &["SELECT", "FROM", "t"],
             ),
             (
+                // The lexer reads `$a$b$` as one word.
                 "a dollar sign in an identifier does not start a heredoc",
                 "SELECT 1 AS $a$b$ FROM t",
-                &["SELECT", "1", "AS", "a", "b", "FROM", "t"],
+                &["SELECT", "1", "AS", "$a$b$", "FROM", "t"],
+            ),
+            (
+                "a dollar sign is a letter of a word",
+                "SELECT 6 AS f$format, a$x$ FROM t$x$",
+                &["SELECT", "6", "AS", "f$format", "a$x$", "FROM", "t$x$"],
             ),
         ];
         for (name, input, want) in cases {
             assert_eq!(top_level_words(input), *want, "{name}");
         }
+    }
+
+    /// The names of the ClickHouse 26.10 parser for quoted identifiers (the
+    /// columns of a `CREATE TABLE` with these names, in `system.columns`).
+    #[test]
+    fn quoted_identifiers() {
+        for (input, want) in [
+            ("`a``b`", Some("a`b")),
+            ("\"c\"\"d\"", Some("c\"d")),
+            ("`\\x53`", Some("S")),
+            ("`T\\x53VWithNames`", Some("TSVWithNames")),
+            ("`e\\Nf`", Some("ef")),
+            ("`g\\th`", Some("g\th")),
+            ("`i\\dj`", Some("i\\dj")),
+            ("`k\\\\l`", Some("k\\l")),
+            ("`m\\/n`", Some("m/n")),
+            ("`o\\=p`", Some("o=p")),
+            ("`q\\'r`", Some("q'r")),
+            ("\"s\\\"t\"", Some("s\"t")),
+            ("`u\\`v`", Some("u`v")),
+            ("`w\\0x`", Some("w\0x")),
+            ("`y\\az`", Some("y\u{7}z")),
+            ("`\\é`", Some("\\é")),
+            // The parser refuses these.
+            ("`T\\x5`", None),
+            ("`a\\`", None),
+        ] {
+            assert_eq!(unquote_identifier(input).as_deref(), want, "{input}");
+        }
+        assert_eq!(
+            read_identifier("FORMAT /* c */ “TSV” x", 6),
+            Some(("TSV".to_owned(), 24, true))
+        );
+        assert_eq!(read_identifier("FORMAT ``", 6), None);
+        assert_eq!(read_identifier("FORMAT 'CSV'", 6), None);
+        assert_eq!(
+            read_identifier("FORMAT $a$b$;", 6),
+            Some(("$a$b$".to_owned(), 12, false))
+        );
     }
 
     #[test]

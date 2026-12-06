@@ -11,8 +11,8 @@
 
 use crate::errorcodes::ERROR_CODES;
 use crate::split::{
-    heredoc_end, is_space, skip_block_comment, skip_line_comment, skip_quoted, skip_unicode_quoted,
-    starts_line_comment, starts_unicode_quote, utf8_space_len,
+    dollar_token_end, is_space, is_word_byte, skip_block_comment, skip_line_comment, skip_quoted,
+    skip_unicode_quoted, starts_line_comment, starts_unicode_quote, utf8_space_len, word_end,
 };
 
 #[derive(Debug, Clone, Default)]
@@ -150,9 +150,14 @@ pub(crate) fn parse_test_hint(full: &str) -> TestHint {
             leading = false;
             i = skip_unicode_quoted(b, i);
             continue;
+        } else if is_word_byte(b[i]) {
+            // A word, also with `$` in it: `a$x$` does not start a heredoc.
+            leading = false;
+            i = word_end(b, i);
+            continue;
         } else if b[i] == b'$' {
             leading = false;
-            i = heredoc_end(b, i).unwrap_or(i + 1);
+            i = dollar_token_end(b, i);
             continue;
         } else {
             leading = false;
