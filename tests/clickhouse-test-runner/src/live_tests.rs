@@ -1300,3 +1300,52 @@ fn inline_data_and_unreadable_stdin() {
         String::from_utf8_lossy(&err)
     );
 }
+
+/// A stdin that cannot be read is no data for an INSERT with no data in its
+/// text either, as in clickhouse-client 26.10 (`< /`: NO_DATA_TO_INSERT, or
+/// nothing with `throw_if_no_data_to_insert` 0).
+#[test]
+fn insert_without_data_and_unreadable_stdin() {
+    if !live() {
+        return;
+    }
+    struct Broken;
+    impl std::io::Read for Broken {
+        fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
+            Err(std::io::Error::other("Is a directory"))
+        }
+    }
+    let create = "CREATE TEMPORARY TABLE x (v UInt8);";
+    for (args, script, want) in [
+        (
+            &[][..],
+            format!("{create} INSERT INTO x VALUES; SELECT 1"),
+            ("", 108),
+        ),
+        (
+            &["--throw_if_no_data_to_insert=0"][..],
+            format!("{create} INSERT INTO x VALUES; SELECT count() FROM x"),
+            ("0\n", 0),
+        ),
+        (
+            &[][..],
+            format!("{create} INSERT INTO x VALUES (1); INSERT INTO x VALUES; SELECT 1"),
+            ("", 108),
+        ),
+    ] {
+        let mut argv: Vec<String> = ["--host", "localhost"]
+            .iter()
+            .chain(args)
+            .map(|a| a.to_string())
+            .collect();
+        argv.extend(["--query".to_owned(), script.clone()]);
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let code = run(&argv, &mut Broken, &mut out, &mut err);
+        assert_eq!(
+            (String::from_utf8_lossy(&out).as_ref(), code),
+            want,
+            "{script}: {}",
+            String::from_utf8_lossy(&err)
+        );
+    }
+}

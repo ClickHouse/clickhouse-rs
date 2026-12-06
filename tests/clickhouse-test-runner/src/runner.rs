@@ -328,9 +328,16 @@ impl<'a> Runner<'a> {
     async fn insert_data(&mut self, sql: &str, data: &mut dyn Read) -> Result<(), Failure> {
         let mut bytes = std::mem::take(&mut self.stdin_head);
         if !self.stdin_end {
-            data.read_to_end(&mut bytes)
-                .map_err(|e| Failure::Other(format!("read stdin: {e}")))?;
             self.stdin_end = true;
+            if let Err(e) = data.read_to_end(&mut bytes) {
+                // clickhouse-client takes a stdin that it cannot read (a
+                // directory) as no data (`isStdinNotEmptyAndValid`); an
+                // error after some data fails the INSERT.
+                if !bytes.is_empty() {
+                    return Err(Failure::Other(format!("read stdin: {e}")));
+                }
+                self.log.add("stdin_error", &e.to_string());
+            }
         }
         self.log.add("stdin_data_bytes", &bytes.len().to_string());
         if bytes.is_empty() {
@@ -393,8 +400,9 @@ impl<'a> Runner<'a> {
     /// (one HTTP body of the two needs a separator that depends on the
     /// format), so it stops with an error of its own there. It also stops
     /// when it cannot tell whether the INSERT is asynchronous: the `SETTINGS`
-    /// of the statement (also of a query in parentheses; a word `SETTINGS` in
-    /// the data counts too) and `compatibility` can change `async_insert`.
+    /// of the statement (also of a query in parentheses; the check is broader
+    /// than the clause: a word `SETTINGS` in the data or a column named
+    /// `settings` counts too) and `compatibility` can change `async_insert`.
     fn inline_and_stdin_data(&self, sql: &str) -> Failure {
         if !self.async_insert {
             return Failure::Other(

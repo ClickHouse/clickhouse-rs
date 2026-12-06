@@ -297,9 +297,10 @@ tests read their own queries from `system.query_log`.
   not send both, and stops with an error of its own. It also stops when the
   `INSERT` has `SETTINGS` (also in a query in parentheses) or a
   `compatibility` setting is set (on the command line or in a `SET`): these
-  can change `async_insert`, and the program does not read them for it. A
-  stdin that cannot be read (a directory) has no data, as in
-  `clickhouse-client`. The
+  can change `async_insert`, and the program does not read them for it (a
+  word `SETTINGS` in the data, or a column named `settings`, also counts).
+  For every `INSERT`, a stdin that cannot be read (a directory) has no data,
+  as in `clickhouse-client`. The
   program reads the parts of an `INSERT` in the order of the ClickHouse parser
   (table, columns, `FROM INFILE`, `SETTINGS`, then `VALUES`, `FORMAT` or a
   query; `PARTITION BY` after a table function); an `INSERT` that the parser
