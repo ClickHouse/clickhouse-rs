@@ -165,7 +165,9 @@ impl<'caller, R: Row> SchemaValidator<R> for DataTypeValidator<'caller, R> {
             }
             // `fetch::<Vec<i32>>` for a "vector row" type
             RowKind::Vec => {
-                let data_type = &self.metadata.columns[0].data_type;
+                let data_type = self.metadata.columns[0]
+                    .data_type
+                    .remove_simple_aggregate_function();
                 match data_type {
                     DataTypeNode::Array(inner_type) => {
                         let kind = InnerDataTypeValidatorKind::RootArray(inner_type);
@@ -230,8 +232,8 @@ impl<'caller, R: Row> SchemaValidator<R> for DataTypeValidator<'caller, R> {
 /// will disagree on the NULL marker length and the input stream goes out of sync.
 fn null_encoding_for(node: &DataTypeNode) -> Option<NullEncoding> {
     let node = node
-        .remove_low_cardinality()
-        .remove_simple_aggregate_function();
+        .remove_simple_aggregate_function()
+        .remove_low_cardinality();
     match node {
         DataTypeNode::Nullable(_) => Some(NullEncoding::Nullable),
         DataTypeNode::Variant(_) => Some(NullEncoding::Discriminator),
@@ -549,8 +551,8 @@ fn validate_impl<'serde, 'caller, R: Row>(
     is_inner: bool,
 ) -> Result<Option<InnerDataTypeValidator<'serde, 'caller, R>>> {
     let data_type = column_data_type
-        .remove_low_cardinality()
-        .remove_simple_aggregate_function();
+        .remove_simple_aggregate_function()
+        .remove_low_cardinality();
     match serde_type {
         SerdeType::Bool
             if data_type == &DataTypeNode::Bool || data_type == &DataTypeNode::UInt8 =>

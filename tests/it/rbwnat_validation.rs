@@ -798,3 +798,86 @@ async fn decimal128_wrong_size() {
         "SELECT -17014118346046923173168730.37158841057 :: Decimal128(12) AS decimal128"
     );
 }
+
+#[tokio::test]
+async fn simple_aggregate_function_over_low_cardinality_and_nullable() {
+    #[derive(Debug, Row, Serialize, Deserialize, PartialEq)]
+    struct Data {
+        id: u32,
+        lc: String,
+        lcn: Option<String>,
+        n: Option<String>,
+        arr: Vec<u8>,
+    }
+    let client = prepare_database!();
+    execute_statements(
+        &client,
+        &["
+        CREATE TABLE saf_wrappers(
+            id  UInt32,
+            lc  SimpleAggregateFunction(anyLast, LowCardinality(String)),
+            lcn SimpleAggregateFunction(anyLast, LowCardinality(Nullable(String))),
+            n   SimpleAggregateFunction(anyLast, Nullable(String)),
+            arr SimpleAggregateFunction(groupUniqArrayArray(10), Array(UInt8))
+        )
+        ENGINE AggregatingMergeTree
+        ORDER BY id
+        "],
+    )
+    .await;
+
+    let rows = vec![
+        Data {
+            id: 1,
+            lc: "a".into(),
+            lcn: Some("b".into()),
+            n: Some("c".into()),
+            arr: vec![1, 2],
+        },
+        Data {
+            id: 2,
+            lc: "d".into(),
+            lcn: None,
+            n: None,
+            arr: vec![],
+        },
+    ];
+
+    // insert goes through the same validation
+    let mut insert = client.insert::<Data>("saf_wrappers").await.unwrap();
+    for row in &rows {
+        insert.write(row).await.unwrap();
+    }
+    insert.end().await.unwrap();
+
+    let fetched = client
+        .query("SELECT ?fields FROM saf_wrappers ORDER BY id")
+        .fetch_all::<Data>()
+        .await
+        .unwrap();
+    assert_eq!(fetched, rows);
+
+    // primitive and vector rows
+    let lc = client
+        .query("SELECT CAST('a' AS SimpleAggregateFunction(anyLast, LowCardinality(String)))")
+        .fetch_one::<String>()
+        .await
+        .unwrap();
+    assert_eq!(lc, "a");
+    let lcn = client
+        .query(
+            "SELECT CAST('b' AS SimpleAggregateFunction(anyLast, LowCardinality(Nullable(String))))",
+        )
+        .fetch_one::<Option<String>>()
+        .await
+        .unwrap();
+    assert_eq!(lcn, Some("b".to_string()));
+    let arr = client
+        .query(
+            "SELECT CAST([1, 2] AS SimpleAggregateFunction(groupUniqArrayArray(10), Array(UInt8)))",
+        )
+        .fetch_one::<Vec<u8>>()
+        .await
+        .unwrap();
+    assert_eq!(arr, vec![1, 2]);
+}
