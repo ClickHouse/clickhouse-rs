@@ -419,10 +419,11 @@ fn insert_body(sql: &str) -> Option<InsertBody> {
     // `SETTINGS a = 1, ...`, up to the body. The values are not checked, for
     // the reason of PARTITION BY. A value is a literal or a name, with no
     // operators: any word can be one (`param_x = format FORMAT CSV`,
-    // `param_x = all VALUES`), so a word of the body comes after a word or
-    // a literal, not after `=`, `,` or a sign. A value is never in
-    // parentheses (the parser refuses `a = (SELECT 1)`), so a query in
-    // parentheses is always the body.
+    // `param_x = all VALUES`), so a word of the body ends the list unless a
+    // name or a value comes next: after `=`, `,`, a sign or the `.` of a name
+    // (a map value can end with a `}` token: `{'a': {'b': 1}}`). A value is
+    // never in parentheses (the parser refuses `a = (SELECT 1)`), so a query
+    // in parentheses is always the body.
     if next.is_some_and(|(_, k)| k.is_word("SETTINGS")) {
         let mut prev = t.next()?.1;
         let mut prev2 = None;
@@ -430,7 +431,8 @@ fn insert_body(sql: &str) -> Option<InsertBody> {
         while let Some((_, k)) = next
             && !(matches!(k, Tok::Group { query: true })
                 || (starts_insert_body(k)
-                    && (!matches!(prev, Tok::Punct(_)) || number_dot(prev, prev2))))
+                    && !matches!(prev, Tok::Punct(b'=' | b',' | b'-' | b'+'))
+                    && (prev != Tok::Punct(b'.') || number_dot(prev, prev2))))
         {
             (prev2, prev) = (Some(prev), k);
             next = t.next();
@@ -460,8 +462,12 @@ fn starts_insert_body(tok: Tok<'_>) -> bool {
 
 /// The words before a query in parentheses that is an operand, which the
 /// rules of the FORMAT clause do not know (`x = SOME (SELECT 1)`, `x
-/// SIMILAR TO (SELECT 'a')`).
-const SUBQUERY_OPERATOR_KEYWORDS: &[&str] = &["ANY", "ALL", "SOME", "EXISTS", "TO"];
+/// SIMILAR TO (SELECT 'a')`, `INTERVAL (SELECT 1) DAY`, `CASE WHEN (SELECT
+/// 1)`). After a name with one of these names, `(` is a function call, which
+/// the parser refuses in both readings; there the expression stays open, and
+/// the split of that refused INSERT differs from clickhouse-client.
+const SUBQUERY_OPERATOR_KEYWORDS: &[&str] =
+    &["ANY", "ALL", "SOME", "EXISTS", "TO", "INTERVAL", "WHEN"];
 
 /// Tells whether the PARTITION BY expression `expr` ends before the clause
 /// or query `next`: `expr` ends with a complete operand. This reads `expr`
@@ -1590,6 +1596,9 @@ mod tests {
             "t SETTINGS param_x = not",
             "t SETTINGS param_x = 2.",
             "t SETTINGS max_threads = 1, format = 2",
+            "t SETTINGS param_x = {'a': {'b': 1}}",
+            "FUNCTION null('x DateTime') PARTITION BY x + INTERVAL (SELECT 1) DAY",
+            "FUNCTION null('x UInt8') PARTITION BY CASE WHEN (SELECT 1) THEN 1 END",
         ] {
             let insert = format!("INSERT INTO {header} FORMAT CSV\n1");
             assert_eq!(
@@ -1931,6 +1940,10 @@ mod tests {
             ("INSERT INTO t SETTINGS param_x = values VALUES", &[true]),
             ("INSERT INTO t SETTINGS param_x = all VALUES", &[true]),
             ("INSERT INTO t SETTINGS param_x = mod VALUES", &[true]),
+            (
+                "INSERT INTO t SETTINGS param_x = {'a': {'b': 1}} VALUES",
+                &[true],
+            ),
             (
                 "INSERT INTO FUNCTION null('x UInt8') PARTITION BY x + mod VALUES",
                 &[true],
