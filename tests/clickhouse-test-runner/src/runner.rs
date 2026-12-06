@@ -336,13 +336,17 @@ impl<'a> Runner<'a> {
         } else {
             sql
         };
-        if !returns_rows(sql) && !other_dialect && !self.implicit_select(sql) {
+        let implicit_select = !returns_rows(sql) && self.implicit_select(sql);
+        if !returns_rows(sql) && !other_dialect && !implicit_select {
             self.query(sql).execute().await?;
             return Ok(());
         }
-        let (query, mut format) = if other_dialect {
+        let (query, mut format) = if other_dialect || implicit_select {
             // The FORMAT clause is SQL; other dialects can use the word
-            // differently (the `format` pipe of LogsQL).
+            // differently (the `format` pipe of LogsQL). An expression alone
+            // (`SET implicit_select = 1`) has no FORMAT clause: the parser
+            // reads `1 + 2 FORMAT TSV` as an alias `FORMAT` and refuses
+            // `TSV` (SYNTAX_ERROR), in clickhouse-client and in the server.
             (sql.to_owned(), OutputFormat::tab_separated())
         } else {
             split_output_format(sql)

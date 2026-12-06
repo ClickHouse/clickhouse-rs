@@ -239,6 +239,22 @@ fn output_formats() {
         // Text in Unicode quotes: no FORMAT clause and no end of statement.
         ("SELECT ‘FORMAT TSV;’", "FORMAT TSV;\n"),
         ("SELECT length(‘a;b’); SELECT 2", "3\n2\n"),
+        // `select` and `from` where an operand starts are names.
+        ("SELECT 1 AS select, select FORMAT TSV", "1\t1\n"),
+        ("WITH 1 AS select SELECT select FORMAT TSV", "1\n"),
+        ("SELECT 1 AS from FORMAT TSV", "1\n"),
+        ("WITH 1 AS from SELECT from FORMAT TSV", "1\n"),
+        // The FROM of a FROM-first query after `CREATE ... AS`, and a word
+        // after FORMAT that is not a format name: `format t` is the table
+        // `format` with the alias `t`.
+        (
+            "EXPLAIN AST CREATE VIEW v AS FROM format t",
+            "CreateQuery v (children 2)\n Identifier v\n SelectWithUnionQuery (children 1)\n  \
+             ExpressionList (children 1)\n   SelectQuery (children 2)\n    \
+             ExpressionList (children 1)\n     Asterisk\n    TablesInSelectQuery (children 1)\n     \
+             TablesInSelectQueryElement (children 1)\n      TableExpression (children 1)\n       \
+             TableIdentifier format (alias t)\n",
+        ),
     ];
     for (query, want) in cases {
         let (got, err, code) = shim(query);
@@ -454,6 +470,25 @@ fn errors() {
     );
     assert_eq!((got.as_str(), code), ("2\n", 0), "{err}");
 
+    // FORMAT before a word that is not a format name stays in the query: the
+    // server reports the error, with the code of clickhouse-client (47:
+    // the column `format` with the alias `res`; 73: `EXISTS FROM` asks for
+    // the table `FROM`, then FORMAT t). An expression alone
+    // (`implicit_select`) has no FORMAT clause (62).
+    let cases = [
+        (
+            "EXPLAIN SYNTAX CREATE TABLE select ENGINE = Memory AS SELECT format res",
+            47,
+        ),
+        ("EXISTS FROM format t", 73),
+        ("SELECT 1 FORMAT NoSuchFormat", 73),
+        ("SET implicit_select = 1; 1 + 2 FORMAT TSVWithNames", 62),
+    ];
+    for (query, want) in cases {
+        let (got, err, code) = shim(query);
+        assert_eq!((got.as_str(), code), ("", want), "{query}: {err}");
+    }
+
     // A `;` in parentheses ends a statement that does not parse. As
     // clickhouse-client, the hint on its line is satisfied and the
     // statements after that line run.
@@ -507,6 +542,32 @@ fn statement_forms() {
         "CREATE TEMPORARY TABLE t (s String);\nINSERT INTO t FORMAT TSV\nA\nAB \n\nSELECT hex(s) FROM t;",
     );
     assert_eq!((got.as_str(), code), ("41\n414220\n", 0), "{err}");
+
+    // Where the INSERT data ends, as clickhouse-client 26.10: an INSERT ...
+    // SELECT without `input` ends at `;`; the empty line is looked for after
+    // one line end (here the data `\nSELECT 3;` is not CSV: 117); the data of
+    // the last INSERT goes to the end of the text; a table named `format`
+    // with VALUES and no data: 108.
+    let cases = [
+        (
+            "INSERT INTO t SELECT 1 FROM numbers(1) FORMAT CSV ;\nSELECT 7;",
+            "7\n",
+            0,
+        ),
+        ("INSERT INTO t FORMAT CSV\n\nSELECT 3;", "", 117),
+        ("INSERT INTO t FORMAT Values\n\n", "", 0),
+        ("INSERT INTO t FORMAT Values /* c */\n", "", 0),
+        (
+            "CREATE TEMPORARY TABLE format (x UInt8);\nINSERT INTO format VALUES -- c\n",
+            "",
+            108,
+        ),
+    ];
+    for (script, want, want_code) in cases {
+        let script = format!("CREATE TEMPORARY TABLE t (x UInt8);\n{script}");
+        let (got, err, code) = shim(&script);
+        assert_eq!((got.as_str(), code), (want, want_code), "{script:?}: {err}");
+    }
 }
 
 /// `KILL MUTATION` returns rows. Two runs at the same time (for example, of

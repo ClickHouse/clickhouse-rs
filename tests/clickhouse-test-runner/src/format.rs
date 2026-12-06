@@ -2,9 +2,9 @@
 //! query.
 
 use crate::split::{
-    heredoc_end, is_clause_keyword, is_space, is_word_byte, leading_keyword, skip_block_comment,
-    skip_line_comment, skip_quoted, skip_unicode_quoted, skip_whitespace_and_comments,
-    starts_line_comment, starts_unicode_quote, unicode_unquoted, utf8_space_len,
+    heredoc_end, is_space, is_word_byte, leading_keyword, skip_block_comment, skip_line_comment,
+    skip_quoted, skip_unicode_quoted, skip_whitespace_and_comments, starts_line_comment,
+    starts_unicode_quote, unicode_unquoted, utf8_space_len,
 };
 
 /// How the shim writes a result set.
@@ -110,8 +110,9 @@ const OPERAND_KEYWORDS: &[&str] = &[
 /// The words of `OPERAND_KEYWORDS` that can also start an operand. The other
 /// words of the list cannot: where an operand starts (after `SELECT`, `,`,
 /// `(` or an operator), they are names, as in `SELECT a, mod FORMAT TSV` or
-/// `ORDER BY on FORMAT TSV`.
-const OPERAND_START_KEYWORDS: &[&str] = &["SELECT", "DISTINCT", "NOT", "CASE"];
+/// `ORDER BY on FORMAT TSV`. `SELECT` and `FROM` start a query only where
+/// `query_start` says.
+const OPERAND_START_KEYWORDS: &[&str] = &["DISTINCT", "NOT", "CASE"];
 
 /// The words of `OPERAND_KEYWORDS` that are also keywords after `NOT`, where
 /// an operand starts (`a NOT IN (1)`, `a NOT LIKE 'b'`).
@@ -128,9 +129,11 @@ fn find_format_clause(sql: &str) -> Option<(usize, usize, String)> {
     let mut after_operand = false;
     // The word before, when the token before is a word.
     let mut prev_word: Option<&str> = None;
-    // The first token of the statement, and a top-level SELECT before.
+    // The first token of the statement, and a top-level SELECT or WITH
+    // before.
     let first = skip_whitespace_and_comments(b, 0);
     let mut select_before = false;
+    let mut with_before = false;
     let mut i = 0;
     while i < b.len() {
         let c = b[i];
@@ -190,10 +193,11 @@ fn find_format_clause(sql: &str) -> Option<(usize, usize, String)> {
                     && after_operand
                     && b[i..j].eq_ignore_ascii_case(b"FORMAT")
                     && (i == 0 || b[i - 1] != b'.')
-                    // `ORDER BY format DESC` ends the query too: a clause
-                    // keyword after FORMAT shows an identifier named `format`.
+                    // `ORDER BY format DESC` and `FROM format t` end the query
+                    // too: a word after FORMAT that is not a format name shows
+                    // an identifier named `format`.
                     && let Some((m, name)) = format_name(sql, j)
-                    && !is_clause_keyword(&name)
+                    && is_format_name(&name)
                     && ends_query(b, m)
                 {
                     return Some((i, m, name));
@@ -207,9 +211,11 @@ fn find_format_clause(sql: &str) -> Option<(usize, usize, String)> {
                         word_before,
                         after_operand,
                         select_before,
+                        with_before,
                     },
                 );
                 select_before |= depth == 0 && word.eq_ignore_ascii_case("SELECT");
+                with_before |= depth == 0 && word.eq_ignore_ascii_case("WITH");
                 prev_word = Some(word);
                 i = j;
             }
@@ -245,31 +251,27 @@ struct WordContext<'a> {
     after_operand: bool,
     /// A top-level SELECT comes before the word.
     select_before: bool,
+    /// A top-level WITH comes before the word.
+    with_before: bool,
 }
 
 /// Tells if `word` can end an operand, so that the FORMAT clause can follow
 /// it.
 fn word_ends_operand(word: &str, cx: WordContext<'_>) -> bool {
-    let before = |k: &str| cx.word_before.is_some_and(|w| w.eq_ignore_ascii_case(k));
-    // A word after `.` is a name (`db.table`). A word after `AS` is an alias
-    // (`SELECT 1 AS not FORMAT TSV`), except the SELECT of
-    // `CREATE ... AS SELECT`, which comes before any other SELECT.
-    if cx.after_dot || (before("AS") && (cx.select_before || !word.eq_ignore_ascii_case("SELECT")))
-    {
+    // A word after `.` is a name (`db.table`).
+    if cx.after_dot {
         return true;
     }
     // The first word of a statement is its keyword (`FROM t SELECT x`,
     // `FROM t`).
-    if cx.first {
+    if cx.first || query_start(word, &cx) {
         return false;
     }
-    // A FROM-first query after EXPLAIN or DESCRIBE (`EXPLAIN FROM t`,
-    // `DESC FROM t`): its FROM is a keyword.
-    if word.eq_ignore_ascii_case("FROM")
-        && (before("EXPLAIN") || before("DESC") || before("DESCRIBE"))
-    {
-        return false;
+    // A word after `AS` is an alias (`SELECT 1 AS not FORMAT TSV`).
+    if cx.word_before.is_some_and(|w| w.eq_ignore_ascii_case("AS")) {
+        return true;
     }
+    let before = |k: &str| cx.word_before.is_some_and(|w| w.eq_ignore_ascii_case(k));
     if !is_one_of(OPERAND_KEYWORDS, word) {
         return true;
     }
@@ -285,8 +287,38 @@ fn word_ends_operand(word: &str, cx: WordContext<'_>) -> bool {
     if before("NOT") && is_one_of(AFTER_NOT_KEYWORDS, word) {
         return false;
     }
-    // Where an operand starts, a keyword that cannot start one is a name.
+    // Where an operand starts, a keyword that cannot start one is a name
+    // (`SELECT 1 AS select, select FORMAT TSV`).
     true
+}
+
+/// Tells if `word` is the SELECT or the FROM (of a FROM-first query) that
+/// starts a query where an operand cannot end: after EXPLAIN or DESCRIBE
+/// (`EXPLAIN SELECT format x`, `DESC FROM format t`), and after the AS of
+/// `CREATE ... AS SELECT` (`CREATE VIEW v AS FROM format t`). That AS comes
+/// before any top-level SELECT or WITH; after them, a word after AS is an
+/// alias (`SELECT 1 AS from`, `WITH 1 AS select SELECT select`). Where an
+/// operand starts, `select` and `from` are names.
+fn query_start(word: &str, cx: &WordContext<'_>) -> bool {
+    if !word.eq_ignore_ascii_case("SELECT") && !word.eq_ignore_ascii_case("FROM") {
+        return false;
+    }
+    let before = |k: &str| cx.word_before.is_some_and(|w| w.eq_ignore_ascii_case(k));
+    before("EXPLAIN")
+        || before("DESC")
+        || before("DESCRIBE")
+        || (before("AS") && !cx.select_before && !cx.with_before)
+}
+
+/// Tells if `word` is the name of a format of the pinned server
+/// (`formats.rs`, from `system.formats`). After the word FORMAT, any other
+/// word shows that `format` is an identifier: a column
+/// (`SELECT format res`), a table (`FROM format t`) or a sort key
+/// (`ORDER BY format DESC`). Format names are case-insensitive.
+pub(crate) fn is_format_name(word: &str) -> bool {
+    crate::formats::FORMAT_NAMES
+        .binary_search(&word.to_ascii_lowercase().as_str())
+        .is_ok()
 }
 
 /// Reads the format name after the FORMAT keyword that ends at `j`. Returns
@@ -671,12 +703,117 @@ mod tests {
                 "TabSeparated",
                 true,
             ),
+            // `select` and `from` where an operand starts are names.
+            (
+                "SELECT 1 AS select, select FORMAT TSV",
+                "SELECT 1 AS select, select ",
+                "TSV",
+                true,
+            ),
+            (
+                "WITH 1 AS select SELECT select FORMAT TSV",
+                "WITH 1 AS select SELECT select ",
+                "TSV",
+                true,
+            ),
+            (
+                "SELECT 1 AS from FORMAT TSV",
+                "SELECT 1 AS from ",
+                "TSV",
+                true,
+            ),
+            (
+                "WITH 1 AS from SELECT from FORMAT TSV",
+                "WITH 1 AS from SELECT from ",
+                "TSV",
+                true,
+            ),
+            // SELECT and FROM that start a query: `format` after them is a
+            // name, also before a format name.
+            (
+                "EXPLAIN SELECT format TSV",
+                "EXPLAIN SELECT format TSV",
+                "TabSeparated",
+                true,
+            ),
+            (
+                "DESCRIBE FROM format t",
+                "DESCRIBE FROM format t",
+                "TabSeparated",
+                true,
+            ),
+            (
+                "DESCRIBE FROM format TSV",
+                "DESCRIBE FROM format TSV",
+                "TabSeparated",
+                true,
+            ),
+            (
+                "EXPLAIN AST CREATE VIEW v AS FROM format TSV",
+                "EXPLAIN AST CREATE VIEW v AS FROM format TSV",
+                "TabSeparated",
+                true,
+            ),
+            // A word after FORMAT that is not a format name: `format` is a
+            // name (a table `select`, a table `format`, an alias `format`).
+            (
+                "EXPLAIN SYNTAX CREATE TABLE select ENGINE = Memory AS SELECT format res",
+                "EXPLAIN SYNTAX CREATE TABLE select ENGINE = Memory AS SELECT format res",
+                "TabSeparated",
+                true,
+            ),
+            (
+                "EXPLAIN AST CREATE TABLE v ENGINE = Memory AS FROM format t",
+                "EXPLAIN AST CREATE TABLE v ENGINE = Memory AS FROM format t",
+                "TabSeparated",
+                true,
+            ),
+            (
+                "EXISTS FROM format t",
+                "EXISTS FROM format t",
+                "TabSeparated",
+                true,
+            ),
+            (
+                "SELECT 1 FORMAT NoSuchFormat",
+                "SELECT 1 FORMAT NoSuchFormat",
+                "TabSeparated",
+                true,
+            ),
+            // Format names are case-insensitive.
+            ("SELECT 1 FORMAT tsv", "SELECT 1 ", "tsv", true),
+            (
+                "SELECT 1 FORMAT jsoneachrow",
+                "SELECT 1 ",
+                "jsoneachrow",
+                false,
+            ),
         ];
         for (input, sql, name, supported) in cases {
             let (got_sql, f) = split_output_format(input);
             assert_eq!(got_sql, *sql, "{input}");
             assert_eq!(f.name, *name, "{input}");
             assert_eq!(f.supported, *supported, "{input}");
+        }
+    }
+
+    #[test]
+    fn format_names() {
+        // `is_format_name` does a binary search.
+        let names = crate::formats::FORMAT_NAMES;
+        assert!(names.windows(2).all(|w| w[0] < w[1]));
+        assert!(names.iter().all(|n| *n == n.to_ascii_lowercase()));
+        for name in [
+            "TSV",
+            "TabSeparatedRawWithNames",
+            "Null",
+            "Native",
+            "Vertical",
+        ] {
+            assert!(is_format_name(name), "{name}");
+        }
+        for word in ["res", "t", "DESC", "SETTINGS", ""] {
+            assert!(!is_format_name(word), "{word}");
         }
     }
 

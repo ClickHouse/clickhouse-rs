@@ -187,7 +187,8 @@ and make that pull request pass before it merges:
 6. Optionally, try the new tests of the release (see "Grow the allowlist" in
    the README).
 7. Change `clickhouse-version`, run `fetch-upstream.sh`, and commit
-   `src/errorcodes.rs` with it.
+   `src/errorcodes.rs` with it. Run `scripts/gen-formats.sh` against a
+   server of the new version, and commit `src/formats.rs` with it.
 
 ## Keep the documents in sync
 

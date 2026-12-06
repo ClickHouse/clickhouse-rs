@@ -10,6 +10,7 @@
 mod args;
 mod errorcodes;
 mod format;
+mod formats;
 mod hint;
 #[cfg(test)]
 mod live_tests;
