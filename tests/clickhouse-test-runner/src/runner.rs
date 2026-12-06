@@ -13,8 +13,8 @@ use crate::log::InvocationLog;
 use crate::render::{Context, render_cell, write_string};
 use crate::split::{
     Statement, heredoc_end, is_word_byte, leading_keyword, leading_word_is_call,
-    skip_block_comment, skip_line_comment, skip_quoted, skip_whitespace_and_comments,
-    starts_line_comment,
+    skip_block_comment, skip_line_comment, skip_quoted, skip_unicode_quoted,
+    skip_whitespace_and_comments, starts_line_comment, starts_unicode_quote,
 };
 use crate::value::decode_column;
 use clickhouse::Client;
@@ -132,6 +132,9 @@ impl<'a> Runner<'a> {
     pub(crate) fn new(opts: &'a Options, log: &'a mut InvocationLog) -> Self {
         let session_id = new_session_id();
         log.add("session_id", &session_id);
+        // `main` stops before this with `--secure` (no TLS feature), so the
+        // scheme is always `http`; the secure branch keeps the port mapping
+        // of `http_port` for a build with TLS.
         let scheme = if opts.secure { "https" } else { "http" };
         let port = http_port(opts.port, opts.secure, |name| std::env::var(name).ok());
         let host = if opts.host.contains(':') {
@@ -210,6 +213,7 @@ impl<'a> Runner<'a> {
         }
         output.out.flush()?;
 
+        let from_client = matches!(&result, Err(Failure::Client { .. }));
         match result {
             Ok(()) if st.hint.expects_error() => Err(Failure::Hint {
                 message: format!(
@@ -223,7 +227,16 @@ impl<'a> Runner<'a> {
             Err(Failure::Server { code, message } | Failure::Client { code, message })
                 if st.hint.expects_error() =>
             {
-                if st.hint.matches(code) {
+                // A server error can satisfy a `clientError` hint (the server
+                // finds the syntax errors that clickhouse-client finds
+                // locally), but an error that the program finds itself
+                // satisfies only a `clientError` hint.
+                let matched = if from_client {
+                    st.hint.matches_client_error(code)
+                } else {
+                    st.hint.matches(code)
+                };
+                if matched {
                     self.log.add("expected_error_matched", &st.hint.label());
                     Ok(())
                 } else {
@@ -631,6 +644,9 @@ fn without_comments(sql: &str) -> String {
         let end = if c == b'\'' || c == b'"' || c == b'`' {
             i = skip_quoted(b, i);
             continue;
+        } else if starts_unicode_quote(b, i) {
+            i = skip_unicode_quoted(b, i);
+            continue;
         } else if c == b'$' {
             i = heredoc_end(b, i).unwrap_or(i + 1);
             continue;
@@ -684,6 +700,10 @@ pub(crate) fn parse_set_assignments(sql: &str) -> BTreeMap<String, String> {
         match b[j] {
             b'\'' | b'"' | b'`' => {
                 j = skip_quoted(b, j);
+                continue;
+            }
+            _ if starts_unicode_quote(b, j) => {
+                j = skip_unicode_quoted(b, j);
                 continue;
             }
             b'(' | b'[' => depth += 1,

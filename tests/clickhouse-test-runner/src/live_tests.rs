@@ -212,6 +212,17 @@ fn output_formats() {
             "WITH 17 AS format SELECT format result FORMAT TSVWithNames",
             "result\n17\n",
         ),
+        // A keyword as an alias or a name ends an operand: FORMAT after it is
+        // the clause.
+        ("SELECT 1 AS div FORMAT TSVWithNames", "div\n1\n"),
+        (
+            "SELECT number AS mod FROM numbers(1) ORDER BY mod FORMAT TSV",
+            "0\n",
+        ),
+        ("SELECT 1 AS like, like FORMAT TSV", "1\t1\n"),
+        // Text in Unicode quotes: no FORMAT clause and no end of statement.
+        ("SELECT ‘FORMAT TSV;’", "FORMAT TSV;\n"),
+        ("SELECT length(‘a;b’); SELECT 2", "3\n2\n"),
     ];
     for (query, want) in cases {
         let (got, err, code) = shim(query);
@@ -586,6 +597,29 @@ fn insert_data_from_stdin() {
     let script = format!("SELECT 2;\nINSERT INTO {t} FORMAT CSV\n");
     let (got, err, code) = shim_stdin(&[], script.as_bytes());
     assert_eq!((got.as_str(), code), ("2\n", 108), "{err}");
+
+    // NO_DATA_TO_INSERT comes from the program, not from the server: it
+    // satisfies a clientError or error hint, but not a serverError hint
+    // (clickhouse-client: "Expected server error code '108' but got no server
+    // error", exit 108).
+    for (hint, want) in [
+        ("clientError", ("8\n", 0)),
+        ("error", ("8\n", 0)),
+        ("serverError", ("", 108)),
+    ] {
+        let script =
+            format!("INSERT INTO {t} VALUES; -- {{ {hint} NO_DATA_TO_INSERT }}\nSELECT 8;\n");
+        let (got, err, code) = shim_stdin(&[], script.as_bytes());
+        assert_eq!((got.as_str(), code), want, "{hint}: {err}");
+    }
+    // A `;` just after `FORMAT Values` is a syntax error, not an INSERT
+    // with no data.
+    let script =
+        format!("INSERT INTO {t} FORMAT Values; -- {{ clientError SYNTAX_ERROR }}\nSELECT 7;\n");
+    let (got, err, code) = shim_stdin(&[], script.as_bytes());
+    assert_eq!((got.as_str(), code), ("7\n", 0), "{err}");
+    let (_, err, code) = shim_stdin(&["--query", &format!("INSERT INTO {t} FORMAT Values")], b"");
+    assert_eq!(code, 108, "{err}");
     assert_eq!(rows(), "5\n6\n7\n11\n13\n32\n41\n71\n255\n");
 }
 

@@ -244,7 +244,9 @@ tests read their own queries from `system.query_log`.
   inline data of an `INSERT` counts: `clickhouse-client` reads the hints in
   the query, its data and the trailing comment. Through
   clickhouse-rs the server finds all errors, so a server error can satisfy a
-  `clientError` hint. `-- { echo }` and `-- { echoOn }` (in any comment) start
+  `clientError` hint. An error that the program finds itself
+  (`NO_DATA_TO_INSERT`) satisfies only a `clientError` or `error` hint, as in
+  `clickhouse-client`. `-- { echo }` and `-- { echoOn }` (in any comment) start
   to print the statements and `-- { echoOff }` stops it; a statement with a
   syntax error is not printed (`clickhouse-client` parses before it echoes).
   `-- { retry ... }` is not supported.
@@ -262,7 +264,8 @@ tests read their own queries from `system.query_log`.
   statements run with `Query::execute()`. An `INSERT` with inline data goes as
   one statement through `execute()`: the HTTP request body has the query and
   the data. An `INSERT` with no data in its text (nothing after
-  `FORMAT <name>`, or after `VALUES`) takes its data from stdin, as in
+  `FORMAT <name>` up to the end of the text, or nothing but a `;` after
+  `VALUES`) takes its data from stdin, as in
   `clickhouse-client --query 'INSERT ... FORMAT CSV' < file`: the program
   sends the query and the data with `Client::insert_formatted_with()`. With
   no data in stdin (always when the statements come from stdin), the

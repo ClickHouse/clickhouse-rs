@@ -198,6 +198,7 @@ fn scan_statement_end(text: &str, start: usize) -> (usize, End) {
         let c = b[i];
         match c {
             b'\'' | b'"' | b'`' => i = skip_quoted(b, i),
+            _ if starts_unicode_quote(b, i) => i = skip_unicode_quoted(b, i),
             b'-' | b'#' | b'/' if starts_line_comment(&b[i..]) => i = skip_line_comment(b, i),
             b'/' if b[i..].starts_with(b"/*") => i = skip_block_comment(b, i),
             b'$' => match heredoc_end(b, i) {
@@ -305,6 +306,7 @@ fn calls_input(sql: &str) -> bool {
         let c = b[i];
         match c {
             b'\'' | b'"' | b'`' => i = skip_quoted(b, i),
+            _ if starts_unicode_quote(b, i) => i = skip_unicode_quoted(b, i),
             _ if starts_line_comment(&b[i..]) => i = skip_line_comment(b, i),
             _ if b[i..].starts_with(b"/*") => i = skip_block_comment(b, i),
             b'$' => i = heredoc_end(b, i).unwrap_or(i + 1),
@@ -333,10 +335,13 @@ fn from_infile(sql: &str) -> bool {
         .any(|w| w[0].eq_ignore_ascii_case("FROM") && w[1].eq_ignore_ascii_case("INFILE"))
 }
 
-/// Tells whether `sql` is an INSERT that ends with VALUES (or `FORMAT
-/// Values`), with only whitespace and comments after it. The parser of
-/// ClickHouse then takes no data: "if values followed by semicolon, the data
-/// should be null".
+/// Tells whether `sql` is an INSERT that ends with VALUES, with only
+/// whitespace and comments after it, and a `;` or nothing after that. The
+/// parser of ClickHouse (`ParserInsertQuery`) then takes no data: "if values
+/// followed by semicolon, the data should be null". `FORMAT Values` takes no
+/// data only at the end of the text: the parser refuses a `;` just after a
+/// format name ("You have excessive ';' symbol before data for INSERT",
+/// SYNTAX_ERROR), so the server gives that error.
 fn values_without_data(sql: &str) -> bool {
     if leading_keyword(sql) != "INSERT" {
         return false;
@@ -348,11 +353,12 @@ fn values_without_data(sql: &str) -> bool {
     let Some(last) = words.last().filter(|w| w.eq_ignore_ascii_case("VALUES")) else {
         return false;
     };
+    let format_name = words.len() > 1 && words[words.len() - 2].eq_ignore_ascii_case("FORMAT");
     // `last` is a slice of `sql`.
     let end = last.as_ptr() as usize - sql.as_ptr() as usize + last.len();
     let b = sql.as_bytes();
     let rest = skip_whitespace_and_comments(b, end);
-    rest == b.len() || b[rest..] == *b";"
+    rest == b.len() || (!format_name && b[rest..] == *b";")
 }
 
 /// Tells whether a FORMAT that follows `head` can be the FORMAT clause of an
@@ -383,6 +389,7 @@ fn top_level_words(sql: &str) -> Vec<&str> {
         let c = b[i];
         match c {
             b'\'' | b'"' | b'`' => i = skip_quoted(b, i),
+            _ if starts_unicode_quote(b, i) => i = skip_unicode_quoted(b, i),
             _ if starts_line_comment(&b[i..]) => i = skip_line_comment(b, i),
             _ if b[i..].starts_with(b"/*") => i = skip_block_comment(b, i),
             b'$' => i = heredoc_end(b, i).unwrap_or(i + 1),
@@ -498,6 +505,22 @@ pub(crate) fn skip_quoted(b: &[u8], i: usize) -> usize {
         j += 1;
     }
     b.len()
+}
+
+/// Tells if a text in Unicode quotes starts at `i`: a string literal in `‘…’`
+/// or an identifier in `“…”` (`Lexer::nextTokenImpl` in ClickHouse: the
+/// opening quote and at least three more bytes).
+pub(crate) fn starts_unicode_quote(b: &[u8], i: usize) -> bool {
+    i + 5 < b.len() && b[i] == 0xE2 && b[i + 1] == 0x80 && matches!(b[i + 2], 0x98 | 0x9C)
+}
+
+/// Returns the offset after the text in Unicode quotes that starts at `i`
+/// (see `starts_unicode_quote`). Mirrors `quotedStringWithUnicodeQuotes` of
+/// the ClickHouse lexer: there is no escape inside, and a text with no
+/// closing quote goes to the end.
+pub(crate) fn skip_unicode_quoted(b: &[u8], i: usize) -> usize {
+    let close = [0xE2, 0x80, b[i + 2] + 1];
+    find(&b[i + 3..], &close).map_or(b.len(), |k| i + 3 + k + close.len())
 }
 
 /// Returns the offset of the newline that ends the line comment at `i`.
@@ -674,6 +697,16 @@ mod tests {
                 "semicolon in identifier",
                 "SELECT 1 AS `a;b`; SELECT 2",
                 &["SELECT 1 AS `a;b`;", "SELECT 2"],
+            ),
+            (
+                "semicolon in Unicode quotes",
+                "SELECT ‘a;b’ AS “c;d”; SELECT length(‘a;b’); SELECT ‘a\\’; SELECT 2",
+                &[
+                    "SELECT ‘a;b’ AS “c;d”;",
+                    "SELECT length(‘a;b’);",
+                    "SELECT ‘a\\’;",
+                    "SELECT 2",
+                ],
             ),
             (
                 "semicolon in line comment",
@@ -898,6 +931,10 @@ mod tests {
             ),
             ("INSERT INTO t FROM INFILE '/dev/null' FORMAT CSV", &[false]),
             ("SELECT 'VALUES'", &[false]),
+            // `FORMAT Values` takes no data only at the end of the text. With
+            // a `;` just after it, the server gives SYNTAX_ERROR.
+            ("INSERT INTO t FORMAT Values", &[true]),
+            ("INSERT INTO t FORMAT Values; SELECT 7", &[false, false]),
         ];
         for (input, want) in cases {
             let got: Vec<bool> = split_statements(input)

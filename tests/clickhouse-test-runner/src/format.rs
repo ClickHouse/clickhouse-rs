@@ -3,8 +3,8 @@
 
 use crate::split::{
     heredoc_end, is_clause_keyword, is_space, is_word_byte, leading_keyword, skip_block_comment,
-    skip_line_comment, skip_quoted, skip_whitespace_and_comments, starts_line_comment,
-    utf8_space_len,
+    skip_line_comment, skip_quoted, skip_unicode_quoted, skip_whitespace_and_comments,
+    starts_line_comment, starts_unicode_quote, utf8_space_len,
 };
 
 /// How the shim writes a result set.
@@ -107,6 +107,16 @@ const OPERAND_KEYWORDS: &[&str] = &[
     "CASE", "DIV", "MOD", "REGEXP",
 ];
 
+/// The words of `OPERAND_KEYWORDS` that can also start an operand. The other
+/// words of the list cannot: where an operand starts (after `SELECT`, `,`,
+/// `(` or an operator), they are names, as in `SELECT a, mod FORMAT TSV` or
+/// `ORDER BY on FORMAT TSV`.
+const OPERAND_START_KEYWORDS: &[&str] = &["SELECT", "DISTINCT", "NOT", "CASE"];
+
+/// The words of `OPERAND_KEYWORDS` that are also keywords after `NOT`, where
+/// an operand starts (`a NOT IN (1)`, `a NOT LIKE 'b'`).
+const AFTER_NOT_KEYWORDS: &[&str] = &["IN", "LIKE", "ILIKE", "BETWEEN", "REGEXP"];
+
 /// Returns the position of a top-level `FORMAT <name>` clause.
 fn find_format_clause(sql: &str) -> Option<(usize, usize, String)> {
     let b = sql.as_bytes();
@@ -116,6 +126,8 @@ fn find_format_clause(sql: &str) -> Option<(usize, usize, String)> {
     // operator, an operand starts, so `format` there is an identifier. A `.`
     // does not change it (`t.x`, the number `2.`).
     let mut after_operand = false;
+    // The word before, when the token before is a word.
+    let mut prev_word: Option<&str> = None;
     let mut i = 0;
     while i < b.len() {
         let c = b[i];
@@ -124,14 +136,29 @@ fn find_format_clause(sql: &str) -> Option<(usize, usize, String)> {
             i += space;
             continue;
         }
+        let word_before = prev_word.take();
         match c {
-            _ if is_space(c) => i += 1,
+            _ if is_space(c) => {
+                i += 1;
+                prev_word = word_before;
+            }
             b'\'' | b'"' | b'`' => {
                 i = skip_quoted(b, i);
                 after_operand = true;
             }
-            _ if starts_line_comment(&b[i..]) => i = skip_line_comment(b, i),
-            _ if b[i..].starts_with(b"/*") => i = skip_block_comment(b, i),
+            _ if starts_unicode_quote(b, i) => {
+                // A string in `‘…’` or a name in `“…”`.
+                i = skip_unicode_quoted(b, i);
+                after_operand = true;
+            }
+            _ if starts_line_comment(&b[i..]) => {
+                i = skip_line_comment(b, i);
+                prev_word = word_before;
+            }
+            _ if b[i..].starts_with(b"/*") => {
+                i = skip_block_comment(b, i);
+                prev_word = word_before;
+            }
             b'$' => {
                 // A heredoc, or a `$` in a name (`$alias$name$`).
                 i = heredoc_end(b, i).unwrap_or(i + 1);
@@ -168,8 +195,13 @@ fn find_format_clause(sql: &str) -> Option<(usize, usize, String)> {
                 {
                     return Some((i, m, name));
                 }
-                // A word after `.` is a name (`db.table`).
-                after_operand = (i > 0 && b[i - 1] == b'.') || !is_operand_keyword(&sql[i..j]);
+                after_operand = word_ends_operand(
+                    &sql[i..j],
+                    i > 0 && b[i - 1] == b'.',
+                    word_before,
+                    after_operand,
+                );
+                prev_word = Some(&sql[i..j]);
                 i = j;
             }
             b'.' => i += 1,
@@ -179,7 +211,7 @@ fn find_format_clause(sql: &str) -> Option<(usize, usize, String)> {
                 after_operand = false;
             }
             _ => {
-                // A Unicode quote (`‘a’`, `“a”`) or a letter of a name.
+                // A letter of a name that is not ASCII.
                 i += 1;
                 after_operand = true;
             }
@@ -188,10 +220,39 @@ fn find_format_clause(sql: &str) -> Option<(usize, usize, String)> {
     None
 }
 
-fn is_operand_keyword(word: &str) -> bool {
-    OPERAND_KEYWORDS
-        .iter()
-        .any(|k| k.eq_ignore_ascii_case(word))
+fn is_one_of(list: &[&str], word: &str) -> bool {
+    list.iter().any(|k| k.eq_ignore_ascii_case(word))
+}
+
+/// Tells if `word` can end an operand, so that the FORMAT clause can follow
+/// it. `after_dot`: the word follows a `.`. `word_before`: the word just
+/// before, if any. `after_operand`: an operand ends before `word`.
+fn word_ends_operand(
+    word: &str,
+    after_dot: bool,
+    word_before: Option<&str>,
+    after_operand: bool,
+) -> bool {
+    // A word after `.` is a name (`db.table`), and a word after `AS` is an
+    // alias (`SELECT 1 AS div FORMAT TSV`).
+    if after_dot || word_before.is_some_and(|w| w.eq_ignore_ascii_case("AS")) {
+        return true;
+    }
+    if !is_one_of(OPERAND_KEYWORDS, word) {
+        return true;
+    }
+    // A keyword after a complete operand, or a keyword that starts an
+    // operand: an operand comes next.
+    if after_operand || is_one_of(OPERAND_START_KEYWORDS, word) {
+        return false;
+    }
+    if word_before.is_some_and(|w| w.eq_ignore_ascii_case("NOT"))
+        && is_one_of(AFTER_NOT_KEYWORDS, word)
+    {
+        return false;
+    }
+    // Where an operand starts, a keyword that cannot start one is a name.
+    true
 }
 
 /// Reads the format name after the FORMAT keyword that ends at `j`. Returns
@@ -446,6 +507,39 @@ mod tests {
                 "BACKUP TABLE t TO Null FORMAT Null;",
                 "BACKUP TABLE t TO Null ;",
                 "Null",
+                true,
+            ),
+            // A keyword as an alias or a name ends an operand.
+            (
+                "SELECT 1 AS div FORMAT TSVWithNames",
+                "SELECT 1 AS div ",
+                "TSVWithNames",
+                true,
+            ),
+            ("SELECT 1 AS on FORMAT TSV", "SELECT 1 AS on ", "TSV", true),
+            (
+                "SELECT number AS mod FROM numbers(1) ORDER BY mod FORMAT TSV",
+                "SELECT number AS mod FROM numbers(1) ORDER BY mod ",
+                "TSV",
+                true,
+            ),
+            (
+                "SELECT 1 AS like, like FORMAT TSV",
+                "SELECT 1 AS like, like ",
+                "TSV",
+                true,
+            ),
+            // A keyword after NOT, and FORMAT in Unicode quotes.
+            (
+                "SELECT 'a' NOT LIKE format x",
+                "SELECT 'a' NOT LIKE format x",
+                "TabSeparated",
+                true,
+            ),
+            (
+                "SELECT ‘FORMAT TSV;’",
+                "SELECT ‘FORMAT TSV;’",
+                "TabSeparated",
                 true,
             ),
         ];

@@ -11,8 +11,8 @@
 
 use crate::errorcodes::ERROR_CODES;
 use crate::split::{
-    heredoc_end, is_space, skip_block_comment, skip_line_comment, skip_quoted, starts_line_comment,
-    utf8_space_len,
+    heredoc_end, is_space, skip_block_comment, skip_line_comment, skip_quoted, skip_unicode_quoted,
+    starts_line_comment, starts_unicode_quote, utf8_space_len,
 };
 
 #[derive(Debug, Clone, Default)]
@@ -38,6 +38,13 @@ impl TestHint {
     /// `clientError` hint too.
     pub(crate) fn matches(&self, code: i32) -> bool {
         self.server_errors.contains(&code) || self.client_errors.contains(&code)
+    }
+
+    /// Tells if an error that the program finds itself (not the server)
+    /// satisfies the hint: only a `clientError` (or `error`) hint, as in
+    /// `clickhouse-client`.
+    pub(crate) fn matches_client_error(&self, code: i32) -> bool {
+        self.client_errors.contains(&code)
     }
 
     pub(crate) fn label(&self) -> String {
@@ -138,6 +145,10 @@ pub(crate) fn parse_test_hint(full: &str) -> TestHint {
         } else if matches!(b[i], b'\'' | b'"' | b'`') {
             leading = false;
             i = skip_quoted(b, i);
+            continue;
+        } else if starts_unicode_quote(b, i) {
+            leading = false;
+            i = skip_unicode_quoted(b, i);
             continue;
         } else if b[i] == b'$' {
             leading = false;

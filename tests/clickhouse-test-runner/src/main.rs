@@ -283,7 +283,8 @@ mod tests {
 
     /// The program is built without TLS, so `--secure` fails with a clear
     /// error before any request. The last of `--secure` and `--no-secure`
-    /// counts, as in clickhouse-client.
+    /// counts (clickhouse-client uses TLS when `--secure` is given at all;
+    /// no upstream test gives both).
     #[test]
     fn secure_is_not_supported() {
         for argv in [
