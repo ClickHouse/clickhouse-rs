@@ -281,15 +281,14 @@ fn insert_data_start(text: &str, start: usize, format_end: usize) -> Option<usiz
         // An INSERT of a query takes data only through the table function
         // `input` (`ParserInsertQuery`); otherwise its FORMAT clause is the
         // query's, and the statement ends at `;` (`INSERT INTO t SELECT 1
-        // FORMAT CSV ;`). The FORMAT clause comes at the end of the query,
-        // so after its top-level FROM: `INSERT INTO t SELECT * FROM
-        // input('x UInt8') FORMAT TSV`, or of a FROM-first query: `INSERT
-        // INTO t FROM input('x UInt8') SELECT x FORMAT TSV`. Before that FROM,
-        // and just after SELECT or `,`, `format` is in the select list
-        // (`SELECT format x FROM s`, `SELECT format DIV 2 FROM s`, `FROM
-        // input('format UInt8') SELECT format FORMAT CSV`).
-        let head = &text[start..keyword];
-        if !calls_input(head) || !format_after_select_from(head) || starts_select_item(head) {
+        // FORMAT CSV ;`). The FORMAT clause comes after a complete operand of
+        // the query, as in a SELECT (`crate::format`): `INSERT INTO t SELECT
+        // * FROM input('x UInt8') FORMAT TSV`, `INSERT INTO t FROM input('x
+        // UInt8') SELECT x AS format FORMAT TSV`. Where an operand starts,
+        // `format` is a name (`SELECT format x FROM s`, `SELECT 1 + format`).
+        if !calls_input(&text[start..keyword])
+            || !crate::format::can_start_format_clause(&text[start..format_end], keyword - start)
+        {
             return None;
         }
     }
@@ -640,47 +639,6 @@ fn values_without_data(sql: &str) -> bool {
     }
 }
 
-/// Tells whether a FORMAT that follows `head` can be the FORMAT clause of an
-/// INSERT: `head` has no top-level SELECT, or its last top-level SELECT has a
-/// top-level FROM, after it or before it (a FROM-first query: `FROM
-/// input('x UInt8') SELECT x`). A set operator (UNION, EXCEPT, INTERSECT)
-/// starts another query, so a FROM of the query before it does not count.
-fn format_after_select_from(head: &str) -> bool {
-    let mut after_select = false;
-    let mut saw_from = false;
-    // A top-level FROM since the start of the query.
-    let mut from_first = false;
-    for w in top_level_words(head) {
-        if w.eq_ignore_ascii_case("SELECT") {
-            after_select = true;
-            saw_from = from_first;
-            from_first = false;
-        } else if w.eq_ignore_ascii_case("FROM") {
-            saw_from = true;
-            from_first = true;
-        } else if is_one_of(SET_OPERATORS, w) {
-            from_first = false;
-        }
-    }
-    !after_select || saw_from
-}
-
-/// Tells whether an item of a select list starts at the end of `head`: it
-/// ends with a `,`, or with a top-level SELECT, DISTINCT or ALL.
-fn starts_select_item(head: &str) -> bool {
-    let tail = trim_end(head);
-    if tail.ends_with(',') {
-        return true;
-    }
-    top_level_words(head).last().is_some_and(|w| {
-        is_one_of(&["SELECT", "DISTINCT", "ALL"], w)
-            && w.as_ptr() as usize + w.len() == tail.as_ptr() as usize + tail.len()
-    })
-}
-
-/// The set operators, which join two queries.
-pub(crate) const SET_OPERATORS: &[&str] = &["UNION", "EXCEPT", "INTERSECT"];
-
 /// Returns the words of `sql` outside quotes, heredocs, comments and
 /// parentheses.
 fn top_level_words(sql: &str) -> Vec<&str> {
@@ -977,9 +935,11 @@ pub(crate) fn is_word_byte(c: u8) -> bool {
 /// Returns the end of the word that starts at `i`, or `i` when no word
 /// starts there. As in the ClickHouse lexer, `$` is a letter of a word
 /// (`a$b`, `f$format`): it does not end the word, and it does not start a
-/// heredoc there.
+/// heredoc there. A number (`1$a$`), or a word that starts with a digit,
+/// ends at `$`.
 pub(crate) fn word_end(b: &[u8], mut i: usize) -> usize {
-    while i < b.len() && (is_word_byte(b[i]) || b[i] == b'$') {
+    let dollar = !b.get(i).is_some_and(u8::is_ascii_digit);
+    while i < b.len() && (is_word_byte(b[i]) || (dollar && b[i] == b'$')) {
         i += 1;
     }
     i
@@ -1440,6 +1400,12 @@ mod tests {
                 &["SELECT 1 AS a$x$;", "SELECT 2 AS b$x$"],
             ),
             (
+                // The lexer reads `1` as a number: `$a$` starts a heredoc.
+                "a number ends at a dollar sign",
+                "SELECT 1$a$; SELECT 2 AS $a$",
+                &["SELECT 1$a$; SELECT 2 AS $a$"],
+            ),
+            (
                 "a word that ends with format is not the format keyword",
                 "INSERT INTO t SELECT x AS f$format CSV FROM input('x UInt8');\nSELECT 7;",
                 &[
@@ -1578,6 +1544,32 @@ mod tests {
             ),
             (
                 "INSERT INTO t FROM input('a UInt8') SELECT a FORMAT \"Values\"",
+                &[true],
+            ),
+            // FORMAT after a complete operand of the query: ALL after BY, an
+            // alias or an operand named `format`.
+            (
+                "INSERT INTO t SELECT v FROM input('v UInt8') ORDER BY ALL FORMAT CSV",
+                &[true],
+            ),
+            (
+                "INSERT INTO t SELECT v FROM input('v UInt8') GROUP BY ALL FORMAT CSV",
+                &[true],
+            ),
+            (
+                "INSERT INTO t FROM input('v UInt8') SELECT v AS format FORMAT CSV",
+                &[true],
+            ),
+            (
+                "INSERT INTO t FROM input('format UInt8') SELECT 1 + format FORMAT CSV",
+                &[true],
+            ),
+            (
+                "INSERT INTO t SELECT format FROM input('format UInt8') ORDER BY format FORMAT CSV",
+                &[true],
+            ),
+            (
+                "INSERT INTO t SELECT DISTINCT format FROM input('format UInt8') FORMAT CSV",
                 &[true],
             ),
             // The format name is the next token after FORMAT.

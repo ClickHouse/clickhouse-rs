@@ -2,10 +2,10 @@
 //! query.
 
 use crate::split::{
-    SET_OPERATORS, dollar_token_end, is_dollar_word, is_one_of, is_space, is_word_byte,
-    leading_keyword, read_identifier, skip_block_comment, skip_line_comment, skip_quoted,
-    skip_unicode_quoted, skip_whitespace_and_comments, starts_line_comment, starts_unicode_quote,
-    utf8_space_len, word_end,
+    dollar_token_end, is_dollar_word, is_one_of, is_space, is_word_byte, leading_keyword,
+    read_identifier, skip_block_comment, skip_line_comment, skip_quoted, skip_unicode_quoted,
+    skip_whitespace_and_comments, starts_line_comment, starts_unicode_quote, utf8_space_len,
+    word_end,
 };
 
 /// How the shim writes a result set.
@@ -122,19 +122,57 @@ const AFTER_NOT_KEYWORDS: &[&str] = &["IN", "LIKE", "ILIKE", "BETWEEN", "REGEXP"
 /// Returns the position of a top-level `FORMAT <name>` clause.
 fn find_format_clause(sql: &str) -> Option<(usize, usize, String)> {
     let b = sql.as_bytes();
+    scan_format_keywords(sql, |i, j| {
+        // `ORDER BY format DESC` and `FROM format t` end the query too: a
+        // word after FORMAT that is not a format name shows an identifier
+        // named `format`.
+        let (name, m, _) = read_identifier(sql, j)?;
+        (is_format_name(&name) && ends_query(b, m)).then_some((i, m, name))
+    })
+}
+
+/// Tells whether the word FORMAT at `at`, the last word of `head`, can start
+/// the FORMAT clause of the query in `head`: it comes at the top level, after
+/// a complete operand. In `INSERT INTO t SELECT format x FROM input('format
+/// UInt8') FORMAT CSV`, only the second FORMAT can.
+pub(crate) fn can_start_format_clause(head: &str, at: usize) -> bool {
+    scan_format_keywords(head, |i, _| (i == at).then_some(())).is_some()
+}
+
+/// The token before, as `scan_format_keywords` keeps it.
+#[derive(Clone, Copy, Default)]
+struct Prev<'a> {
+    /// The word, when the token is a word.
+    word: Option<&'a str>,
+    /// The DISTINCT of `UNION DISTINCT` (or EXCEPT, INTERSECT).
+    set_distinct: bool,
+    /// The pipe `|>`.
+    pipe: bool,
+    /// The `.` of a name (`t.`).
+    dot: bool,
+    /// The TOP of `SELECT TOP`.
+    top: bool,
+    /// The ON of `DISTINCT ON`.
+    distinct_on: bool,
+    /// The end of `TOP <n>`, `TOP (<n>)`, `WITH TIES` or `DISTINCT ON (...)`:
+    /// the select list starts after it.
+    list_start: bool,
+}
+
+/// Calls `f` with the start and the end of each top-level FORMAT word of
+/// `sql` that comes after a complete operand, where the FORMAT clause can
+/// start. Returns the first `Some` of `f`.
+fn scan_format_keywords<T>(sql: &str, mut f: impl FnMut(usize, usize) -> Option<T>) -> Option<T> {
+    let b = sql.as_bytes();
     let mut depth = 0i32;
     // Tells if the token before can end an operand (a name, a literal, `)`,
     // the asterisk `*`), after which the FORMAT clause can come. After
     // `SELECT`, `,` or an operator, an operand starts, so `format` there is an
     // identifier. A `.` does not change it (`t.x`, the number `2.`).
     let mut after_operand = false;
-    // The word before, when the token before is a word, and if that word is
-    // the DISTINCT of `UNION DISTINCT` (or EXCEPT, INTERSECT).
-    let mut prev_word: Option<&str> = None;
-    let mut prev_set_distinct = false;
-    // The token before is the pipe `|>`, or a `.`.
-    let mut prev_pipe = false;
-    let mut prev_dot = false;
+    let mut prev = Prev::default();
+    // The depth of the `(` of `TOP (<n>)` or `DISTINCT ON (...)`.
+    let mut list_paren: Option<i32> = None;
     // The first token of the statement, and a top-level SELECT or WITH
     // before.
     let first = skip_whitespace_and_comments(b, 0);
@@ -148,17 +186,12 @@ fn find_format_clause(sql: &str) -> Option<(usize, usize, String)> {
             i += space;
             continue;
         }
-        let word_before = prev_word.take();
-        let set_distinct = std::mem::take(&mut prev_set_distinct);
-        let after_pipe = std::mem::take(&mut prev_pipe);
-        let after_dot = std::mem::take(&mut prev_dot);
+        let before = std::mem::take(&mut prev);
+        let word_before = before.word;
         match c {
             _ if is_space(c) => {
                 i += 1;
-                prev_word = word_before;
-                prev_set_distinct = set_distinct;
-                prev_pipe = after_pipe;
-                prev_dot = after_dot;
+                prev = before;
             }
             b'\'' | b'"' | b'`' => {
                 i = skip_quoted(b, i);
@@ -171,17 +204,11 @@ fn find_format_clause(sql: &str) -> Option<(usize, usize, String)> {
             }
             _ if starts_line_comment(&b[i..]) => {
                 i = skip_line_comment(b, i);
-                prev_word = word_before;
-                prev_set_distinct = set_distinct;
-                prev_pipe = after_pipe;
-                prev_dot = after_dot;
+                prev = before;
             }
             _ if b[i..].starts_with(b"/*") => {
                 i = skip_block_comment(b, i);
-                prev_word = word_before;
-                prev_set_distinct = set_distinct;
-                prev_pipe = after_pipe;
-                prev_dot = after_dot;
+                prev = before;
             }
             b'$' if !is_dollar_word(b, i) => {
                 // A heredoc, or a `$` alone.
@@ -189,6 +216,9 @@ fn find_format_clause(sql: &str) -> Option<(usize, usize, String)> {
                 after_operand = true;
             }
             b'(' | b'[' => {
+                if c == b'(' && (before.top || before.distinct_on) {
+                    list_paren = Some(depth);
+                }
                 depth += 1;
                 i += 1;
                 after_operand = false;
@@ -197,6 +227,10 @@ fn find_format_clause(sql: &str) -> Option<(usize, usize, String)> {
                 depth -= 1;
                 i += 1;
                 after_operand = true;
+                if list_paren == Some(depth) {
+                    list_paren = None;
+                    prev.list_start = true;
+                }
             }
             b'}' => {
                 i += 1;
@@ -206,10 +240,11 @@ fn find_format_clause(sql: &str) -> Option<(usize, usize, String)> {
                 // After an operand, `*` is the multiplication, and an operand
                 // comes next (`2 * format TSV`: the column `format` with the
                 // alias `TSV`). Elsewhere it is the asterisk of all columns
-                // (`SELECT *`, `t.*`, `count(*)`, `SELECT ALL *`), which ends
-                // an operand.
+                // (`SELECT *`, `t.*`, `count(*)`, `SELECT ALL *`, `SELECT TOP
+                // 1 *`, `SELECT DISTINCT ON (a) *`), which ends an operand.
                 let asterisk = !after_operand
-                    || after_dot
+                    || before.dot
+                    || before.list_start
                     || word_before.is_some_and(|w| w.eq_ignore_ascii_case("ALL"));
                 i += 1;
                 after_operand = asterisk;
@@ -222,14 +257,9 @@ fn find_format_clause(sql: &str) -> Option<(usize, usize, String)> {
                     && after_operand
                     && b[i..j].eq_ignore_ascii_case(b"FORMAT")
                     && (i == 0 || b[i - 1] != b'.')
-                    // `ORDER BY format DESC` and `FROM format t` end the query
-                    // too: a word after FORMAT that is not a format name shows
-                    // an identifier named `format`.
-                    && let Some((name, m, _)) = read_identifier(sql, j)
-                    && is_format_name(&name)
-                    && ends_query(b, m)
+                    && let Some(found) = f(i, j)
                 {
-                    return Some((i, m, name));
+                    return Some(found);
                 }
                 let word = &sql[i..j];
                 after_operand = word_ends_operand(
@@ -238,30 +268,41 @@ fn find_format_clause(sql: &str) -> Option<(usize, usize, String)> {
                         first: i == first,
                         after_dot: i > 0 && b[i - 1] == b'.',
                         word_before,
-                        set_distinct,
-                        after_pipe,
+                        set_distinct: before.set_distinct,
+                        after_pipe: before.pipe,
                         after_operand,
                         select_before,
                         with_before,
                     },
                 );
-                prev_set_distinct = word.eq_ignore_ascii_case("DISTINCT")
-                    && word_before.is_some_and(|w| is_one_of(SET_OPERATORS, w));
-                select_before |= depth == 0 && word.eq_ignore_ascii_case("SELECT");
-                with_before |= depth == 0 && word.eq_ignore_ascii_case("WITH");
-                prev_word = Some(word);
+                let is = |k: &str| word.eq_ignore_ascii_case(k);
+                let after = |k: &str| word_before.is_some_and(|w| w.eq_ignore_ascii_case(k));
+                prev = Prev {
+                    word: Some(word),
+                    set_distinct: is("DISTINCT")
+                        && word_before.is_some_and(|w| is_one_of(SET_OPERATORS, w)),
+                    top: is("TOP")
+                        && word_before
+                            .is_some_and(|w| is_one_of(&["SELECT", "DISTINCT", "ALL"], w)),
+                    distinct_on: is("ON") && after("DISTINCT"),
+                    list_start: (before.top && word.as_bytes()[0].is_ascii_digit())
+                        || (is("TIES") && after("WITH")),
+                    ..Prev::default()
+                };
+                select_before |= depth == 0 && is("SELECT");
+                with_before |= depth == 0 && is("WITH");
                 i = j;
             }
             b'.' => {
                 // The `.` of a name (`t.*`), not of a number (`2.`).
                 i += 1;
-                prev_dot = !word_before.is_some_and(|w| w.as_bytes()[0].is_ascii_digit());
+                prev.dot = !word_before.is_some_and(|w| w.as_bytes()[0].is_ascii_digit());
             }
             b'|' if b.get(i + 1) == Some(&b'>') => {
                 // The pipe of the pipe syntax (`FROM t |> SELECT x`).
                 i += 2;
                 after_operand = false;
-                prev_pipe = true;
+                prev.pipe = true;
             }
             _ if c.is_ascii() => {
                 // `,`, `{` and the operators.
@@ -278,7 +319,7 @@ fn find_format_clause(sql: &str) -> Option<(usize, usize, String)> {
     None
 }
 
-/// Where a word of `find_format_clause` comes.
+/// Where a word of `scan_format_keywords` comes.
 struct WordContext<'a> {
     /// The word is the first token of the statement.
     first: bool,
@@ -357,6 +398,9 @@ fn query_start(word: &str, cx: &WordContext<'_>) -> bool {
         || cx.after_pipe
         || (before("AS") && !cx.select_before && !cx.with_before)
 }
+
+/// The set operators, after which `DISTINCT` or `ALL` and a query come.
+const SET_OPERATORS: &[&str] = &["UNION", "EXCEPT", "INTERSECT"];
 
 /// Tells if `word` is the name of an output format of the pinned server
 /// (`formats.rs`, from `system.formats`). After the word FORMAT, any other
@@ -818,6 +862,31 @@ mod tests {
                 true,
             ),
             ("SELECT one.* FORMAT TSV", "SELECT one.* ", "TSV", true),
+            ("SELECT TOP 1 * FORMAT TSV", "SELECT TOP 1 * ", "TSV", true),
+            (
+                "SELECT TOP (1) * FORMAT TSV",
+                "SELECT TOP (1) * ",
+                "TSV",
+                true,
+            ),
+            (
+                "SELECT TOP 1 WITH TIES * FORMAT TSV",
+                "SELECT TOP 1 WITH TIES * ",
+                "TSV",
+                true,
+            ),
+            (
+                "SELECT DISTINCT TOP 1 * FORMAT TSV",
+                "SELECT DISTINCT TOP 1 * ",
+                "TSV",
+                true,
+            ),
+            (
+                "SELECT DISTINCT ON (dummy) * FORMAT TSV",
+                "SELECT DISTINCT ON (dummy) * ",
+                "TSV",
+                true,
+            ),
             (
                 "WITH 1 AS one SELECT count(*) * one FORMAT TSV",
                 "WITH 1 AS one SELECT count(*) * one ",
