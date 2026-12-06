@@ -17,6 +17,10 @@ pub(crate) struct Statement {
     /// the test hints from this text and prints it for `echo`.
     pub(crate) full: String,
     pub(crate) hint: TestHint,
+    /// An INSERT that takes data (`FORMAT <name>`, or `VALUES`) and has none
+    /// in the text. clickhouse-client sends stdin as its data
+    /// (`ClientBase::processInsertQuery`).
+    pub(crate) needs_data: bool,
 }
 
 /// Splits a script into statements.
@@ -53,7 +57,7 @@ pub(crate) fn split_statements(text: &str) -> Vec<Statement> {
                 // parser stops at the `;`, at the latest.
                 pos = line_end(b, pos);
             }
-            End::Sql | End::Data => {
+            End::Sql | End::Data { .. } => {
                 // Consume the semicolons after the statement.
                 while pos < b.len() && b[pos] == b';' {
                     pos += 1;
@@ -76,7 +80,7 @@ pub(crate) fn split_statements(text: &str) -> Vec<Statement> {
         // of the last row.
         let sql = if sql_end < b.len() && b[sql_end] == b';' {
             &text[begin..=sql_end]
-        } else if kind == End::Data {
+        } else if matches!(kind, End::Data { .. }) {
             &text[begin..sql_end]
         } else {
             trim_end(&text[begin..sql_end])
@@ -85,7 +89,7 @@ pub(crate) fn split_statements(text: &str) -> Vec<Statement> {
             // The last statement has no semicolon: clickhouse-client echoes
             // all the rest of the text, with its trailing newlines.
             &text[begin..]
-        } else if kind == End::Data {
+        } else if matches!(kind, End::Data { .. }) {
             // The data is the end of the text of the statement.
             sql
         } else {
@@ -96,10 +100,26 @@ pub(crate) fn split_statements(text: &str) -> Vec<Statement> {
             echo = e;
         }
         hint.echo_this = echo;
+        let needs_data = match kind {
+            // The parser of ClickHouse (`ParserInsertQuery`) takes no data
+            // when only whitespace and one line end follow the format name
+            // up to the end of the text. An INSERT ... SELECT takes data only
+            // through the table function `input`.
+            End::Data { format_end } => {
+                parser_data_start(b, format_end) == b.len()
+                    && (!top_level_words(sql)
+                        .iter()
+                        .any(|w| w.eq_ignore_ascii_case("SELECT"))
+                        || calls_input(sql))
+            }
+            End::Sql => values_without_data(sql),
+            End::Unparsable => false,
+        } && !from_infile(sql);
         out.push(Statement {
             sql: sql.to_owned(),
             full: full.to_owned(),
             hint,
+            needs_data,
         });
     }
 }
@@ -161,8 +181,8 @@ enum End {
     /// At a top-level `;`, or at the end of the text.
     Sql,
     /// At the end of the inline data of an INSERT: an empty line, or the end
-    /// of the text.
-    Data,
+    /// of the text. The format name ends at `format_end`.
+    Data { format_end: usize },
     /// At a `;` in parentheses or brackets. No SQL statement has one there,
     /// so the statement does not parse.
     Unparsable,
@@ -210,7 +230,12 @@ fn scan_statement_end(text: &str, start: usize) -> (usize, End) {
                         Some(k) => data_start + k,
                         None => b.len(),
                     };
-                    return (end, End::Data);
+                    return (
+                        end,
+                        End::Data {
+                            format_end: data_start,
+                        },
+                    );
                 }
                 i = j;
             }
@@ -252,6 +277,82 @@ fn insert_data_start(text: &str, start: usize, format_end: usize) -> Option<usiz
         return None;
     }
     Some(j)
+}
+
+/// Returns where the parser of ClickHouse (`ParserInsertQuery`) starts the
+/// data of an INSERT: after the spaces, tabs and form feeds that follow the
+/// format name at `format_end`, and after one line end.
+fn parser_data_start(b: &[u8], mut i: usize) -> usize {
+    while i < b.len() && matches!(b[i], b' ' | b'\t' | b'\x0c') {
+        i += 1;
+    }
+    if i < b.len() && b[i] == b'\r' {
+        i += 1;
+    }
+    if i < b.len() && b[i] == b'\n' {
+        i += 1;
+    }
+    i
+}
+
+/// Tells whether `sql` calls the table function `input` (at any depth), with
+/// which an `INSERT ... SELECT` reads data (`selectReadsInlineDataViaInputFunction`
+/// in ClickHouse compares the name `input` exactly).
+fn calls_input(sql: &str) -> bool {
+    let b = sql.as_bytes();
+    let mut i = 0;
+    while i < b.len() {
+        let c = b[i];
+        match c {
+            b'\'' | b'"' | b'`' => i = skip_quoted(b, i),
+            _ if starts_line_comment(&b[i..]) => i = skip_line_comment(b, i),
+            _ if b[i..].starts_with(b"/*") => i = skip_block_comment(b, i),
+            b'$' => i = heredoc_end(b, i).unwrap_or(i + 1),
+            _ if is_word_byte(c) => {
+                let mut j = i;
+                while j < b.len() && is_word_byte(b[j]) {
+                    j += 1;
+                }
+                if &sql[i..j] == "input" && b.get(skip_whitespace_and_comments(b, j)) == Some(&b'(')
+                {
+                    return true;
+                }
+                i = j;
+            }
+            _ => i += 1,
+        }
+    }
+    false
+}
+
+/// Tells whether an INSERT reads its data from a file of the client (`FROM
+/// INFILE`): then it takes no data from the text or from stdin.
+fn from_infile(sql: &str) -> bool {
+    top_level_words(sql)
+        .windows(2)
+        .any(|w| w[0].eq_ignore_ascii_case("FROM") && w[1].eq_ignore_ascii_case("INFILE"))
+}
+
+/// Tells whether `sql` is an INSERT that ends with VALUES (or `FORMAT
+/// Values`), with only whitespace and comments after it. The parser of
+/// ClickHouse then takes no data: "if values followed by semicolon, the data
+/// should be null".
+fn values_without_data(sql: &str) -> bool {
+    if leading_keyword(sql) != "INSERT" {
+        return false;
+    }
+    let words = top_level_words(sql);
+    if words.iter().any(|w| w.eq_ignore_ascii_case("SELECT")) {
+        return false;
+    }
+    let Some(last) = words.last().filter(|w| w.eq_ignore_ascii_case("VALUES")) else {
+        return false;
+    };
+    // `last` is a slice of `sql`.
+    let end = last.as_ptr() as usize - sql.as_ptr() as usize + last.len();
+    let b = sql.as_bytes();
+    let rest = skip_whitespace_and_comments(b, end);
+    rest == b.len() || b[rest..] == *b";"
 }
 
 /// Tells whether a FORMAT that follows `head` can be the FORMAT clause of an
@@ -747,6 +848,63 @@ mod tests {
         ];
         for (name, input, want) in cases {
             assert_eq!(sqls(input), *want, "{name}");
+        }
+    }
+
+    /// Which statements are INSERTs that take their data from stdin. The
+    /// rules are those of `ParserInsertQuery` (ClickHouse 26.10); each `true`
+    /// case reads stdin in clickhouse-client 26.10, or fails with
+    /// NO_DATA_TO_INSERT when stdin is empty.
+    #[test]
+    fn insert_needs_data() {
+        let cases: &[(&str, &[bool])] = &[
+            ("INSERT INTO t FORMAT CSV", &[true]),
+            ("INSERT INTO t FORMAT CSV \t\n", &[true]),
+            ("INSERT INTO t FORMAT CSV\r\n", &[true]),
+            ("INSERT INTO t VALUES", &[true]),
+            ("insert into t (a, b) values;", &[true]),
+            ("INSERT INTO t VALUES /* none */ ; SELECT 1", &[true, false]),
+            ("INSERT INTO t VALUES -- none", &[true]),
+            ("INSERT INTO t SETTINGS async_insert = 1 VALUES", &[true]),
+            (
+                "INSERT INTO t SELECT x FROM input('x UInt8') FORMAT TSV",
+                &[true],
+            ),
+            ("SELECT 1;\nINSERT INTO t FORMAT CSV\n", &[false, true]),
+            // Data after the format name, or after VALUES.
+            ("INSERT INTO t FORMAT CSV 1", &[false]),
+            ("INSERT INTO t FORMAT CSV\n\n", &[false]),
+            ("INSERT INTO t FORMAT CSV\n1\n\nSELECT 1", &[false, false]),
+            ("INSERT INTO t VALUES (1)", &[false]),
+            (
+                "INSERT INTO t VALUES (1); INSERT INTO t VALUES",
+                &[false, true],
+            ),
+            // No data to take.
+            ("INSERT INTO t SELECT 1", &[false]),
+            ("INSERT INTO t SELECT * FROM values('x UInt8', 1)", &[false]),
+            ("INSERT INTO t SELECT * FROM s FORMAT CSV", &[false]),
+            ("INSERT INTO t SELECT 'input(' FROM s FORMAT CSV", &[false]),
+            (
+                "INSERT INTO t SELECT * FROM (SELECT x FROM input /* f */ ('x UInt8')) FORMAT CSV",
+                &[true],
+            ),
+            ("SELECT * FROM t FORMAT CSV", &[false]),
+            ("EXPLAIN INSERT INTO t VALUES", &[false]),
+            // The data comes from a file of the client.
+            (
+                "INSERT INTO t (c) FROM INFILE '/dev/null' SETTINGS max_block_size = 0 FORMAT Values;",
+                &[false],
+            ),
+            ("INSERT INTO t FROM INFILE '/dev/null' FORMAT CSV", &[false]),
+            ("SELECT 'VALUES'", &[false]),
+        ];
+        for (input, want) in cases {
+            let got: Vec<bool> = split_statements(input)
+                .iter()
+                .map(|s| s.needs_data)
+                .collect();
+            assert_eq!(got, *want, "{input:?}");
         }
     }
 

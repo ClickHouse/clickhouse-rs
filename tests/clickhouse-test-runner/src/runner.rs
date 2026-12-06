@@ -7,7 +7,7 @@
 //! error. The shim sends nothing that `clickhouse-client` does not send,
 //! because some tests read their own queries from `system.query_log`.
 
-use crate::args::{Options, http_port};
+use crate::args::{Options, bool_setting, http_port};
 use crate::format::{OutputFormat, returns_rows, split_output_format, unquote_identifier};
 use crate::log::InvocationLog;
 use crate::render::{Context, render_cell, write_string};
@@ -21,15 +21,18 @@ use clickhouse::Client;
 use clickhouse::error::Error as ClientError;
 use std::collections::BTreeMap;
 use std::hash::{BuildHasher, Hasher};
-use std::io::Write;
+use std::io::{Read, Write};
 
 const SYNTAX_ERROR: i32 = 62;
+const NO_DATA_TO_INSERT: i32 = 108;
 
 /// Why a statement or the invocation failed.
 #[derive(Debug)]
 pub(crate) enum Failure {
     /// A server exception (`Code: N. DB::Exception: ...`).
     Server { code: i32, message: String },
+    /// An error that clickhouse-client finds itself, with its error code.
+    Client { code: i32, message: String },
     /// A result that does not match the test hint.
     Hint { message: String, code: Option<i32> },
     /// Any other error: of the client, of the shim, or of the output.
@@ -121,6 +124,8 @@ pub(crate) struct Runner<'a> {
     /// Set by `SET implicit_select = 1`, with which an expression alone
     /// (`1 + 2`) is a query.
     implicit: bool,
+    /// `throw_if_no_data_to_insert`, from the command line or a `SET`.
+    throw_if_no_data: bool,
 }
 
 impl<'a> Runner<'a> {
@@ -150,23 +155,32 @@ impl<'a> Runner<'a> {
             settings: opts.settings.clone(),
             dialect: String::new(),
             implicit: false,
+            throw_if_no_data: opts.throw_if_no_data_to_insert,
         }
     }
 
     /// Runs the statements in order. It stops at the first statement whose
-    /// result does not match its test hint, as `clickhouse-client` does.
+    /// result does not match its test hint, as `clickhouse-client` does. An
+    /// INSERT with no data in its text reads the data from `data` (stdin, or
+    /// nothing when the statements came from stdin).
     pub(crate) async fn run(
         &mut self,
         stmts: &[Statement],
         out: &mut dyn Write,
+        data: &mut dyn Read,
     ) -> Result<(), Failure> {
         for st in stmts {
-            self.run_one(st, out).await?;
+            self.run_one(st, out, data).await?;
         }
         Ok(())
     }
 
-    async fn run_one(&mut self, st: &Statement, out: &mut dyn Write) -> Result<(), Failure> {
+    async fn run_one(
+        &mut self,
+        st: &Statement,
+        out: &mut dyn Write,
+        data: &mut dyn Read,
+    ) -> Result<(), Failure> {
         if let Some(err) = &st.hint.parse_error {
             self.echo(st, out)?;
             return Err(Failure::Other(err.clone()));
@@ -176,7 +190,11 @@ impl<'a> Runner<'a> {
             out,
             echo: st.hint.echo_this.then_some(st.full.as_str()),
         };
-        let result = self.execute(&st.sql, &mut output).await;
+        let result = if st.needs_data {
+            self.insert_data(&st.sql, data).await
+        } else {
+            self.execute(&st.sql, &mut output).await
+        };
         // clickhouse-client parses a statement before it echoes it, so it does
         // not echo a statement with a syntax error. The server sends a syntax
         // error before any rows.
@@ -202,7 +220,9 @@ impl<'a> Runner<'a> {
                 code: None,
             }),
             Ok(()) => self.after_success(&st.sql),
-            Err(Failure::Server { code, message }) if st.hint.expects_error() => {
+            Err(Failure::Server { code, message } | Failure::Client { code, message })
+                if st.hint.expects_error() =>
+            {
                 if st.hint.matches(code) {
                     self.log.add("expected_error_matched", &st.hint.label());
                     Ok(())
@@ -234,15 +254,58 @@ impl<'a> Runner<'a> {
         // `query_raw`: the test SQL has `?` in literals and in the ternary
         // operator, which `Client::query` reads as bind placeholders.
         let mut q = self.client.query_raw(sql);
-        for (name, value) in &self.settings {
-            q = q.with_setting(name.clone(), value.clone());
-        }
-        for (name, value) in &self.opts.params {
-            // The raw value, as clickhouse-client sends it. `Query::param`
-            // would escape a string value.
-            q = q.with_setting(format!("param_{name}"), value.clone());
+        for (name, value) in self.query_settings() {
+            q = q.with_setting(name, value);
         }
         q
+    }
+
+    /// The settings that go with each statement: the command-line settings
+    /// and the query parameters.
+    fn query_settings(&self) -> impl Iterator<Item = (String, String)> + '_ {
+        let settings = self.settings.iter().map(|(n, v)| (n.clone(), v.clone()));
+        // The raw value of a parameter, as clickhouse-client sends it.
+        // `Query::param` would escape a string value.
+        let params = self
+            .opts
+            .params
+            .iter()
+            .map(|(n, v)| (format!("param_{n}"), v.clone()));
+        settings.chain(params)
+    }
+
+    /// Runs an INSERT that has no data in its text, as clickhouse-client
+    /// (`ClientBase::processInsertQuery`): the data is all of `data`, and
+    /// with no data the INSERT fails with NO_DATA_TO_INSERT, or does nothing
+    /// when `throw_if_no_data_to_insert` is 0. The data goes with
+    /// `Client::insert_formatted_with()`; the server reads the query from the
+    /// URL and the data from the request body. (clickhouse-client also takes
+    /// stdin after inline data, or refuses both with `async_insert`; the shim
+    /// sends only the inline data of such an INSERT.)
+    async fn insert_data(&mut self, sql: &str, data: &mut dyn Read) -> Result<(), Failure> {
+        let mut bytes = Vec::new();
+        data.read_to_end(&mut bytes)
+            .map_err(|e| Failure::Other(format!("read stdin: {e}")))?;
+        self.log.add("stdin_data_bytes", &bytes.len().to_string());
+        if bytes.is_empty() {
+            if !self.throw_if_no_data {
+                return Ok(());
+            }
+            return Err(Failure::Client {
+                code: NO_DATA_TO_INSERT,
+                message: "Code: 108. DB::Exception: No data to insert. (NO_DATA_TO_INSERT)"
+                    .to_owned(),
+            });
+        }
+        let sql = sql.trim_end_matches([' ', '\t', '\x0c', '\r', '\n']);
+        let sql = sql.strip_suffix(';').unwrap_or(sql);
+        let mut insert = self.client.insert_formatted_with(sql);
+        for (name, value) in self.query_settings() {
+            insert = insert.with_setting(name, value);
+        }
+        insert.send(bytes.into()).await?;
+        insert.end().await?;
+        Ok(())
     }
 
     /// Runs one statement and writes its result to `out`, block by block.
@@ -401,8 +464,9 @@ impl<'a> Runner<'a> {
                     self.settings.remove(&name);
                     match name.as_str() {
                         "dialect" => self.dialect = value,
-                        "implicit_select" => {
-                            self.implicit = value != "0" && !value.eq_ignore_ascii_case("false")
+                        "implicit_select" => self.implicit = bool_setting(&value),
+                        "throw_if_no_data_to_insert" => {
+                            self.throw_if_no_data = bool_setting(&value)
                         }
                         _ => {}
                     }

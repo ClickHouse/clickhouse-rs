@@ -134,7 +134,6 @@ Relative paths in this table are relative to `tests/clickhouse-test-runner/`.
 | `CLICKHOUSE_CLIENT_CLI_LOG` | (none) | A file. Each invocation of the program adds its arguments (the `--password` value hidden), statements and errors to it. |
 | `CLICKHOUSE_HOST` | `localhost` | The server host, for the runner and for the version check. |
 | `CLICKHOUSE_PORT_TCP`, `CLICKHOUSE_PORT_HTTP` | `9000`, `8123` | The ports of the server. The runner gives `--port=$CLICKHOUSE_PORT_TCP`; the program uses `CLICKHOUSE_PORT_HTTP` for it. |
-| `CLICKHOUSE_PORT_TCP_SECURE`, `CLICKHOUSE_PORT_HTTPS` | `9440`, `8443` | The same with `--secure`. |
 | `ALLOW_VERSION_MISMATCH` | `0` | `1`: run also when the server and the upstream tests are of different versions. |
 | `CLICKHOUSE_TEST_RUNNER_LIVE` | (none) | `1`: `cargo test` also runs the live tests (they need the server). |
 | `CLICKHOUSE_CONTAINER` | `clickhouse-rs-clickhouse-server` | For `run-with-real-client.sh`: the server container for `docker exec`. |
@@ -211,6 +210,11 @@ To compare with the real `clickhouse-client`, run the same tests through it:
 UPSTREAM_TEST_LIST=<(echo 00007_array) tests/clickhouse-test-runner/scripts/run-with-real-client.sh
 ```
 
+The script selects the tests as `run-upstream-tests.sh` does (also with
+`KNOWN_FAILURES`, `SHARD_INDEX` and `SHARD_TOTAL`), and gives
+`tests/clickhouse-test` the same arguments
+([`scripts/selectors.sh`](scripts/selectors.sh)), so both run the same tests
+in the same way. It has no `RETRY_FAILED`.
 By default the script runs `clickhouse-client` in the server container
 (`docker exec`; set `CLICKHOUSE_CONTAINER` to its name). With
 `REAL_CLICKHOUSE_BINARY=/path/to/clickhouse` it runs that binary. A test that
@@ -257,7 +261,14 @@ tests read their own queries from `system.query_log`.
   `Query::fetch_native()`; all other
   statements run with `Query::execute()`. An `INSERT` with inline data goes as
   one statement through `execute()`: the HTTP request body has the query and
-  the data. After `SET dialect` to another language (KQL, PRQL, ...) or
+  the data. An `INSERT` with no data in its text (nothing after
+  `FORMAT <name>`, or after `VALUES`) takes its data from stdin, as in
+  `clickhouse-client --query 'INSERT ... FORMAT CSV' < file`: the program
+  sends the query and the data with `Client::insert_formatted_with()`. With
+  no data in stdin (always when the statements come from stdin), the
+  `INSERT` fails with `NO_DATA_TO_INSERT`, or does nothing when
+  `throw_if_no_data_to_insert` is 0 (on the command line or in a `SET`).
+  After `SET dialect` to another language (KQL, PRQL, ...) or
   `SET implicit_select = 1`, more statements run with `fetch_native()`: in
   another language all statements other than `SET`, and with `implicit_select`
   all statements that do not start with a DDL or DML keyword (`INSERT`,
@@ -305,10 +316,13 @@ tests read their own queries from `system.query_log`.
   another language than SQL. The type line of `...WithNamesAndTypes` is the
   `DataTypeNode` of the client. The `TSVRaw...` formats write top-level
   strings and `Enum` labels, and the header lines, without escapes.
+- **TLS.** `--secure` fails with an error: the program is built without a TLS
+  feature of clickhouse-rs, so it connects over HTTP only.
 - **Settings.** Of the settings on the command line, only `log_comment`,
   `max_insert_threads`, `max_threads` and `send_logs_level` go to the server,
   with each query (`Query::with_setting`), as in `clickhouse-client`. A `SET`
-  of the same setting in the test replaces the command-line value.
+  of the same setting in the test replaces the command-line value. The
+  program reads `throw_if_no_data_to_insert` itself, as `clickhouse-client`.
   `--param_<name>=<value>` gives a query parameter
   (`Query::with_setting("param_<name>", value)`, the raw value, as
   `clickhouse-client` sends it).
@@ -364,7 +378,7 @@ requests that change this directory or the workflow.
   `CLICKHOUSE_SKIP_USER_SETUP=1`, as in step 1 of
   [Run the tests locally](#run-the-tests-locally).
 - CI does not run failed tests again (`RETRY_FAILED` is not set): no known
-  client bug makes random tests fail. The script also turns off the runner's
+  client bug makes random tests fail. Both scripts also turn off the runner's
   own retries (`--dont_retry_failures`).
 - On a failure, the job uploads the `.stdout`, `.stderr` and `.diff` files
   of the failed tests and the log of the program as an artifact.

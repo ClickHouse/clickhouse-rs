@@ -16,6 +16,8 @@ mod live_tests;
 mod log;
 mod render;
 mod runner;
+#[cfg(all(test, unix))]
+mod script_tests;
 mod split;
 mod value;
 
@@ -82,6 +84,15 @@ pub(crate) fn run_with_log(
             Err(_) => 1,
         };
     }
+    if opts.secure {
+        // The harness builds clickhouse-rs with no TLS feature (Cargo.toml),
+        // so the client cannot send a request to an `https` URL.
+        let _ = writeln!(
+            stderr,
+            "Error: --secure is not supported: clickhouse-test-runner is built without a TLS feature of clickhouse-rs"
+        );
+        return 1;
+    }
 
     let text = match &opts.query {
         Some(q) => q.clone(),
@@ -128,9 +139,17 @@ pub(crate) fn run_with_log(
             return 1;
         }
     };
+    // With --query, an INSERT with no data in the query reads stdin. Without
+    // it, the statements came from stdin, so there is no data left.
+    let mut no_data = std::io::empty();
+    let data: &mut dyn Read = if opts.query.is_some() {
+        stdin
+    } else {
+        &mut no_data
+    };
     let result = {
         let mut runner = Runner::new(&opts, &mut log);
-        runtime.block_on(runner.run(&stmts, stdout))
+        runtime.block_on(runner.run(&stmts, stdout, data))
     };
     match result {
         Ok(()) => 0,
@@ -158,6 +177,10 @@ fn report_error(stderr: &mut dyn Write, failure: &Failure) -> i32 {
                 message.push_str(&format!(" ({name})"));
             }
             let _ = writeln!(stderr, "Received exception from server:\n{message}");
+            Some(*code)
+        }
+        Failure::Client { code, message } => {
+            let _ = writeln!(stderr, "Error on processing query: {message}");
             Some(*code)
         }
         Failure::Other(message) => {
@@ -256,6 +279,31 @@ mod tests {
             1
         );
         assert!(!err.is_empty());
+    }
+
+    /// The program is built without TLS, so `--secure` fails with a clear
+    /// error before any request. The last of `--secure` and `--no-secure`
+    /// counts, as in clickhouse-client.
+    #[test]
+    fn secure_is_not_supported() {
+        for argv in [
+            &["--secure", "--query", "SELECT 17"][..],
+            &["--no-secure", "-s", "--port", "9440", "-q", "SELECT 17"],
+        ] {
+            let mut err = Vec::new();
+            let code = run(
+                &strings(argv),
+                &mut std::io::empty(),
+                &mut Vec::new(),
+                &mut err,
+            );
+            let err = String::from_utf8_lossy(&err);
+            assert_eq!(code, 1, "{argv:?}: {err}");
+            assert!(
+                err.starts_with("Error: --secure is not supported: ") && err.lines().count() == 1,
+                "{argv:?}: {err}"
+            );
+        }
     }
 
     #[test]

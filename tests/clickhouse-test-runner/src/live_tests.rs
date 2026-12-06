@@ -504,6 +504,91 @@ fn kill_mutation() {
     }
 }
 
+/// Runs the shim with these arguments and this stdin, and returns stdout,
+/// stderr and the exit code.
+fn shim_stdin(args: &[&str], stdin: &[u8]) -> (String, String, i32) {
+    let mut argv = vec!["--host".to_owned(), "localhost".to_owned()];
+    argv.extend(args.iter().map(|a| a.to_string()));
+    let (mut out, mut err) = (Vec::new(), Vec::new());
+    let code = run(&argv, &mut &stdin[..], &mut out, &mut err);
+    (
+        String::from_utf8_lossy(&out).into_owned(),
+        String::from_utf8_lossy(&err).into_owned(),
+        code,
+    )
+}
+
+/// An INSERT with no data in the query text takes its data from stdin, as in
+/// clickhouse-client (`clickhouse-client --query 'INSERT ... FORMAT CSV' <
+/// file`). With no data there either, it fails with NO_DATA_TO_INSERT, unless
+/// `throw_if_no_data_to_insert` is 0. The values are the results of
+/// clickhouse-client 26.10 for the same input.
+#[test]
+fn insert_data_from_stdin() {
+    if !live() {
+        return;
+    }
+    let table = OwnTable::new("shim_live_stdin");
+    let t = table.name();
+    let rows = || String::from_utf8(server_tsv(&format!("SELECT v FROM {t} ORDER BY v"))).unwrap();
+    let (_, err, code) = shim(&format!("CREATE TABLE {t} (v UInt8) ENGINE = Memory"));
+    assert_eq!(code, 0, "{err}");
+
+    let insert = format!("INSERT INTO {t} FORMAT CSV");
+    let (got, err, code) = shim_stdin(&["--query", &insert], b"11\n13\n");
+    assert_eq!((got.as_str(), code), ("", 0), "{err}");
+    assert_eq!(rows(), "11\n13\n");
+
+    for (query, data) in [
+        (format!("INSERT INTO {t} VALUES"), &b"(5),(6)"[..]),
+        (
+            format!("INSERT INTO {t} SELECT v + 1 FROM input('v UInt8') FORMAT CSV"),
+            b"31\n",
+        ),
+        // Binary data, not UTF-8.
+        (format!("INSERT INTO {t} FORMAT RowBinary"), b"\xff\x07"),
+        // Not an INSERT with data: stdin is not read.
+        (format!("INSERT INTO {t} SELECT 41"), b"99\n"),
+    ] {
+        let (_, err, code) = shim_stdin(&["--query", &query], data);
+        assert_eq!(code, 0, "{query}: {err}");
+    }
+    assert_eq!(rows(), "5\n6\n7\n11\n13\n32\n41\n255\n");
+
+    // A query other than an INSERT does not read stdin.
+    let (got, err, code) = shim_stdin(&["--query", "SELECT 1"], b"garbage");
+    assert_eq!((got.as_str(), code), ("1\n", 0), "{err}");
+
+    // Several statements: the INSERT with no data reads stdin.
+    let script = format!("INSERT INTO {t} VALUES; SELECT count() FROM {t}");
+    let (got, err, code) = shim_stdin(&["--query", &script], b"(71)");
+    assert_eq!((got.as_str(), code), ("9\n", 0), "{err}");
+
+    // No data in stdin.
+    let (_, err, code) = shim_stdin(&["--query", &insert], b"");
+    assert_eq!(code, 108, "{err}");
+    assert!(
+        err.contains("No data to insert") && err.contains("(NO_DATA_TO_INSERT)"),
+        "{err}"
+    );
+    let (_, err, code) = shim_stdin(&["--throw_if_no_data_to_insert=0", "--query", &insert], b"");
+    assert_eq!(code, 0, "{err}");
+
+    // The queries come from stdin, so an INSERT has no data in stdin.
+    let script = format!(
+        "INSERT INTO {t} VALUES; -- {{ clientError NO_DATA_TO_INSERT }}\n\
+         SET throw_if_no_data_to_insert = 0;\n\
+         INSERT INTO {t} VALUES;\n\
+         SELECT count() FROM {t};\n"
+    );
+    let (got, err, code) = shim_stdin(&[], script.as_bytes());
+    assert_eq!((got.as_str(), code), ("9\n", 0), "{err}");
+    let script = format!("SELECT 2;\nINSERT INTO {t} FORMAT CSV\n");
+    let (got, err, code) = shim_stdin(&[], script.as_bytes());
+    assert_eq!((got.as_str(), code), ("2\n", 108), "{err}");
+    assert_eq!(rows(), "5\n6\n7\n11\n13\n32\n41\n71\n255\n");
+}
+
 /// A table of one test run, with a name that no other run uses. Dropped at the
 /// end of the test, also when the test fails.
 struct OwnTable(String);

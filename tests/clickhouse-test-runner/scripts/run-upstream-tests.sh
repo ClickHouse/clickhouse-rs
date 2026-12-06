@@ -11,8 +11,9 @@ RUNNER_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
 
 UPSTREAM_CLICKHOUSE_DIR="${UPSTREAM_CLICKHOUSE_DIR:-${RUNNER_DIR}/.upstream/ClickHouse}"
 UPSTREAM_TEST_LIST="${UPSTREAM_TEST_LIST:-${RUNNER_DIR}/allowlist.txt}"
-SHARD_INDEX="${SHARD_INDEX:-1}"
-SHARD_TOTAL="${SHARD_TOTAL:-1}"
+
+# shellcheck source=selectors.sh
+source "${SCRIPT_DIR}/selectors.sh"
 
 if [[ ! -f "${UPSTREAM_CLICKHOUSE_DIR}/tests/clickhouse-test" ]]; then
   echo "Error: ${UPSTREAM_CLICKHOUSE_DIR}/tests/clickhouse-test not found." >&2
@@ -41,31 +42,9 @@ if [[ "${upstream_ref}" != "v${server_version}-stable" && "${ALLOW_VERSION_MISMA
 fi
 echo "Server ${server_version}, upstream tests ${upstream_ref}" >&2
 
-# Read the allowlist: one test name per line; '#' starts a comment.
-#
-# With KNOWN_FAILURES, read the known failures instead: the comment lines
-# `# <test>  # [<id>]` of the groups in KNOWN_FAILURES (comma-separated IDs,
-# or `all`). Use it to check whether a fix makes the tests of a group pass.
-tests=()
-if [[ -n "${KNOWN_FAILURES:-}" ]]; then
-  while IFS= read -r line || [[ -n "${line}" ]]; do
-    if [[ "${line}" =~ ^#[[:space:]]*([A-Za-z0-9_.-]+)[[:space:]]+#[[:space:]]*\[([a-z0-9-]+)\] ]]; then
-      if [[ "${KNOWN_FAILURES}" == "all" || ",${KNOWN_FAILURES}," == *",${BASH_REMATCH[2]},"* ]]; then
-        tests+=("${BASH_REMATCH[1]}")
-      fi
-    fi
-  done < "${UPSTREAM_TEST_LIST}"
-  echo "Selected ${#tests[@]} known failure(s) of ${KNOWN_FAILURES} from ${UPSTREAM_TEST_LIST}" >&2
-else
-  while IFS= read -r line || [[ -n "${line}" ]]; do
-    line="${line%%#*}"
-    line="${line#"${line%%[![:space:]]*}"}"
-    line="${line%"${line##*[![:space:]]}"}"
-    [[ -z "${line}" ]] && continue
-    tests+=("${line}")
-  done < "${UPSTREAM_TEST_LIST}"
-  echo "Selected ${#tests[@]} test(s) from ${UPSTREAM_TEST_LIST}" >&2
-fi
+# Read the allowlist, or with KNOWN_FAILURES its known failures
+# (selectors.sh).
+read_test_list
 
 # Upstream renames and removes tests. A name that selects no test file runs
 # nothing and fails nothing, so report it.
@@ -81,28 +60,9 @@ if [[ ${#missing[@]} -gt 0 ]]; then
   if [[ -n "${GITHUB_ACTIONS:-}" ]]; then echo "::warning::${msg}"; else echo "Warning: ${msg}" >&2; fi
 fi
 
-# Round-robin sharding: keep the tests at positions i where
-# i % SHARD_TOTAL == SHARD_INDEX - 1.
-if ! [[ "${SHARD_TOTAL}" =~ ^[1-9][0-9]*$ && "${SHARD_INDEX}" =~ ^[1-9][0-9]*$ ]] || (( SHARD_INDEX > SHARD_TOTAL )); then
-  echo "Error: SHARD_INDEX and SHARD_TOTAL must be positive integers with SHARD_INDEX <= SHARD_TOTAL (got: ${SHARD_INDEX}/${SHARD_TOTAL})." >&2
-  exit 1
-fi
-if (( SHARD_TOTAL > 1 )); then
-  sharded=()
-  for i in "${!tests[@]}"; do
-    if (( i % SHARD_TOTAL == SHARD_INDEX - 1 )); then
-      sharded+=("${tests[$i]}")
-    fi
-  done
-  tests=("${sharded[@]}")
-  echo "Shard ${SHARD_INDEX}/${SHARD_TOTAL}: ${#tests[@]} test(s)" >&2
-fi
-
-# tests/clickhouse-test runs ALL tests when it gets no test names.
-if [[ ${#tests[@]} -eq 0 ]]; then
-  echo "Error: no tests selected from ${UPSTREAM_TEST_LIST}. Refusing to run the full upstream suite." >&2
-  exit 1
-fi
+# Keep the shard SHARD_INDEX of SHARD_TOTAL, and stop when no test is left
+# (selectors.sh).
+shard_tests
 
 # Build the shim. tests/clickhouse-test calls `clickhouse` and
 # `clickhouse-client`; both names go to the same binary.
@@ -119,16 +79,10 @@ if [[ -n "${CLICKHOUSE_CLIENT_CLI_LOG:-}" ]]; then
   export CLICKHOUSE_CLIENT_CLI_LOG
 fi
 
-# shellcheck source=selectors.sh
-source "${SCRIPT_DIR}/selectors.sh"
 build_selectors "${tests[@]}"
 
 cd "${UPSTREAM_CLICKHOUSE_DIR}"
-# --dont_retry_failures: by default the runner runs a failed test again when
-# its output has one of its MESSAGES_TO_RETRY (for example "No such file or
-# directory"), and reports a pass as OK. RETRY_FAILED is the only retry here.
-runner=(python3 tests/clickhouse-test --no-stateful --no-random-settings --no-random-merge-tree-settings
-  --dont_retry_failures)
+runner=("${upstream_runner[@]}")
 
 retries="${RETRY_FAILED:-0}"
 if ! [[ "${retries}" =~ ^[0-9]+$ ]]; then

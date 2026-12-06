@@ -18,6 +18,9 @@ pub(crate) struct Options {
     pub(crate) settings: BTreeMap<String, String>,
     /// The query parameters from `--param_<name>=<value>`.
     pub(crate) params: BTreeMap<String, String>,
+    /// `--throw_if_no_data_to_insert`: an INSERT with no data fails (the
+    /// default) or does nothing.
+    pub(crate) throw_if_no_data_to_insert: bool,
 }
 
 impl Default for Options {
@@ -33,6 +36,7 @@ impl Default for Options {
             help: false,
             settings: BTreeMap::new(),
             params: BTreeMap::new(),
+            throw_if_no_data_to_insert: true,
         }
     }
 }
@@ -210,7 +214,10 @@ pub(crate) fn parse_args(argv: &[String]) -> Result<Options, String> {
                 opts.params.insert(p.to_owned(), value);
             } else {
                 let setting = name.replace('-', "_");
-                if SERVER_SETTINGS.contains(&setting.as_str()) {
+                if setting == "throw_if_no_data_to_insert" {
+                    // clickhouse-client checks it itself.
+                    opts.throw_if_no_data_to_insert = bool_setting(&value);
+                } else if SERVER_SETTINGS.contains(&setting.as_str()) {
                     opts.settings.insert(setting, value);
                 }
             }
@@ -241,6 +248,11 @@ pub(crate) fn parse_args(argv: &[String]) -> Result<Options, String> {
     Ok(opts)
 }
 
+/// Reads the value of a Bool setting: `0` and `false` are false.
+pub(crate) fn bool_setting(value: &str) -> bool {
+    value != "0" && !value.eq_ignore_ascii_case("false")
+}
+
 /// Returns the arguments with the password replaced by `***`, for the
 /// invocation log: CI keeps the log file as an artifact. `parse_args` takes
 /// the argument after `--password` as the password, whatever it is, so each
@@ -267,6 +279,7 @@ usage: clickhouse-client [options]
 A clickhouse-client imitation that runs queries through clickhouse-rs, so that
 the ClickHouse tests/clickhouse-test runner can drive it. If --query is not
 given, the queries are read from stdin. Every \";\"-separated statement runs.
+With --query, an INSERT with no data in the query reads its data from stdin.
 
 Options:
   -h, --host HOST          Server host (default: localhost)
@@ -277,11 +290,14 @@ Options:
       --password PASSWORD  Password (default: empty)
   -d, --database DB        Database (default: default)
   -q, --query SQL          Queries to run
-  -s, --secure             Use TLS
+  -s, --secure             Not supported: the program is built without TLS
       --param_NAME=VALUE   Query parameter
       --SETTING=VALUE      log_comment, max_insert_threads, max_threads and
                            send_logs_level go to the server; other settings
                            are ignored
+      --throw_if_no_data_to_insert=0
+                           An INSERT with no data does nothing (default: it
+                           fails with NO_DATA_TO_INSERT)
   -n, --multiquery         Ignored
   -m, --multiline          Ignored
       --help               Show this help

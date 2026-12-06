@@ -6,13 +6,16 @@
 #
 # Usage: scripts/run-with-real-client.sh [<extra tests/clickhouse-test arguments>...]
 #
-# It reads the same UPSTREAM_CLICKHOUSE_DIR and UPSTREAM_TEST_LIST as
-# run-upstream-tests.sh. By default it runs clickhouse-client in the server
-# container with `docker exec`; CLICKHOUSE_CONTAINER is the name of the
-# container (default: clickhouse-rs-clickhouse-server, the name in step 1 of
-# "Run the tests locally" in ../README.md). With REAL_CLICKHOUSE_BINARY set
-# to a `clickhouse` binary of the same version, it runs that binary on this
-# machine instead.
+# It selects the tests as run-upstream-tests.sh does (UPSTREAM_CLICKHOUSE_DIR,
+# UPSTREAM_TEST_LIST, KNOWN_FAILURES, SHARD_INDEX, SHARD_TOTAL), and runs
+# tests/clickhouse-test with the same arguments (selectors.sh), so that both
+# run the same tests in the same way. It has no RETRY_FAILED.
+#
+# By default it runs clickhouse-client in the server container with `docker
+# exec`; CLICKHOUSE_CONTAINER is the name of the container (default:
+# clickhouse-rs-clickhouse-server, the name in step 1 of "Run the tests
+# locally" in ../README.md). With REAL_CLICKHOUSE_BINARY set to a `clickhouse`
+# binary of the same version, it runs that binary on this machine instead.
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -24,6 +27,12 @@ CLICKHOUSE_CONTAINER="${CLICKHOUSE_CONTAINER:-clickhouse-rs-clickhouse-server}"
 
 # See run-upstream-tests.sh.
 unset CLICKHOUSE_DATABASE
+
+# shellcheck source=selectors.sh
+source "${SCRIPT_DIR}/selectors.sh"
+read_test_list
+shard_tests
+build_selectors "${tests[@]}"
 
 BIN_DIR="${RUNNER_DIR}/.bin-real-client"
 mkdir -p "${BIN_DIR}"
@@ -58,22 +67,6 @@ WRAPPER
 fi
 ln -sf clickhouse "${BIN_DIR}/clickhouse-client"
 
-tests=()
-while IFS= read -r line || [[ -n "${line}" ]]; do
-  line="${line%%#*}"
-  line="${line#"${line%%[![:space:]]*}"}"
-  line="${line%"${line##*[![:space:]]}"}"
-  [[ -z "${line}" ]] && continue
-  tests+=("${line}")
-done < "${UPSTREAM_TEST_LIST}"
-if [[ ${#tests[@]} -eq 0 ]]; then
-  echo "Error: no tests selected from ${UPSTREAM_TEST_LIST}." >&2
-  exit 1
-fi
-# shellcheck source=selectors.sh
-source "${SCRIPT_DIR}/selectors.sh"
-build_selectors "${tests[@]}"
-
 export PATH="${BIN_DIR}:${PATH}"
 cd "${UPSTREAM_CLICKHOUSE_DIR}"
-exec python3 tests/clickhouse-test --no-stateful --no-random-settings --no-random-merge-tree-settings "$@" -- "${selectors[@]}"
+exec "${upstream_runner[@]}" "$@" -- "${selectors[@]}"
