@@ -221,6 +221,14 @@ fn output_formats() {
         ),
         ("SELECT 1 AS like, like FORMAT TSV", "1\t1\n"),
         ("SELECT 1 AS not FORMAT TSV", "1\n"),
+        ("SELECT 1 AS select FORMAT TSV", "1\n"),
+        ("SELECT 1 FORMAT “TSVWithNames”", "1\n1\n"),
+        // FROM-first queries on a table named `format`.
+        (
+            "CREATE TEMPORARY TABLE format (x UInt8); INSERT INTO format VALUES (5); \
+             FROM format t SELECT t.x; FROM format t",
+            "5\n5\n",
+        ),
         // `format res` after `DISTINCT FROM` is the column `format` with the
         // alias `res`.
         (

@@ -4,7 +4,7 @@
 use crate::split::{
     heredoc_end, is_clause_keyword, is_space, is_word_byte, leading_keyword, skip_block_comment,
     skip_line_comment, skip_quoted, skip_unicode_quoted, skip_whitespace_and_comments,
-    starts_line_comment, starts_unicode_quote, utf8_space_len,
+    starts_line_comment, starts_unicode_quote, unicode_unquoted, utf8_space_len,
 };
 
 /// How the shim writes a result set.
@@ -128,6 +128,9 @@ fn find_format_clause(sql: &str) -> Option<(usize, usize, String)> {
     let mut after_operand = false;
     // The word before, when the token before is a word.
     let mut prev_word: Option<&str> = None;
+    // The first token of the statement, and a top-level SELECT before.
+    let first = skip_whitespace_and_comments(b, 0);
+    let mut select_before = false;
     let mut i = 0;
     while i < b.len() {
         let c = b[i];
@@ -195,13 +198,19 @@ fn find_format_clause(sql: &str) -> Option<(usize, usize, String)> {
                 {
                     return Some((i, m, name));
                 }
+                let word = &sql[i..j];
                 after_operand = word_ends_operand(
-                    &sql[i..j],
-                    i > 0 && b[i - 1] == b'.',
-                    word_before,
-                    after_operand,
+                    word,
+                    WordContext {
+                        first: i == first,
+                        after_dot: i > 0 && b[i - 1] == b'.',
+                        word_before,
+                        after_operand,
+                        select_before,
+                    },
                 );
-                prev_word = Some(&sql[i..j]);
+                select_before |= depth == 0 && word.eq_ignore_ascii_case("SELECT");
+                prev_word = Some(word);
                 i = j;
             }
             b'.' => i += 1,
@@ -224,21 +233,35 @@ fn is_one_of(list: &[&str], word: &str) -> bool {
     list.iter().any(|k| k.eq_ignore_ascii_case(word))
 }
 
-/// Tells if `word` can end an operand, so that the FORMAT clause can follow
-/// it. `after_dot`: the word follows a `.`. `word_before`: the word just
-/// before, if any. `after_operand`: an operand ends before `word`.
-fn word_ends_operand(
-    word: &str,
+/// Where a word of `find_format_clause` comes.
+struct WordContext<'a> {
+    /// The word is the first token of the statement.
+    first: bool,
+    /// The word follows a `.`.
     after_dot: bool,
-    word_before: Option<&str>,
+    /// The word just before, if the token before is a word.
+    word_before: Option<&'a str>,
+    /// An operand ends before the word.
     after_operand: bool,
-) -> bool {
-    let before = |k: &str| word_before.is_some_and(|w| w.eq_ignore_ascii_case(k));
-    // A word after `.` is a name (`db.table`), and a word after `AS` is an
-    // alias (`SELECT 1 AS not FORMAT TSV`), except the SELECT of
-    // `CREATE ... AS SELECT`.
-    if after_dot || (before("AS") && !word.eq_ignore_ascii_case("SELECT")) {
+    /// A top-level SELECT comes before the word.
+    select_before: bool,
+}
+
+/// Tells if `word` can end an operand, so that the FORMAT clause can follow
+/// it.
+fn word_ends_operand(word: &str, cx: WordContext<'_>) -> bool {
+    let before = |k: &str| cx.word_before.is_some_and(|w| w.eq_ignore_ascii_case(k));
+    // A word after `.` is a name (`db.table`). A word after `AS` is an alias
+    // (`SELECT 1 AS not FORMAT TSV`), except the SELECT of
+    // `CREATE ... AS SELECT`, which comes before any other SELECT.
+    if cx.after_dot || (before("AS") && (cx.select_before || !word.eq_ignore_ascii_case("SELECT")))
+    {
         return true;
+    }
+    // The first word of a statement is its keyword (`FROM t SELECT x`,
+    // `FROM t`).
+    if cx.first {
+        return false;
     }
     if !is_one_of(OPERAND_KEYWORDS, word) {
         return true;
@@ -249,7 +272,7 @@ fn word_ends_operand(
     }
     // A keyword after a complete operand, or a keyword that starts an
     // operand: an operand comes next.
-    if after_operand || is_one_of(OPERAND_START_KEYWORDS, word) {
+    if cx.after_operand || is_one_of(OPERAND_START_KEYWORDS, word) {
         return false;
     }
     if before("NOT") && is_one_of(AFTER_NOT_KEYWORDS, word) {
@@ -272,6 +295,11 @@ fn format_name(sql: &str, j: usize) -> Option<(usize, String)> {
         // (FORMAT`Null`).
         let m = skip_quoted(b, k);
         return unquote_identifier(&sql[k..m]).map(|name| (m, name));
+    }
+    if starts_unicode_quote(b, k) {
+        // FORMAT “Null”: a name in Unicode quotes.
+        let m = skip_unicode_quoted(b, k);
+        return unicode_unquoted(&sql[k..m], true).map(|name| (m, name.to_owned()));
     }
     let mut m = k;
     while m < b.len() && is_word_byte(b[m]) {
@@ -544,6 +572,34 @@ mod tests {
                 "SELECT 3 AS distinct FORMAT TSV",
                 "SELECT 3 AS distinct ",
                 "TSV",
+                true,
+            ),
+            // An alias named `select` after the SELECT of the query.
+            (
+                "SELECT 1 AS select FORMAT TSV",
+                "SELECT 1 AS select ",
+                "TSV",
+                true,
+            ),
+            (
+                "EXPLAIN SYNTAX CREATE TABLE t ENGINE = Memory AS SELECT 1 AS select FORMAT TSV",
+                "EXPLAIN SYNTAX CREATE TABLE t ENGINE = Memory AS SELECT 1 AS select ",
+                "TSV",
+                true,
+            ),
+            // The first word of a statement is a keyword.
+            ("FROM format t", "FROM format t", "TabSeparated", true),
+            (
+                "FROM format t SELECT t.x FORMAT TSV",
+                "FROM format t SELECT t.x ",
+                "TSV",
+                true,
+            ),
+            // A format name in Unicode quotes.
+            (
+                "SELECT 1 FORMAT “TSVWithNames”",
+                "SELECT 1 ",
+                "TSVWithNames",
                 true,
             ),
             // FORMAT as an identifier after `AS SELECT` and `DISTINCT FROM`.
