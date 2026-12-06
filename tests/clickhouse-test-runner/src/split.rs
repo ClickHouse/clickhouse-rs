@@ -27,7 +27,9 @@ pub(crate) struct Statement {
 /// - A statement ends at a top-level `;`. A comment on the same line after
 ///   the `;` belongs to that statement; this is where test hints are.
 /// - The inline data of `INSERT ... FORMAT <name>` (other than `Values`)
-///   ends at an empty line, not at `;`.
+///   ends at an empty line (`\n\n`), not at `;`. It is sent byte for byte.
+/// - A `;` in parentheses ends a statement that does not parse. Such a
+///   statement goes to the end of the line of the `;`.
 /// - Comment-only text after the last statement is not a statement.
 pub(crate) fn split_statements(text: &str) -> Vec<Statement> {
     let b = text.as_bytes();
@@ -40,30 +42,42 @@ pub(crate) fn split_statements(text: &str) -> Vec<Statement> {
             return out;
         }
         let begin = pos;
-        let end = scan_statement_end(text, pos);
-        let sql_end = end;
-        // Consume the semicolons after the statement.
-        pos = end;
-        while pos < b.len() && b[pos] == b';' {
-            pos += 1;
-            let next = skip_whitespace_and_comments(b, pos);
-            if next < b.len() && b[next] == b';' {
-                pos = next;
+        let (sql_end, kind) = scan_statement_end(text, pos);
+        pos = sql_end;
+        match kind {
+            End::Unparsable => {
+                // clickhouse-client cannot parse the statement. It reads the
+                // test hints from the text up to the end of the line of the
+                // parse error, and goes on after that line
+                // (`MultiQueryProcessingStage::PARSING_EXCEPTION`). The
+                // parser stops at the `;`, at the latest.
+                pos = line_end(b, pos);
+            }
+            End::Sql | End::Data => {
+                // Consume the semicolons after the statement.
+                while pos < b.len() && b[pos] == b';' {
+                    pos += 1;
+                    let next = skip_whitespace_and_comments(b, pos);
+                    if next < b.len() && b[next] == b';' {
+                        pos = next;
+                    }
+                }
+                // Add the same-line trailing comment when the next statement
+                // starts after the end of this line.
+                let newline = line_end(b, pos);
+                if newline <= skip_whitespace_and_comments(b, pos) {
+                    pos = newline;
+                }
             }
         }
-        // Add the same-line trailing comment when the next statement starts
-        // after the end of this line.
-        let newline = b[pos..]
-            .iter()
-            .position(|&c| c == b'\n')
-            .map_or(b.len(), |n| pos + n);
-        if newline <= skip_whitespace_and_comments(b, pos) {
-            pos = newline;
-        }
         // clickhouse-client sends the statement with its semicolon. Tests
-        // that read `system.query_log` see it.
+        // that read `system.query_log` see it. It sends inline data byte for
+        // byte, up to the empty line: spaces at the end of the data are part
+        // of the last row.
         let sql = if sql_end < b.len() && b[sql_end] == b';' {
             &text[begin..=sql_end]
+        } else if kind == End::Data {
+            &text[begin..sql_end]
         } else {
             trim_end(&text[begin..sql_end])
         };
@@ -71,6 +85,9 @@ pub(crate) fn split_statements(text: &str) -> Vec<Statement> {
             // The last statement has no semicolon: clickhouse-client echoes
             // all the rest of the text, with its trailing newlines.
             &text[begin..]
+        } else if kind == End::Data {
+            // The data is the end of the text of the statement.
+            sql
         } else {
             trim_end(&text[begin..pos])
         };
@@ -89,6 +106,15 @@ pub(crate) fn split_statements(text: &str) -> Vec<Statement> {
 
 fn trim_end(s: &str) -> &str {
     s.trim_end_matches([' ', '\t', '\r', '\n'])
+}
+
+/// Returns the offset of the first `\n` at or after `pos`, or the length of
+/// the text.
+fn line_end(b: &[u8], pos: usize) -> usize {
+    b[pos..]
+        .iter()
+        .position(|&c| c == b'\n')
+        .map_or(b.len(), |n| pos + n)
 }
 
 /// Mirrors `getTestTagsLength`: the length of the leading `-- Tags: ...` line
@@ -129,9 +155,22 @@ fn test_tags_length(text: &str) -> usize {
     }
 }
 
-/// Returns the offset of the `;` that ends the statement at `start`, or the
-/// length of the text.
-fn scan_statement_end(text: &str, start: usize) -> usize {
+/// How a statement ends.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum End {
+    /// At a top-level `;`, or at the end of the text.
+    Sql,
+    /// At the end of the inline data of an INSERT: an empty line, or the end
+    /// of the text.
+    Data,
+    /// At a `;` in parentheses or brackets. No SQL statement has one there,
+    /// so the statement does not parse.
+    Unparsable,
+}
+
+/// Returns the offset where the statement at `start` ends (the `;`, the end
+/// of the inline data, or the length of the text), and how it ends.
+fn scan_statement_end(text: &str, start: usize) -> (usize, End) {
     let b = text.as_bytes();
     let mut parens = 0i32;
     let mut i = start;
@@ -153,7 +192,8 @@ fn scan_statement_end(text: &str, start: usize) -> usize {
                 parens -= 1;
                 i += 1;
             }
-            b';' if parens <= 0 => return i,
+            b';' if parens <= 0 => return (i, End::Sql),
+            b';' => return (i, End::Unparsable),
             _ if is_word_byte(c) => {
                 let mut j = i;
                 while j < b.len() && is_word_byte(b[j]) {
@@ -163,18 +203,21 @@ fn scan_statement_end(text: &str, start: usize) -> usize {
                     && b[i..j].eq_ignore_ascii_case(b"FORMAT")
                     && let Some(data_start) = insert_data_start(text, start, j)
                 {
-                    // The inline data ends at an empty line.
-                    return match find(&b[data_start..], b"\n\n") {
+                    // The inline data ends at an empty line: clickhouse-client
+                    // looks for `\n\n` only, so an empty line of CRLF line
+                    // endings does not end it.
+                    let end = match find(&b[data_start..], b"\n\n") {
                         Some(k) => data_start + k,
                         None => b.len(),
                     };
+                    return (end, End::Data);
                 }
                 i = j;
             }
             _ => i += 1,
         }
     }
-    b.len()
+    (b.len(), End::Sql)
 }
 
 /// Tells whether the `FORMAT` keyword that ends at `format_end` starts the
@@ -573,6 +616,45 @@ mod tests {
                 &["INSERT INTO t FORMAT CSV\n1,'a;b'\n2,c;", "SELECT 1;"],
             ),
             (
+                "insert data keeps the spaces at its end",
+                "INSERT INTO t FORMAT TSV\nAB \n\nSELECT 1;",
+                &["INSERT INTO t FORMAT TSV\nAB ", "SELECT 1;"],
+            ),
+            (
+                "insert data at the end of the text is sent as it is",
+                "INSERT INTO t FORMAT TSV\nAB \n",
+                &["INSERT INTO t FORMAT TSV\nAB \n"],
+            ),
+            (
+                // clickhouse-client looks for `\n\n` only.
+                "an empty CRLF line does not end insert data",
+                "INSERT INTO t FORMAT CSV\r\nabc\r\n\r\nSELECT 1;",
+                &["INSERT INTO t FORMAT CSV\r\nabc\r\n\r\nSELECT 1;"],
+            ),
+            (
+                "a semicolon in parentheses ends a statement that does not parse",
+                "SELECT (1; SELECT 2;\nSELECT 3;",
+                &["SELECT (1;", "SELECT 3;"],
+            ),
+            (
+                "a semicolon in brackets ends a statement that does not parse",
+                "SELECT [1;\nSELECT 2;",
+                &["SELECT [1;", "SELECT 2;"],
+            ),
+            (
+                "an unmatched parenthesis without a semicolon on its line",
+                "SELECT (1\nSELECT 2;\nSELECT 3;",
+                &["SELECT (1\nSELECT 2;", "SELECT 3;"],
+            ),
+            (
+                // As clickhouse-client (`ClientBase::adjustQueryEnd`): the
+                // statement ends at the first newline after the `;`, also in a
+                // block comment. Then `b */` gives a syntax error.
+                "a block comment after a semicolon ends at its first newline",
+                "SELECT 1; /* a\nb */\nSELECT 2;",
+                &["SELECT 1;", "b */\nSELECT 2;"],
+            ),
+            (
                 "insert values ends at a semicolon",
                 "INSERT INTO t FORMAT Values (1);\nSELECT 1;",
                 &["INSERT INTO t FORMAT Values (1);", "SELECT 1;"],
@@ -703,6 +785,40 @@ mod tests {
             "SELECT throwIf(1); -- { serverError FUNCTION_THROW_IF_VALUE_IS_NON_ZERO }"
         );
         assert_eq!(stmts[0].hint.server_errors, vec![395]);
+        assert!(!stmts[1].hint.expects_error());
+    }
+
+    #[test]
+    fn hint_of_a_statement_that_does_not_parse() {
+        // clickhouse-client reads the hint from the line of the parse error,
+        // and goes on after that line.
+        let stmts =
+            split_statements("SELECT (1; SELECT 2; -- { clientError SYNTAX_ERROR }\nSELECT 93;");
+        assert_eq!(stmts.len(), 2);
+        assert_eq!(stmts[0].sql, "SELECT (1;");
+        assert_eq!(
+            stmts[0].full,
+            "SELECT (1; SELECT 2; -- { clientError SYNTAX_ERROR }"
+        );
+        assert_eq!(stmts[0].hint.client_errors, vec![62]);
+        assert_eq!(stmts[1].sql, "SELECT 93;");
+        assert!(!stmts[1].hint.expects_error());
+    }
+
+    #[test]
+    fn inline_data_text_and_hints() {
+        // clickhouse-client echoes the data as it is, and reads the test hints
+        // in the query, the data and the trailing comment.
+        let stmts = split_statements("INSERT INTO t FORMAT TSV\nAB \n\nSELECT 1;");
+        assert_eq!(stmts[0].full, "INSERT INTO t FORMAT TSV\nAB ");
+        let stmts =
+            split_statements("INSERT INTO t FORMAT TSV\nx\t-- { serverError 27 }\n\nSELECT 1;");
+        assert_eq!(stmts.len(), 2);
+        assert_eq!(
+            stmts[0].sql,
+            "INSERT INTO t FORMAT TSV\nx\t-- { serverError 27 }"
+        );
+        assert_eq!(stmts[0].hint.server_errors, vec![27]);
         assert!(!stmts[1].hint.expects_error());
     }
 

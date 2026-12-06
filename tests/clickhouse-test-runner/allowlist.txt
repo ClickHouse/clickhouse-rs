@@ -6,8 +6,8 @@
 #   # <test>  # [<id>]  known failure of group <id> (see the end of this
 #                       file); it does not run
 #
-# Running: 9680.
-# Known failures: 1153 in 26 groups (22 client, 4 shim).
+# Running: 9679.
+# Known failures: 1154 in 26 groups (22 client, 4 shim).
 
 00001_select_1
 00002_system_numbers
@@ -7924,7 +7924,6 @@
 04672_make_distributed_plan_in_subquery_set_delivery
 04672_read_in_order_virtual_row_sort_prefix
 04673_cross_to_inner_join_non_deterministic
-04673_kql_unsupported_is_rejected
 04674_key_condition_erased_fixed_string_constant
 04674_kql_clickhouse_functions
 04680_share_sets_between_mutation_tasks_index_analysis
@@ -11099,9 +11098,10 @@
 #     SET dialect = 'kusto'; let x = 1; print x;  -- program: Code: 62
 #     (a query must end with a tabular expression); real client: 1
 #   Protocols: http
-#   Tests: 13
+#   Tests: 14
 # 02366_kql_datatype  # [shim-kql-split]
 # 04670_kql_pipeline  # [shim-kql-split]
+# 04673_kql_unsupported_is_rejected  # [shim-kql-split]
 # 04675_kql_user_defined_functions  # [shim-kql-split]
 # 04700_kql_join_let_bin_regressions  # [shim-kql-split]
 # 04759_kql_bin_floor_timespan_type_defaults  # [shim-kql-split]

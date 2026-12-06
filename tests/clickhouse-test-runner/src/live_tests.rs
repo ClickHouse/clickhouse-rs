@@ -281,6 +281,15 @@ fn errors() {
         "{err}"
     );
 
+    // A `;` in parentheses ends a statement that does not parse. As
+    // clickhouse-client, the hint on its line is satisfied and the
+    // statements after that line run.
+    let (got, err, code) = shim("SELECT (1; -- { clientError SYNTAX_ERROR }\nSELECT 93;");
+    assert_eq!((got.as_str(), code), ("93\n", 0), "{err}");
+    let (got, err, code) =
+        shim("SELECT (1 -- { clientError SYNTAX_ERROR }\nSELECT 93;\nSELECT 94;");
+    assert_eq!((got.as_str(), code), ("94\n", 0), "{err}");
+
     // A syntax error in the argument of `formatQuery` comes after the
     // statement parsed, so clickhouse-client echoes the statement.
     let script =
@@ -318,6 +327,13 @@ fn statement_forms() {
     let (got, err, code) =
         shim("\u{0085}\u{00A0} \u{2000}\u{2028}SELECT\u{2029}\u{3000}3\u{FEFF};");
     assert_eq!((got.as_str(), code), ("3\n", 0), "{err}");
+
+    // Inline data goes byte for byte: the space at the end of the last row
+    // is part of the value.
+    let (got, err, code) = shim(
+        "CREATE TEMPORARY TABLE t (s String);\nINSERT INTO t FORMAT TSV\nA\nAB \n\nSELECT hex(s) FROM t;",
+    );
+    assert_eq!((got.as_str(), code), ("41\n414220\n", 0), "{err}");
 
     // The mutation cannot finish ('x' is not a number), so it waits until
     // KILL MUTATION stops it, and KILL MUTATION writes it as a row.

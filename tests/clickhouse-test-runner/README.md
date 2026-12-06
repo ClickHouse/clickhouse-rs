@@ -226,12 +226,18 @@ tests read their own queries from `system.query_log`.
   `clickhouse-client` does: at a top-level `;`, with the same-line trailing
   comment kept with its statement. It sends each statement with its `;`. The
   inline data of `INSERT ... FORMAT <name>` (other than `Values`) ends at an
-  empty line. The `-- Tags:` header is not part of a statement. Every
+  empty line (`\n\n` only, not an empty line of CRLF line endings), and goes
+  byte for byte. A `;` in parentheses ends a statement that does not parse:
+  as `clickhouse-client` after a parse error, the statement goes to the end of
+  that line, with the test hint of the line. The `-- Tags:` header is not
+  part of a statement. Every
   statement runs, with or without `--multiquery`. The input must be UTF-8:
   `Client::query_raw` takes the SQL as `&str`.
 - **Test hints.** `-- { serverError X }`, `-- { clientError X }` and
   `-- { error X }` (codes or names) make the error the expected result. An
-  error hint in a leading comment is ignored, as upstream. Through
+  error hint in a leading comment is ignored, as upstream. A hint in the
+  inline data of an `INSERT` counts: `clickhouse-client` reads the hints in
+  the query, its data and the trailing comment. Through
   clickhouse-rs the server finds all errors, so a server error can satisfy a
   `clientError` hint. `-- { echo }` and `-- { echoOn }` (in any comment) start
   to print the statements and `-- { echoOff }` stops it; a statement with a
@@ -327,8 +333,8 @@ not listed; see [`AGENTS.md`](AGENTS.md#environment-causes). The program does
 not try `.sh` tests.
 
 At the pinned version 26.10.4.207, of the 12,961 `.sql` and `.sql.j2` tests,
-9,680 run and 1,153 are known failures in 26 groups: 22 client groups (854
-tests) and 4 shim groups (299 tests). The other tests cannot pass for an
+9,679 run and 1,154 are known failures in 26 groups: 22 client groups (854
+tests) and 4 shim groups (300 tests). The other tests cannot pass for an
 environment cause, are long tests (the sweep of "Grow the allowlist" gives
 `--no-long`), or the runner skips them on this server (tests that need
 shards or the stateful datasets). The first lines of `allowlist.txt` give the
