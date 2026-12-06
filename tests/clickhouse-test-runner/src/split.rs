@@ -665,11 +665,29 @@ fn values_data(sql: &str) -> Option<bool> {
 }
 
 /// Tells whether `word` (any case) is a word of `sql` outside quotes,
-/// heredocs, comments and parentheses.
-pub(crate) fn has_top_level_word(sql: &str, word: &str) -> bool {
-    top_level_words(sql)
-        .iter()
-        .any(|w| w.eq_ignore_ascii_case(word))
+/// heredocs and comments, also in parentheses.
+pub(crate) fn has_word(sql: &str, word: &str) -> bool {
+    let b = sql.as_bytes();
+    let mut i = 0;
+    while i < b.len() {
+        let c = b[i];
+        match c {
+            b'\'' | b'"' | b'`' => i = skip_quoted(b, i),
+            _ if starts_unicode_quote(b, i) => i = skip_unicode_quoted(b, i),
+            _ if starts_line_comment(&b[i..]) => i = skip_line_comment(b, i),
+            _ if b[i..].starts_with(b"/*") => i = skip_block_comment(b, i),
+            _ if is_word_byte(c) || is_dollar_word(b, i) => {
+                let j = word_end(b, i);
+                if sql[i..j].eq_ignore_ascii_case(word) {
+                    return true;
+                }
+                i = j;
+            }
+            b'$' => i = dollar_token_end(b, i),
+            _ => i += 1,
+        }
+    }
+    false
 }
 
 /// Returns the words of `sql` outside quotes, heredocs, comments and

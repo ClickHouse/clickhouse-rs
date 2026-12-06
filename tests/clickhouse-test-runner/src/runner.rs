@@ -12,7 +12,7 @@ use crate::format::{OutputFormat, returns_rows, split_output_format};
 use crate::log::InvocationLog;
 use crate::render::{Context, render_cell, write_string};
 use crate::split::{
-    Statement, dollar_token_end, has_top_level_word, heredoc_end, is_word_byte, leading_keyword,
+    Statement, dollar_token_end, has_word, heredoc_end, is_word_byte, leading_keyword,
     leading_word_is_call, skip_block_comment, skip_line_comment, skip_quoted, skip_unicode_quoted,
     skip_whitespace_and_comments, starts_line_comment, starts_unicode_quote, unicode_unquoted,
     unquote_identifier, word_end,
@@ -371,7 +371,12 @@ impl<'a> Runner<'a> {
             match data.read(&mut buf) {
                 Ok(n) => break n,
                 Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
-                Err(e) => return Err(Failure::Other(format!("read stdin: {e}"))),
+                // clickhouse-client takes a stdin that it cannot read (a
+                // directory) as no data.
+                Err(e) => {
+                    self.log.add("stdin_error", &e.to_string());
+                    break 0;
+                }
             }
         };
         buf.truncate(n);
@@ -383,11 +388,13 @@ impl<'a> Runner<'a> {
     /// The failure of an INSERT with inline data when stdin also has data.
     /// clickhouse-client refuses an asynchronous INSERT
     /// (`ClientBase::processParsedSingleQuery`; `async_insert` is 1 by
-    /// default), and sends both data otherwise. The shim does not send both
+    /// default), and sends both data otherwise (or refuses them too in its
+    /// inline-insert mode). The shim does not send both
     /// (one HTTP body of the two needs a separator that depends on the
     /// format), so it stops with an error of its own there. It also stops
     /// when it cannot tell whether the INSERT is asynchronous: the `SETTINGS`
-    /// of the statement and `compatibility` can change `async_insert`.
+    /// of the statement (also of a query in parentheses; a word `SETTINGS` in
+    /// the data counts too) and `compatibility` can change `async_insert`.
     fn inline_and_stdin_data(&self, sql: &str) -> Failure {
         if !self.async_insert {
             return Failure::Other(
@@ -396,7 +403,7 @@ impl<'a> Runner<'a> {
                     .to_owned(),
             );
         }
-        if self.compatibility || has_top_level_word(sql, "SETTINGS") {
+        if self.compatibility || has_word(sql, "SETTINGS") {
             return Failure::Other(
                 "clickhouse-test-runner: an INSERT with inline data and data in stdin is not \
                  supported with SETTINGS in the INSERT or a compatibility setting \

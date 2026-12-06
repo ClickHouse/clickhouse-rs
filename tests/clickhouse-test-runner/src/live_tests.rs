@@ -1130,10 +1130,19 @@ fn inline_data_and_stdin() {
         &format!("{create} SET async_insert = DEFAULT; INSERT INTO x VALUES (1);"),
         b"(2)",
     );
+    refused(
+        &["--compatibility=24.1"],
+        &format!(
+            "{create} SET compatibility = DEFAULT; SET compatibility = '24.1'; \
+             SET compatibility = ''; INSERT INTO x VALUES (1);"
+        ),
+        b"(2)",
+    );
 
     // The data stays in stdin for the next INSERT with no data in its text.
     let script = format!(
         "{create} INSERT INTO x VALUES (1); -- {{ clientError NOT_IMPLEMENTED }}\n\
+         INSERT INTO x VALUES (3); -- {{ clientError NOT_IMPLEMENTED }}\n\
          INSERT INTO x VALUES; SELECT v FROM x"
     );
     let (got, err, code) = shim_stdin(&["--query", &script], b"(2)");
@@ -1172,6 +1181,11 @@ fn inline_data_and_stdin() {
         (
             &[][..],
             "INSERT INTO x SETTINGS async_insert = 0 VALUES (1);",
+        ),
+        (
+            &[][..],
+            "INSERT INTO x (SELECT * FROM input('v UInt8') SETTINGS async_insert = 0) \
+             FORMAT Values (1);",
         ),
         (
             &[][..],
@@ -1250,5 +1264,39 @@ fn inline_data_and_endless_stdin() {
     .collect();
     let (mut out, mut err) = (Vec::new(), Vec::new());
     let code = run(&argv, &mut Endless(false), &mut out, &mut err);
-    assert_eq!(code, 48, "{}", String::from_utf8_lossy(&err));
+    let err = String::from_utf8_lossy(&err);
+    assert_eq!(code, 48, "{err}");
+    assert!(err.contains("(NOT_IMPLEMENTED)"), "{err}");
+}
+
+/// A stdin that cannot be read is no data for an INSERT with inline data, as
+/// in clickhouse-client (`clickhouse-client -q '... VALUES (1)' < /`).
+#[test]
+fn inline_data_and_unreadable_stdin() {
+    if !live() {
+        return;
+    }
+    struct Broken;
+    impl std::io::Read for Broken {
+        fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
+            Err(std::io::Error::other("Is a directory"))
+        }
+    }
+    let argv: Vec<String> = [
+        "--host",
+        "localhost",
+        "--query",
+        "CREATE TEMPORARY TABLE x (v UInt8); INSERT INTO x VALUES (1); SELECT v FROM x",
+    ]
+    .iter()
+    .map(|a| a.to_string())
+    .collect();
+    let (mut out, mut err) = (Vec::new(), Vec::new());
+    let code = run(&argv, &mut Broken, &mut out, &mut err);
+    assert_eq!(
+        (String::from_utf8_lossy(&out).as_ref(), code),
+        ("1\n", 0),
+        "{}",
+        String::from_utf8_lossy(&err)
+    );
 }
