@@ -24,6 +24,7 @@ use std::collections::BTreeMap;
 use std::hash::{BuildHasher, Hasher};
 use std::io::{Read, Write};
 
+const NOT_IMPLEMENTED: i32 = 48;
 const SYNTAX_ERROR: i32 = 62;
 const NO_DATA_TO_INSERT: i32 = 108;
 
@@ -112,7 +113,6 @@ fn is_syntax_error_of_function(message: &str) -> bool {
 }
 
 pub(crate) struct Runner<'a> {
-    opts: &'a Options,
     client: Client,
     log: &'a mut InvocationLog,
     ctx: Context,
@@ -120,17 +120,33 @@ pub(crate) struct Runner<'a> {
     /// clickhouse-client sends them. A `SET` of the same setting in the test
     /// removes it from here, because the session then holds the value.
     settings: BTreeMap<String, String>,
-    /// The value of the last `SET dialect`.
+    /// The command-line query parameters (`--param_<name>`) that go with each
+    /// query. A `SET param_<name>` removes the parameter from here, because the
+    /// session then holds the value.
+    params: BTreeMap<String, String>,
+    /// The query parameters of the `SET param_<name>` statements. As in
+    /// clickhouse-client, they replace the command-line values, also for
+    /// `USE {name:Identifier}`.
+    set_params: BTreeMap<String, String>,
+    /// The value of the last `SET dialect` (empty: the default, SQL).
     dialect: String,
     /// Set by `SET implicit_select = 1`, with which an expression alone
     /// (`1 + 2`) is a query.
     implicit: bool,
     /// `throw_if_no_data_to_insert`, from the command line or a `SET`.
     throw_if_no_data: bool,
+    /// `async_insert`, from the command line or a `SET`. clickhouse-client
+    /// reads it to refuse an INSERT with inline data and data in stdin.
+    async_insert: bool,
+    /// stdin is a terminal: clickhouse-client does not look for data there
+    /// for an INSERT with inline data.
+    stdin_terminal: bool,
+    /// The data that was read from stdin and not sent yet.
+    stdin: Option<Vec<u8>>,
 }
 
 impl<'a> Runner<'a> {
-    pub(crate) fn new(opts: &'a Options, log: &'a mut InvocationLog) -> Self {
+    pub(crate) fn new(opts: &Options, log: &'a mut InvocationLog, stdin_terminal: bool) -> Self {
         let session_id = new_session_id();
         log.add("session_id", &session_id);
         // `main` stops before this with `--secure` (no TLS feature), so the
@@ -152,14 +168,18 @@ impl<'a> Runner<'a> {
             .with_database(opts.database.clone())
             .with_setting("session_id", session_id);
         Runner {
-            opts,
             client,
             log,
             ctx: Context::default(),
             settings: opts.settings.clone(),
+            params: opts.params.clone(),
+            set_params: BTreeMap::new(),
             dialect: String::new(),
             implicit: false,
             throw_if_no_data: opts.throw_if_no_data_to_insert,
+            async_insert: opts.async_insert,
+            stdin_terminal,
+            stdin: None,
         }
     }
 
@@ -196,6 +216,8 @@ impl<'a> Runner<'a> {
         };
         let result = if st.needs_data {
             self.insert_data(&st.sql, data).await
+        } else if st.inline_data && self.stdin_has_data(data)? {
+            Err(self.inline_and_stdin_data())
         } else {
             self.execute(&st.sql, &mut output).await
         };
@@ -284,7 +306,6 @@ impl<'a> Runner<'a> {
         // The raw value of a parameter, as clickhouse-client sends it.
         // `Query::param` would escape a string value.
         let params = self
-            .opts
             .params
             .iter()
             .map(|(n, v)| (format!("param_{n}"), v.clone()));
@@ -296,13 +317,12 @@ impl<'a> Runner<'a> {
     /// with no data the INSERT fails with NO_DATA_TO_INSERT, or does nothing
     /// when `throw_if_no_data_to_insert` is 0. The data goes with
     /// `Client::insert_formatted_with()`; the server reads the query from the
-    /// URL and the data from the request body. (clickhouse-client also takes
-    /// stdin after inline data, or refuses both with `async_insert`; the shim
-    /// sends only the inline data of such an INSERT.)
+    /// URL and the data from the request body.
     async fn insert_data(&mut self, sql: &str, data: &mut dyn Read) -> Result<(), Failure> {
-        let mut bytes = Vec::new();
-        data.read_to_end(&mut bytes)
-            .map_err(|e| Failure::Other(format!("read stdin: {e}")))?;
+        let bytes = match self.stdin.take() {
+            Some(bytes) => bytes,
+            None => read_stdin(data)?,
+        };
         self.log.add("stdin_data_bytes", &bytes.len().to_string());
         if bytes.is_empty() {
             if !self.throw_if_no_data {
@@ -323,6 +343,41 @@ impl<'a> Runner<'a> {
         insert.send(bytes.into()).await?;
         insert.end().await?;
         Ok(())
+    }
+
+    /// Tells whether stdin has data for an INSERT with inline data. As
+    /// clickhouse-client, it does not look at a terminal, and the data stays
+    /// for the next INSERT that has no data in its text.
+    fn stdin_has_data(&mut self, data: &mut dyn Read) -> Result<bool, Failure> {
+        if self.stdin_terminal {
+            return Ok(false);
+        }
+        if self.stdin.is_none() {
+            self.stdin = Some(read_stdin(data)?);
+        }
+        Ok(self.stdin.as_ref().is_some_and(|b| !b.is_empty()))
+    }
+
+    /// The failure of an INSERT with inline data when stdin also has data.
+    /// clickhouse-client refuses an asynchronous INSERT
+    /// (`ClientBase::processParsedSingleQuery`; `async_insert` is 1 by
+    /// default), and sends both data otherwise. The shim does not send both
+    /// (one HTTP body of the two needs a separator that depends on the
+    /// format), so it stops with an error of its own there.
+    fn inline_and_stdin_data(&self) -> Failure {
+        if self.async_insert {
+            return Failure::Client {
+                code: NOT_IMPLEMENTED,
+                message: "Code: 48. DB::Exception: Processing async inserts with both inlined and \
+                          external data (from stdin or infile) is not supported. (NOT_IMPLEMENTED)"
+                    .to_owned(),
+            };
+        }
+        Failure::Other(
+            "clickhouse-test-runner: an INSERT with inline data and data in stdin is not \
+             supported with async_insert = 0 (clickhouse-client inserts both)"
+                .to_owned(),
+        )
     }
 
     /// Runs one statement and writes its result to `out`, block by block.
@@ -470,7 +525,9 @@ impl<'a> Runner<'a> {
     fn after_success(&mut self, sql: &str) -> Result<(), Failure> {
         match leading_keyword(sql).as_str() {
             "USE" => {
-                let db = parse_use_database(sql, &self.opts.params).ok_or_else(|| {
+                let mut params = self.params.clone();
+                params.extend(self.set_params.clone());
+                let db = parse_use_database(sql, &params).ok_or_else(|| {
                     Failure::Other(format!(
                         "clickhouse-test-runner: cannot read the database name of {sql:?}"
                     ))
@@ -483,12 +540,22 @@ impl<'a> Runner<'a> {
             "SET" => {
                 for (name, value) in parse_set_assignments(sql) {
                     self.settings.remove(&name);
+                    if let Some(param) = name.strip_prefix("param_") {
+                        self.params.remove(param);
+                        self.set_params.insert(param.to_owned(), value);
+                        continue;
+                    }
+                    // `DEFAULT` gives the default value of the setting
+                    // (`resetSettingsToDefaultValue`), not the command-line
+                    // value.
+                    let default = value.eq_ignore_ascii_case("DEFAULT");
                     match name.as_str() {
-                        "dialect" => self.dialect = value,
-                        "implicit_select" => self.implicit = bool_setting(&value),
+                        "dialect" => self.dialect = if default { String::new() } else { value },
+                        "implicit_select" => self.implicit = !default && set_bool(&value),
                         "throw_if_no_data_to_insert" => {
-                            self.throw_if_no_data = bool_setting(&value)
+                            self.throw_if_no_data = default || set_bool(&value)
                         }
+                        "async_insert" => self.async_insert = default || set_bool(&value),
                         _ => {}
                     }
                 }
@@ -573,6 +640,36 @@ fn is_command(sql: &str) -> bool {
                 | "BACKUP"
                 | "RESTORE"
         )
+}
+
+/// Reads all of stdin.
+fn read_stdin(data: &mut dyn Read) -> Result<Vec<u8>, Failure> {
+    let mut bytes = Vec::new();
+    data.read_to_end(&mut bytes)
+        .map_err(|e| Failure::Other(format!("read stdin: {e}")))?;
+    Ok(bytes)
+}
+
+/// Reads the value of a Bool setting in a `SET` that the server accepted (a
+/// value of `parse_set_assignments`). The server takes a number as a Bool
+/// when it is 0 or 1 in any form (`00`, `0x0`, `-0`, `0.0`, `1_0` is 10 and
+/// refused), and a string or a literal `true` or `false` in any case.
+fn set_bool(value: &str) -> bool {
+    let digits = value.trim_start_matches(['+', '-']);
+    if !digits.starts_with(|c: char| c.is_ascii_digit() || c == '.') {
+        return bool_setting(value);
+    }
+    let lower = digits.to_ascii_lowercase();
+    let mantissa = if let Some(hex) = lower.strip_prefix("0x") {
+        hex
+    } else if let Some(bin) = lower.strip_prefix("0b") {
+        bin
+    } else {
+        lower.split('e').next().unwrap_or_default()
+    };
+    mantissa
+        .bytes()
+        .any(|c| c.is_ascii_alphanumeric() && c != b'0')
 }
 
 fn new_session_id() -> String {
@@ -675,31 +772,50 @@ fn without_comments(sql: &str) -> String {
 }
 
 /// Returns the settings that a `SET a = 1, b = 'x'` statement assigns, with
-/// their values (string values without quotes). Comments can come between the
-/// tokens, and a name can be quoted (`` SET `max_threads` = 1 ``).
+/// their values as the parser reads them: a string without its quotes and
+/// escapes, a quoted name without its quotes, other values as they are. A
+/// setting with no value is `1` (`SET async_insert`: a Bool setting is true).
+/// Comments can come between the tokens, and a name can be quoted (`` SET
+/// `max_threads` = 1 ``). A statement that is not a list of assignments
+/// (`SET ROLE r1, r2`) gives no setting.
 pub(crate) fn parse_set_assignments(sql: &str) -> BTreeMap<String, String> {
     let sql = without_comments(sql);
     let i = skip_whitespace_and_comments(sql.as_bytes(), 0) + "SET".len();
     let body = sql.get(i..).unwrap_or("").trim();
     let body = body.strip_suffix(';').unwrap_or(body);
     let mut out = BTreeMap::new();
+    let mut assignments = true;
     let mut add = |part: &str| {
-        if let Some((name, value)) = part.split_once('=') {
-            let name = name.trim();
-            let Some(name) = (match name.as_bytes().first() {
-                Some(b'`' | b'"') => unquote_identifier(name),
-                _ => Some(unicode_unquoted(name, true).unwrap_or(name).to_owned()),
-            }) else {
+        let (name, value) = match part.split_once('=') {
+            Some((name, value)) => (name.trim(), Some(value.trim())),
+            None => (part.trim(), None),
+        };
+        let quoted = matches!(name.as_bytes().first(), Some(b'`' | b'"'));
+        if value.is_none() && !quoted && unicode_unquoted(name, true).is_none() {
+            // A setting with no value is one name.
+            let b = name.as_bytes();
+            if name.is_empty() || word_end(b, 0) != b.len() {
+                assignments = false;
                 return;
-            };
-            let value = value.trim();
-            let value = if value.len() >= 2 && value.starts_with('\'') && value.ends_with('\'') {
-                &value[1..value.len() - 1]
-            } else {
-                unicode_unquoted(value, false).unwrap_or(value)
-            };
-            out.insert(name, value.to_owned());
+            }
         }
+        let Some(name) = (match quoted {
+            true => unquote_identifier(name),
+            false => Some(unicode_unquoted(name, true).unwrap_or(name).to_owned()),
+        }) else {
+            return;
+        };
+        let value = match value {
+            None => "1".to_owned(),
+            Some(v) => match v.as_bytes().first() {
+                Some(b'\'' | b'`' | b'"') => unquote_identifier(v).unwrap_or_else(|| v.to_owned()),
+                _ => unicode_unquoted(v, false)
+                    .or_else(|| unicode_unquoted(v, true))
+                    .unwrap_or(v)
+                    .to_owned(),
+            },
+        };
+        out.insert(name, value);
     };
     let b = body.as_bytes();
     let (mut depth, mut start, mut j) = (0i32, 0, 0);
@@ -713,8 +829,8 @@ pub(crate) fn parse_set_assignments(sql: &str) -> BTreeMap<String, String> {
                 j = skip_unicode_quoted(b, j);
                 continue;
             }
-            b'(' | b'[' => depth += 1,
-            b')' | b']' => depth -= 1,
+            b'(' | b'[' | b'{' => depth += 1,
+            b')' | b']' | b'}' => depth -= 1,
             b',' if depth == 0 => {
                 add(&body[start..j]);
                 start = j + 1;
@@ -724,6 +840,9 @@ pub(crate) fn parse_set_assignments(sql: &str) -> BTreeMap<String, String> {
         j += 1;
     }
     add(&body[start..]);
+    if !assignments {
+        out.clear();
+    }
     out
 }
 
@@ -820,6 +939,74 @@ mod tests {
                 ("max_threads".to_owned(), "2".to_owned()),
             ])
         );
+    }
+
+    /// Values as the parser reads them (checked with clickhouse-client
+    /// 26.10: `SET param_d = <value>; USE {d:Identifier}` uses `system`).
+    #[test]
+    fn set_values_as_the_parser_reads_them() {
+        assert_eq!(
+            parse_set_assignments(
+                "SET param_a = 'sys\\x74em', param_b = system, param_c = `system`, \
+                 param_d = “system”, param_e = 'it''s', throw_if_no_data_to_insert = DEFAULT;"
+            ),
+            BTreeMap::from([
+                ("param_a".to_owned(), "system".to_owned()),
+                ("param_b".to_owned(), "system".to_owned()),
+                ("param_c".to_owned(), "system".to_owned()),
+                ("param_d".to_owned(), "system".to_owned()),
+                ("param_e".to_owned(), "it's".to_owned()),
+                (
+                    "throw_if_no_data_to_insert".to_owned(),
+                    "DEFAULT".to_owned()
+                ),
+            ])
+        );
+        // A map is one value.
+        assert_eq!(
+            parse_set_assignments("SET param_m = {'a': [1, 2], 'b': {3: 4}}, max_threads = 1"),
+            BTreeMap::from([
+                ("max_threads".to_owned(), "1".to_owned()),
+                (
+                    "param_m".to_owned(),
+                    "{'a': [1, 2], 'b': {3: 4}}".to_owned()
+                ),
+            ])
+        );
+        // A Bool setting with no value is true.
+        assert_eq!(
+            parse_set_assignments("SET max_threads = 2, async_insert, `implicit_select`"),
+            BTreeMap::from([
+                ("async_insert".to_owned(), "1".to_owned()),
+                ("implicit_select".to_owned(), "1".to_owned()),
+                ("max_threads".to_owned(), "2".to_owned()),
+            ])
+        );
+        // Not settings.
+        for sql in [
+            "SET ROLE r1, r2",
+            "SET DEFAULT ROLE r1 TO u",
+            "SET TRANSACTION SNAPSHOT 1",
+        ] {
+            assert_eq!(parse_set_assignments(sql), BTreeMap::new(), "{sql}");
+        }
+    }
+
+    /// The values that the server 26.10 takes for a Bool setting, and what
+    /// `getSetting` then gives.
+    #[test]
+    fn bool_values_of_set() {
+        for value in [
+            "0", "00", "0x0", "0X00", "0b0", "0.0", "0e0", "0E5", "-0", "+0", "0_0", "false",
+            "FALSE", "False",
+        ] {
+            assert!(!set_bool(value), "{value}");
+        }
+        for value in [
+            "1", "01", "0x1", "0b1", "1.0", "1e0", "true", "TRUE", "True",
+        ] {
+            assert!(set_bool(value), "{value}");
+        }
     }
 
     #[test]

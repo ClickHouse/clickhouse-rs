@@ -94,9 +94,10 @@ if (( retries == 0 )); then
 fi
 
 # RETRY_FAILED=<n>: run the failed tests again, at most n times. A test that
-# passes on a retry is reported as a warning; a test that fails on every
-# attempt fails the run. Use it only for a known client bug that makes random
-# tests fail; do not use it to grow or check the allowlist.
+# passes on a retry is reported as a warning; a test that does not report OK
+# on a retry (it fails, is skipped, or has no result) stays failed, and fails
+# the run. Use it only for a known client bug that makes random tests fail; do
+# not use it to grow or check the allowlist.
 
 # run_attempt <log> runs the runner on the current selectors and sets
 # attempt_status, attempt_failed and attempt_passed.
@@ -118,22 +119,37 @@ log="$(mktemp)"
 trap 'rm -f "${log}"' EXIT
 runner_args=("$@")
 run_attempt "${log}" "${runner_args[@]}"
+if (( attempt_status != 0 )) && [[ ${#attempt_failed[@]} -eq 0 ]]; then
+  echo "Error: the run failed (exit code ${attempt_status}), but no test failed. See the output above." >&2
+  exit "${attempt_status}"
+fi
+# The failed tests that did not report OK on a retry yet.
+pending=("${attempt_failed[@]}")
 passed_on_retry=""
 attempt=0
-while (( attempt_status != 0 && attempt < retries )); do
-  if [[ ${#attempt_failed[@]} -eq 0 ]]; then
-    echo "Error: the run failed (exit code ${attempt_status}), but no test failed. See the output above." >&2
-    exit "${attempt_status}"
-  fi
+while (( ${#pending[@]} > 0 && attempt < retries )); do
   attempt=$(( attempt + 1 ))
-  echo "Retry ${attempt}/${retries}: ${#attempt_failed[@]} failed test(s): ${attempt_failed[*]}" >&2
-  build_selectors "${attempt_failed[@]}"
+  echo "Retry ${attempt}/${retries}: ${#pending[@]} failed test(s): ${pending[*]}" >&2
+  build_selectors "${pending[@]}"
   run_attempt "${log}" "${runner_args[@]}"
-  passed_on_retry="${passed_on_retry}${attempt_passed}"
+  still_failed=()
+  for t in "${pending[@]}"; do
+    if [[ " ${attempt_passed} " == *" ${t} "* ]]; then
+      passed_on_retry="${passed_on_retry}${t} "
+    else
+      still_failed+=("${t}")
+    fi
+  done
+  pending=("${still_failed[@]}")
 done
 
 if [[ -n "${passed_on_retry}" ]]; then
   msg="These tests failed and then passed on a retry: ${passed_on_retry}"
   if [[ -n "${GITHUB_ACTIONS:-}" ]]; then echo "::warning::${msg}"; else echo "Warning: ${msg}" >&2; fi
+fi
+if [[ ${#pending[@]} -gt 0 ]]; then
+  echo "Error: ${#pending[@]} test(s) did not pass on a retry: ${pending[*]}" >&2
+  if (( attempt_status != 0 )); then exit "${attempt_status}"; fi
+  exit 1
 fi
 exit "${attempt_status}"

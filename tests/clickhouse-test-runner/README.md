@@ -130,7 +130,7 @@ Relative paths in this table are relative to `tests/clickhouse-test-runner/`.
 | `UPSTREAM_TEST_LIST` | `allowlist.txt` | The file with the tests to run. |
 | `SHARD_INDEX`, `SHARD_TOTAL` | `1`, `1` | Run only shard `SHARD_INDEX` of `SHARD_TOTAL` round-robin shards of the list. |
 | `KNOWN_FAILURES` | (none) | Run the known failures of these groups (comma-separated IDs, or `all`) instead of the allowlist. |
-| `RETRY_FAILED` | `0` | Run the failed tests again, at most this many times. A test that passes on a retry is a warning. Do not use it to grow or check the allowlist. |
+| `RETRY_FAILED` | `0` | Run the failed tests again, at most this many times. A test that passes on a retry is a warning. A test that does not report `OK` on a retry (it fails, is skipped, or has no result) stays failed. Do not use it to grow or check the allowlist. |
 | `CLICKHOUSE_CLIENT_CLI_LOG` | (none) | A file. Each invocation of the program adds its arguments (the `--password` value hidden), statements and errors to it. |
 | `CLICKHOUSE_HOST` | `localhost` | The server host, for the runner and for the version check. |
 | `CLICKHOUSE_PORT_TCP`, `CLICKHOUSE_PORT_HTTP` | `9000`, `8123` | The ports of the server. The runner gives `--port=$CLICKHOUSE_PORT_TCP`; the program uses `CLICKHOUSE_PORT_HTTP` for it. |
@@ -287,7 +287,15 @@ tests read their own queries from `system.query_log`.
   sends the query and the data with `Client::insert_formatted_with()`. With
   no data in stdin (always when the statements come from stdin), the
   `INSERT` fails with `NO_DATA_TO_INSERT`, or does nothing when
-  `throw_if_no_data_to_insert` is 0 (on the command line or in a `SET`). The
+  `throw_if_no_data_to_insert` is 0 (on the command line or in a `SET`).
+  With `--query`, an `INSERT` with data in its text also looks at stdin
+  (when it is not a terminal), as in `clickhouse-client`: with data there
+  and `async_insert` 1 (the default; on the command line or in a `SET`), it
+  fails with `NOT_IMPLEMENTED`, and the data stays for the next `INSERT`
+  with no data in its text. With `async_insert` 0, `clickhouse-client`
+  inserts both data; the program does not send both, and stops with an
+  error of its own. It does not read `async_insert` in the `SETTINGS` of
+  the `INSERT`. The
   program reads the parts of an `INSERT` in the order of the ClickHouse parser
   (table, columns, `FROM INFILE`, `SETTINGS`, then `VALUES`, `FORMAT` or a
   query; `PARTITION BY` after a table function); an `INSERT` that the parser
@@ -365,10 +373,16 @@ tests read their own queries from `system.query_log`.
   `max_insert_threads`, `max_threads` and `send_logs_level` go to the server,
   with each query (`Query::with_setting`), as in `clickhouse-client`. A `SET`
   of the same setting in the test replaces the command-line value. The
-  program reads `throw_if_no_data_to_insert` itself, as `clickhouse-client`.
-  `--param_<name>=<value>` gives a query parameter
+  program reads `throw_if_no_data_to_insert` and `async_insert` itself, as
+  `clickhouse-client`. It reads the value of a `SET` as the parser does: a
+  string without its quotes and escapes; `DEFAULT` is the default of the
+  setting (not the command-line value); a Bool is `0` or `1` in any number
+  form (`00`, `0x0`), `true` or `false`, or no value (`SET async_insert` is
+  true). `--param_<name>=<value>` gives a query parameter
   (`Query::with_setting("param_<name>", value)`, the raw value, as
-  `clickhouse-client` sends it).
+  `clickhouse-client` sends it). A `SET param_<name> = ...` replaces it: the
+  session holds the new value, so the parameter no longer goes with each
+  query, and `USE {name:Identifier}` uses the new value.
 - **Errors.** An unexpected error stops the program. It writes the error to
   stderr (a server error with its code and name), and the exit code is the
   error code modulo 256 (or 1). The program writes each block of a result

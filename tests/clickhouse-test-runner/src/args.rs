@@ -21,6 +21,9 @@ pub(crate) struct Options {
     /// `--throw_if_no_data_to_insert`: an INSERT with no data fails (the
     /// default) or does nothing.
     pub(crate) throw_if_no_data_to_insert: bool,
+    /// `--async_insert` (1 by default): clickhouse-client then refuses an
+    /// INSERT with inline data when stdin also has data.
+    pub(crate) async_insert: bool,
 }
 
 impl Default for Options {
@@ -37,6 +40,7 @@ impl Default for Options {
             settings: BTreeMap::new(),
             params: BTreeMap::new(),
             throw_if_no_data_to_insert: true,
+            async_insert: true,
         }
     }
 }
@@ -217,6 +221,10 @@ pub(crate) fn parse_args(argv: &[String]) -> Result<Options, String> {
                 if setting == "throw_if_no_data_to_insert" {
                     // clickhouse-client checks it itself.
                     opts.throw_if_no_data_to_insert = bool_setting(&value);
+                } else if setting == "async_insert" {
+                    // The shim reads it only for an INSERT with inline data
+                    // and data in stdin (`Runner`).
+                    opts.async_insert = bool_setting(&value);
                 } else if SERVER_SETTINGS.contains(&setting.as_str()) {
                     opts.settings.insert(setting, value);
                 }

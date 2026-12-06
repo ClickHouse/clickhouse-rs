@@ -21,6 +21,10 @@ pub(crate) struct Statement {
     /// in the text. clickhouse-client sends stdin as its data
     /// (`ClientBase::processInsertQuery`).
     pub(crate) needs_data: bool,
+    /// An INSERT with data in its text (inline data). clickhouse-client also
+    /// reads stdin for it, or refuses the INSERT when stdin has data and the
+    /// INSERT is asynchronous (`ClientBase::processParsedSingleQuery`).
+    pub(crate) inline_data: bool,
 }
 
 /// Splits a script into statements.
@@ -115,11 +119,17 @@ pub(crate) fn split_statements(text: &str) -> Vec<Statement> {
             End::Sql => values_without_data(sql),
             End::Unparsable => false,
         } && !from_infile(sql);
+        let inline_data = match kind {
+            End::Data { .. } => !needs_data,
+            End::Sql => values_data(sql) == Some(true),
+            End::Unparsable => false,
+        };
         out.push(Statement {
             sql: sql.to_owned(),
             full: full.to_owned(),
             hint,
             needs_data,
+            inline_data,
         });
     }
 }
@@ -613,34 +623,44 @@ fn from_infile(sql: &str) -> bool {
 /// excessive ';' symbol before data for INSERT", SYNTAX_ERROR), so the server
 /// gives that error.
 fn values_without_data(sql: &str) -> bool {
+    values_data(sql) == Some(false)
+}
+
+/// Tells whether `sql` is an INSERT that takes data in the `Values` format
+/// (VALUES, `FORMAT Values`, or a query with `input` that ends with `FORMAT
+/// Values`) and, if so, whether its text has the data: `Some(false)` as
+/// `values_without_data` says, `Some(true)` when data follows. A `;` just
+/// after `FORMAT Values` is a syntax error, not data: `None`.
+fn values_data(sql: &str) -> Option<bool> {
     let b = sql.as_bytes();
-    match insert_body(sql) {
-        Some(InsertBody::Values(end)) => {
+    // The data of `FORMAT Values` (clickhouse-client compares the name with
+    // case) starts after the spaces and one line end; a comment there is
+    // data.
+    let format_values = |format_end: usize| {
+        let (name, j, _) = read_identifier(sql, format_end)?;
+        if name != "Values" || b.get(j) == Some(&b';') {
+            return None;
+        }
+        Some(parser_data_start(b, j) < b.len())
+    };
+    match insert_body(sql)? {
+        InsertBody::Values(end) => {
             let rest = skip_whitespace_and_comments(b, end);
-            rest == b.len() || b[rest..] == *b";"
+            Some(rest < b.len() && b[rest..] != *b";")
         }
-        Some(InsertBody::Format(p)) => {
-            // `FORMAT Values` (clickhouse-client compares the name with
-            // case). Its data starts after the spaces and one line end; a
-            // comment there is data.
-            read_identifier(sql, p + "FORMAT".len())
-                .is_some_and(|(name, j, _)| name == "Values" && parser_data_start(b, j) == b.len())
-        }
-        Some(InsertBody::Query) => {
+        InsertBody::Format(p) => format_values(p + "FORMAT".len()),
+        InsertBody::Query => {
             // An INSERT of a query takes data only through `input`, after
             // the `FORMAT Values` that ends the query.
-            calls_input(sql)
-                && top_level_words(sql)
-                    .iter()
-                    .rfind(|w| w.eq_ignore_ascii_case("FORMAT"))
-                    .and_then(|w| {
-                        read_identifier(sql, w.as_ptr() as usize - sql.as_ptr() as usize + w.len())
-                    })
-                    .is_some_and(|(name, end, _)| {
-                        name == "Values" && parser_data_start(b, end) == b.len()
-                    })
+            if !calls_input(sql) {
+                return None;
+            }
+            let w = top_level_words(sql)
+                .into_iter()
+                .rfind(|w| w.eq_ignore_ascii_case("FORMAT"))?;
+            format_values(w.as_ptr() as usize - sql.as_ptr() as usize + w.len())
         }
-        Some(InsertBody::Infile) | None => false,
+        InsertBody::Infile => None,
     }
 }
 
@@ -1448,6 +1468,59 @@ mod tests {
     /// rules are those of `ParserInsertQuery` (ClickHouse 26.10); each `true`
     /// case reads stdin in clickhouse-client 26.10, or fails with
     /// NO_DATA_TO_INSERT when stdin is empty.
+    /// An INSERT with data in its text. With data in stdin too,
+    /// clickhouse-client 26.10 refuses it (NOT_IMPLEMENTED, `async_insert`
+    /// is 1 by default) or inserts both.
+    #[test]
+    fn insert_inline_data() {
+        let cases: &[(&str, &[bool])] = &[
+            ("INSERT INTO t VALUES (1)", &[true]),
+            ("INSERT INTO t VALUES (1); SELECT 1", &[true, false]),
+            (
+                "INSERT INTO t (v) SETTINGS async_insert = 0 VALUES (1)",
+                &[true],
+            ),
+            ("INSERT INTO t FORMAT CSV\n1\n", &[true]),
+            ("INSERT INTO t FORMAT CSV 1", &[true]),
+            ("INSERT INTO t FORMAT CSV\n1\n\nSELECT 1", &[true, false]),
+            ("INSERT INTO t FORMAT Values (1)", &[true]),
+            ("INSERT INTO t FORMAT Values -- c", &[true]),
+            (
+                "INSERT INTO t SELECT x FROM input('x UInt8') FORMAT CSV\n1\n",
+                &[true],
+            ),
+            (
+                "INSERT INTO t SELECT x FROM input('x UInt8') FORMAT Values (1)",
+                &[true],
+            ),
+            // No data in the text.
+            ("INSERT INTO t VALUES", &[false]),
+            ("INSERT INTO t VALUES ;", &[false]),
+            ("INSERT INTO t FORMAT CSV", &[false]),
+            ("INSERT INTO t FORMAT Values", &[false]),
+            (
+                "INSERT INTO t SELECT x FROM input('x UInt8') FORMAT CSV",
+                &[false],
+            ),
+            ("INSERT INTO t SELECT 1", &[false]),
+            ("INSERT INTO t SELECT * FROM s FORMAT CSV", &[false]),
+            ("INSERT INTO t FROM INFILE 'f' FORMAT CSV", &[false]),
+            ("INSERT INTO t FROM INFILE 'f' FORMAT Values (1)", &[false]),
+            // A syntax error: `;` just after the format name.
+            ("INSERT INTO t FORMAT Values; SELECT 7", &[false, false]),
+            ("INSERT INTO t FORMAT CSV; SELECT 7", &[false, false]),
+            ("EXPLAIN INSERT INTO t VALUES (1)", &[false]),
+            ("SELECT 'VALUES (1)'", &[false]),
+        ];
+        for (input, want) in cases {
+            let got: Vec<bool> = split_statements(input)
+                .iter()
+                .map(|s| s.inline_data)
+                .collect();
+            assert_eq!(got, *want, "{input:?}");
+        }
+    }
+
     #[test]
     fn insert_needs_data() {
         let cases: &[(&str, &[bool])] = &[

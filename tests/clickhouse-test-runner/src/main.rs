@@ -27,19 +27,35 @@ use crate::hint::error_name;
 use crate::log::{InvocationLog, LOG_PATH_ENV};
 use crate::runner::{Failure, Runner};
 use crate::split::split_statements;
-use std::io::{Read, Write};
+use std::io::{IsTerminal, Read, Write};
 
 fn main() {
     let argv: Vec<String> = std::env::args().skip(1).collect();
-    let code = run(
+    let stdin = std::io::stdin();
+    let terminal = stdin.is_terminal();
+    let code = run_input(
         &argv,
-        &mut std::io::stdin().lock(),
+        std::env::var(LOG_PATH_ENV).ok(),
+        Input {
+            stdin: &mut stdin.lock(),
+            terminal,
+        },
         &mut std::io::stdout().lock(),
         &mut std::io::stderr().lock(),
     );
     std::process::exit(code);
 }
 
+/// stdin, and whether it is a terminal: as clickhouse-client, the program
+/// looks for data in stdin for an INSERT with inline data only when it is not
+/// a terminal.
+struct Input<'a> {
+    stdin: &'a mut dyn Read,
+    terminal: bool,
+}
+
+/// Runs the program, with a stdin that is not a terminal (for the tests).
+#[cfg(test)]
 pub(crate) fn run(
     argv: &[String],
     stdin: &mut dyn Read,
@@ -58,6 +74,7 @@ pub(crate) fn run(
 /// `run` with the path of the invocation log (`None`: no log). The tests give
 /// the path here, because to set the environment variable is not safe while
 /// other tests run.
+#[cfg(test)]
 pub(crate) fn run_with_log(
     argv: &[String],
     log_path: Option<String>,
@@ -65,6 +82,28 @@ pub(crate) fn run_with_log(
     stdout: &mut dyn Write,
     stderr: &mut dyn Write,
 ) -> i32 {
+    run_input(
+        argv,
+        log_path,
+        Input {
+            stdin,
+            terminal: false,
+        },
+        stdout,
+        stderr,
+    )
+}
+
+/// Runs one invocation of the program and returns its exit code. The log
+/// goes to `log_path` (`None`: no log).
+fn run_input(
+    argv: &[String],
+    log_path: Option<String>,
+    input: Input<'_>,
+    stdout: &mut dyn Write,
+    stderr: &mut dyn Write,
+) -> i32 {
+    let stdin = input.stdin;
     if argv.first().map(String::as_str) == Some("extract-from-config") {
         return extract_from_config(&argv[1..], stdout);
     }
@@ -149,7 +188,7 @@ pub(crate) fn run_with_log(
         &mut no_data
     };
     let result = {
-        let mut runner = Runner::new(&opts, &mut log);
+        let mut runner = Runner::new(&opts, &mut log, input.terminal);
         runtime.block_on(runner.run(&stmts, stdout, data))
     };
     match result {

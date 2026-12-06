@@ -1026,3 +1026,136 @@ fn log_hides_the_password() {
         assert!(log.contains("\nquery=SELECT 1\n"), "{log}");
     }
 }
+
+/// The session state that a `SET` changes as clickhouse-client reads it: a
+/// query parameter for `USE`, `DEFAULT`, and the forms of a Bool value. The
+/// values are the results of clickhouse-client 26.10 for the same input.
+#[test]
+fn set_values_of_the_session() {
+    if !live() {
+        return;
+    }
+    // A `SET param_...` replaces the command-line value, also for USE.
+    let script = "SET param_d = 'system'; SELECT {d:String}; USE {d:Identifier}; \
+                  SELECT currentDatabase();";
+    let (got, err, code) = shim_args(&["--param_d=default"], script);
+    assert_eq!((got.as_str(), code), ("system\nsystem\n", 0), "{err}");
+    for value in ["'sys\\x74em'", "system", "`system`", "“system”"] {
+        let script =
+            format!("SET param_d = {value}; USE {{d:Identifier}}; SELECT currentDatabase();");
+        let (got, err, code) = shim(&script);
+        assert_eq!((got.as_str(), code), ("system\n", 0), "{value}: {err}");
+    }
+
+    // `SET dialect = DEFAULT` gives SQL again.
+    for script in [
+        "SET dialect = DEFAULT; SELECT 7 FORMAT TSVWithNames;",
+        "SET dialect = 'kusto'; SET dialect = default; SELECT 7 FORMAT TSVWithNames;",
+    ] {
+        let (got, err, code) = shim(script);
+        assert_eq!((got.as_str(), code), ("7\n7\n", 0), "{script}: {err}");
+    }
+
+    // A Bool value: a number that is 0 or 1 in any form.
+    for value in ["00", "0x0", "-0", "0.0", "'0'", "'FALSE'"] {
+        let script = format!(
+            "CREATE TEMPORARY TABLE x (v UInt8); SET throw_if_no_data_to_insert = {value}; \
+             INSERT INTO x VALUES; SELECT count() FROM x;"
+        );
+        let (got, err, code) = shim(&script);
+        assert_eq!((got.as_str(), code), ("0\n", 0), "{value}: {err}");
+    }
+    let (got, err, code) = shim("SET implicit_select = 0x1; 1 + 1");
+    assert_eq!((got.as_str(), code), ("2\n", 0), "{err}");
+
+    // DEFAULT is the default of the setting, not the command-line value.
+    let script = "CREATE TEMPORARY TABLE x (v UInt8); \
+                  SET throw_if_no_data_to_insert = DEFAULT; INSERT INTO x VALUES; SELECT 1;";
+    let (got, err, code) = shim_args(&["--throw_if_no_data_to_insert=0"], script);
+    assert_eq!((got.as_str(), code), ("", 108), "{err}");
+    let script = "SET implicit_select = 1; SELECT 5; SET implicit_select = DEFAULT; 1 + 1";
+    let (got, err, code) = shim(script);
+    assert_eq!((got.as_str(), code), ("5\n", 62), "{err}");
+
+    // A Bool setting with no value is true (the syntax of newer servers).
+    if on_pinned_server() {
+        let script = "CREATE TEMPORARY TABLE x (v UInt8); SET throw_if_no_data_to_insert = 0; \
+                      SET throw_if_no_data_to_insert; INSERT INTO x VALUES; SELECT 1;";
+        let (got, err, code) = shim(script);
+        assert_eq!((got.as_str(), code), ("", 108), "{err}");
+    }
+}
+
+/// An INSERT with inline data when stdin also has data (`--query`):
+/// clickhouse-client refuses an asynchronous INSERT (`async_insert` is 1 by
+/// default) with NOT_IMPLEMENTED, and inserts both data otherwise. The shim
+/// does not send both: it stops with an error of its own there. The values
+/// are the results of clickhouse-client 26.10 for the same input.
+#[test]
+fn inline_data_and_stdin() {
+    if !live() {
+        return;
+    }
+    let create = "CREATE TEMPORARY TABLE x (v UInt8);";
+    let refused = |args: &[&str], script: &str, stdin: &[u8]| {
+        let (got, err, code) = shim_stdin(&[args, &["--query", script]].concat(), stdin);
+        assert_eq!((got.as_str(), code), ("", 48), "{script}: {err}");
+        assert!(
+            err.contains(
+                "Processing async inserts with both inlined and external data (from stdin or \
+                 infile) is not supported. (NOT_IMPLEMENTED)"
+            ),
+            "{script}: {err}"
+        );
+    };
+    refused(
+        &[],
+        &format!("{create} INSERT INTO x VALUES (1); SELECT v FROM x"),
+        b"(2)",
+    );
+    refused(
+        &[],
+        &format!("{create} INSERT INTO x FORMAT CSV\n1\n"),
+        b"2\n",
+    );
+    refused(
+        &["--async_insert=0"],
+        &format!("{create} SET async_insert = DEFAULT; INSERT INTO x VALUES (1);"),
+        b"(2)",
+    );
+
+    // The data stays in stdin for the next INSERT with no data in its text.
+    let script = format!(
+        "{create} INSERT INTO x VALUES (1); -- {{ clientError NOT_IMPLEMENTED }}\n\
+         INSERT INTO x VALUES; SELECT v FROM x"
+    );
+    let (got, err, code) = shim_stdin(&["--query", &script], b"(2)");
+    assert_eq!((got.as_str(), code), ("2\n", 0), "{err}");
+
+    // No data in stdin, or an INSERT that takes no data: only the query runs.
+    for (script, stdin) in [
+        (
+            format!("{create} INSERT INTO x VALUES (1); SELECT v FROM x"),
+            &b""[..],
+        ),
+        (
+            format!("{create} INSERT INTO x SELECT 1; SELECT v FROM x"),
+            b"(2)",
+        ),
+    ] {
+        let (got, err, code) = shim_stdin(&["--query", &script], stdin);
+        assert_eq!((got.as_str(), code), ("1\n", 0), "{script}: {err}");
+    }
+
+    // A synchronous INSERT: clickhouse-client gives `1\n2\n`; the shim stops
+    // and inserts nothing.
+    for (args, set) in [
+        (&["--async_insert=0"][..], ""),
+        (&[][..], "SET async_insert = 00;"),
+    ] {
+        let script = format!("{create} {set} INSERT INTO x VALUES (1); SELECT v FROM x");
+        let (got, err, code) = shim_stdin(&[args, &["--query", &script]].concat(), b"(2)");
+        assert_eq!((got.as_str(), code), ("", 1), "{script}: {err}");
+        assert!(err.contains("not supported with async_insert = 0"), "{err}");
+    }
+}
