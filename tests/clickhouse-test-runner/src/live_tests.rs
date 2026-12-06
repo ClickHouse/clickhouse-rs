@@ -884,7 +884,6 @@ fn lexer_and_insert_forms() {
     // data and `throw_if_no_data_to_insert` 0.
     for query in [
         format!("INSERT INTO {t} typo VALUES"),
-        format!("INSERT INTO {t} SETTINGS max_threads = 1 typo VALUES"),
         format!("INSERT INTO default.{t}.x VALUES"),
     ] {
         let (_, err, code) =

@@ -242,16 +242,15 @@ tests read their own queries from `system.query_log`.
   parentheses, a FROM-first query) takes inline data only with the table
   function `input`, at the `FORMAT` that ends the query: after a complete
   operand, with the rules of the `FORMAT` clause of a query (see "Output
-  formats"; `SELECT v AS format FORMAT CSV`). Otherwise it ends at `;`. As in `clickhouse-client`, only `Values` with this case is the
-  `Values` format here (`FORMAT values` ends at an empty line). After
-  `FORMAT Values` a comment is data, and the
-  data of the last `INSERT` with no `;` goes to the end of the text. A `;`
-  in parentheses ends a statement that does not parse:
+  formats"; `SELECT v AS format FORMAT CSV`). Otherwise it ends at `;`. As
+  in `clickhouse-client`, only `Values` with this case is the `Values` format
+  here (`FORMAT values` ends at an empty line). After `FORMAT Values` a
+  comment is data, and the data of the last `INSERT` with no `;` goes to the
+  end of the text. A `;` in parentheses ends a statement that does not parse:
   as `clickhouse-client` after a parse error, the statement goes to the end of
-  that line, with the test hint of the line. The `-- Tags:` header is not
-  part of a statement. Every
-  statement runs, with or without `--multiquery`. The input must be UTF-8:
-  `Client::query_raw` takes the SQL as `&str`.
+  that line, with the test hint of the line. The `-- Tags:` header is not part
+  of a statement. Every statement runs, with or without `--multiquery`. The
+  input must be UTF-8: `Client::query_raw` takes the SQL as `&str`.
 - **Test hints.** `-- { serverError X }`, `-- { clientError X }` and
   `-- { error X }` (codes or names) make the error the expected result. An
   error hint in a leading comment is ignored, as upstream. A hint in the
@@ -290,11 +289,13 @@ tests read their own queries from `system.query_log`.
   `INSERT` fails with `NO_DATA_TO_INSERT`, or does nothing when
   `throw_if_no_data_to_insert` is 0 (on the command line or in a `SET`). The
   program reads the parts of an `INSERT` in the order of the ClickHouse parser
-  (table, columns, `FROM INFILE`, `SETTINGS name = value, ...`, then
-  `VALUES`, `FORMAT` or a query; `PARTITION BY` with one expression after a
-  table function); an `INSERT` that the parser refuses (`INSERT INTO t typo
-  VALUES`, `SETTINGS max_threads = 1 typo`, `db.t.x`) goes to the server,
-  which reports the error. An `INSERT ... FROM INFILE`
+  (table, columns, `FROM INFILE`, `SETTINGS`, then `VALUES`, `FORMAT` or a
+  query; `PARTITION BY` after a table function); an `INSERT` that the parser
+  refuses there (`INSERT INTO t typo VALUES`, `db.t.x`) goes to the server,
+  which reports the error. The program does not check the values of
+  `SETTINGS` or the expression of `PARTITION BY`: an error there gives
+  `NO_DATA_TO_INSERT`, or no error with `throw_if_no_data_to_insert` 0, where
+  `clickhouse-client` gives `SYNTAX_ERROR`. An `INSERT ... FROM INFILE`
   takes no data from the text or from stdin.
   After `SET dialect` to another language (KQL, PRQL, ...) or
   `SET implicit_select = 1`, more statements run with `fetch_native()`: in

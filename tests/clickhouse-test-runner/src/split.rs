@@ -355,12 +355,20 @@ fn insert_body(sql: &str) -> Option<InsertBody> {
             return None;
         }
         let mut next = t.next();
-        // `PARTITION BY <expression>`.
+        // `PARTITION BY <expression>`, up to the next clause. The expression
+        // is not checked: a reader that refuses a valid one would take the
+        // inline data and the next statements as one statement.
         if next.is_some_and(|(_, k)| k.is_word("PARTITION")) {
             if !t.next()?.1.is_word("BY") {
                 return None;
             }
-            next = Some(expression_end(&mut t)?);
+            next = t.next();
+            while let Some((_, k)) = next
+                && !starts_insert_body(k)
+                && !k.is_word("SETTINGS")
+            {
+                next = t.next();
+            }
         }
         next
     } else {
@@ -390,8 +398,15 @@ fn insert_body(sql: &str) -> Option<InsertBody> {
     {
         return Some(InsertBody::Infile);
     }
+    // `SETTINGS a = 1, ...`, up to the body. The values are not checked, for
+    // the reason of PARTITION BY.
     if next.is_some_and(|(_, k)| k.is_word("SETTINGS")) {
-        next = Some(settings_end(&mut t)?);
+        next = t.next();
+        while let Some((_, k)) = next
+            && !starts_insert_body(k)
+        {
+            next = t.next();
+        }
     }
     let (pos, tok) = next?;
     match tok {
@@ -402,100 +417,6 @@ fn insert_body(sql: &str) -> Option<InsertBody> {
         // Another token: the parser refuses the INSERT (`INSERT INTO t typo
         // VALUES`), and the server reports the error.
         _ => None,
-    }
-}
-
-/// Reads the list of `SETTINGS a = 1, ...` (`ParserSetQuery`) after the
-/// SETTINGS keyword: names (`a`, `a.b`, quoted), each with `=` and a value (a
-/// literal with an optional sign, a string, a query parameter, a map, an
-/// array or tuple, `DEFAULT`, `disk(...)`) or with no value (`= true`).
-/// Returns the token after the list, or `None` when the parser refuses it
-/// (`SETTINGS max_threads = 1 typo`) or the text ends.
-fn settings_end<'a>(t: &mut Tokens<'a>) -> Option<(usize, Tok<'a>)> {
-    loop {
-        if !matches!(t.next()?.1, Tok::Word(_) | Tok::Name) {
-            return None;
-        }
-        let mut next = t.next()?;
-        while next.1 == Tok::Punct(b'.') {
-            if !matches!(t.next()?.1, Tok::Word(_) | Tok::Name) {
-                return None;
-            }
-            next = t.next()?;
-        }
-        if next.1 == Tok::Punct(b'=') {
-            let mut value = t.next()?.1;
-            if matches!(value, Tok::Punct(b'-' | b'+')) {
-                value = t.next()?.1;
-            }
-            // `.5`
-            if value == Tok::Punct(b'.') {
-                value = t.next()?.1;
-            }
-            next = t.next()?;
-            match value {
-                Tok::Word(w) if w.eq_ignore_ascii_case("disk") => {
-                    if matches!(next.1, Tok::Group { .. }) {
-                        next = t.next()?;
-                    }
-                }
-                Tok::Word(_) | Tok::Name | Tok::Group { .. } => {}
-                Tok::Punct(_) => return None,
-            }
-        }
-        if next.1 != Tok::Punct(b',') {
-            return Some(next);
-        }
-    }
-}
-
-/// Reads the expression of `PARTITION BY` (`ParserExpressionWithOptionalAlias`
-/// with no alias without AS): operands (a word, a name or a literal, a group,
-/// a call `f(...)`) joined by operators (punctuation and the keyword
-/// operators), then `AS <alias>`. Returns the token after it, which can be the
-/// column list; `None` when the text ends. Two operands with no operator
-/// between them (`PARTITION BY v w`) end the expression at the second one,
-/// which the caller refuses.
-fn expression_end<'a>(t: &mut Tokens<'a>) -> Option<(usize, Tok<'a>)> {
-    // Words that join two operands, and words before an operand.
-    const INFIX: &[&str] = &[
-        "AND", "OR", "NOT", "IS", "IN", "LIKE", "ILIKE", "BETWEEN", "DIV", "MOD", "REGEXP",
-        "GLOBAL", "WHEN", "THEN", "ELSE",
-    ];
-    const PREFIX: &[&str] = &["NOT", "CASE", "WHEN", "THEN", "ELSE"];
-    let mut operand = true;
-    // The token before is a word: a `(` after it is a call.
-    let mut call = false;
-    loop {
-        let (pos, tok) = t.next()?;
-        let was_call = std::mem::take(&mut call);
-        if operand {
-            match tok {
-                Tok::Word(w) if is_one_of(PREFIX, w) => {}
-                Tok::Word(_) => {
-                    operand = false;
-                    call = true;
-                }
-                Tok::Name | Tok::Group { .. } => operand = false,
-                Tok::Punct(b';' | b',') => return Some((pos, tok)),
-                // A sign, or another operator that the server checks.
-                Tok::Punct(_) => {}
-            }
-            continue;
-        }
-        match tok {
-            Tok::Group { .. } if was_call => {}
-            Tok::Word(w) if w.eq_ignore_ascii_case("AS") => {
-                if !matches!(t.next()?.1, Tok::Word(_) | Tok::Name) {
-                    return None;
-                }
-                return t.next();
-            }
-            Tok::Word(w) if is_one_of(INFIX, w) => operand = true,
-            Tok::Word(w) if w.eq_ignore_ascii_case("END") => {}
-            Tok::Punct(c) if c != b';' && c != b',' => operand = true,
-            _ => return Some((pos, tok)),
-        }
     }
 }
 
@@ -570,20 +491,6 @@ impl<'a> Tokens<'a> {
                     query: group_is_query(b, i),
                 },
             ),
-            // A number: `1`, `0.5`, `1e-5`, `0x1F`.
-            _ if c.is_ascii_digit() => {
-                let mut j = word_end(b, i);
-                if b.get(j) == Some(&b'.') {
-                    j = word_end(b, j + 1);
-                }
-                if matches!(b[j - 1], b'e' | b'E')
-                    && matches!(b.get(j), Some(b'-' | b'+'))
-                    && b.get(j + 1).is_some_and(u8::is_ascii_digit)
-                {
-                    j = word_end(b, j + 1);
-                }
-                (j, Tok::Word(&self.s[i..j]))
-            }
             // The lexer of ClickHouse reads `$` as a letter of a word
             // (`$format`, `a$format`).
             _ if is_word_byte(c) || c == b'$' => {
@@ -1734,7 +1641,9 @@ mod tests {
                 &[true],
             ),
             (
-                "INSERT INTO t SETTINGS x = 0.5, y = 1e-5, z = .5, w = -1 VALUES",
+                "INSERT INTO t SETTINGS max_bytes_ratio_before_external_group_by = 0.5, \
+                 max_bytes_ratio_before_external_sort = 1e-5, \
+                 max_bytes_ratio_before_external_join = .5, max_threads = 1 VALUES",
                 &[true],
             ),
             (
@@ -1758,26 +1667,30 @@ mod tests {
             ("INSERT INTO t typo VALUES", &[false]),
             ("INSERT INTO t (a) typo VALUES", &[false]),
             ("INSERT INTO FUNCTION null('v UInt8') typo VALUES", &[false]),
-            (
-                "INSERT INTO t SETTINGS max_threads = 1 typo VALUES",
-                &[false],
-            ),
-            (
-                "INSERT INTO t SETTINGS max_threads = 1 typo FORMAT CSV",
-                &[false],
-            ),
-            (
-                "INSERT INTO t SETTINGS max_threads = 1 + 1 VALUES",
-                &[false],
-            ),
             ("INSERT INTO default.t.x VALUES", &[false]),
+            // The values of SETTINGS and the PARTITION BY expression are not
+            // checked: these forms are valid (clickhouse-client 26.10:
+            // NO_DATA_TO_INSERT).
             (
-                "INSERT INTO FUNCTION null('v UInt8') PARTITION BY v w VALUES",
-                &[false],
+                "INSERT INTO t SETTINGS param_x = a.b, \
+                 max_bytes_ratio_before_external_group_by = 0x1p-3 VALUES",
+                &[true],
             ),
             (
-                "INSERT INTO FUNCTION null('v UInt8') PARTITION BY v w z VALUES",
-                &[false],
+                "INSERT INTO FUNCTION null('v String') PARTITION BY splitByChar(',', v)[1] VALUES",
+                &[true],
+            ),
+            (
+                "INSERT INTO FUNCTION null('v String') PARTITION BY v NOT BETWEEN 'a' AND 'b' VALUES",
+                &[true],
+            ),
+            (
+                "INSERT INTO FUNCTION null('v String') PARTITION BY toDate(v) + INTERVAL 1 DAY VALUES",
+                &[true],
+            ),
+            (
+                "INSERT INTO FUNCTION null('v String') PARTITION BY DATE '2020-01-01' VALUES",
+                &[true],
             ),
         ];
         for (input, want) in cases {
