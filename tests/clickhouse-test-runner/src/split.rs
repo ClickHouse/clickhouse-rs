@@ -367,16 +367,21 @@ fn insert_body(sql: &str) -> Option<InsertBody> {
         let mut next = t.next();
         // `PARTITION BY <expression>`, up to the next clause. The expression
         // is not checked: a reader that refuses a valid one would take the
-        // inline data and the next statements as one statement.
+        // inline data and the next statements as one statement. The next
+        // clause comes only after a complete operand: the first token starts
+        // the expression (`PARTITION BY format FORMAT CSV`, `PARTITION BY
+        // (SELECT 1) SELECT 1`), and a token after an operator is in it (`x
+        // IN (SELECT 1)`, `1 + format`).
         if next.is_some_and(|(_, k)| k.is_word("PARTITION")) {
             if !t.next()?.1.is_word("BY") {
                 return None;
             }
+            let mut prev = t.next()?.1;
             next = t.next();
             while let Some((_, k)) = next
-                && !starts_insert_body(k)
-                && !k.is_word("SETTINGS")
+                && !((starts_insert_body(k) || k.is_word("SETTINGS")) && completes_operand(prev))
             {
+                prev = k;
                 next = t.next();
             }
         }
@@ -409,12 +414,18 @@ fn insert_body(sql: &str) -> Option<InsertBody> {
         return Some(InsertBody::Infile);
     }
     // `SETTINGS a = 1, ...`, up to the body. The values are not checked, for
-    // the reason of PARTITION BY.
+    // the reason of PARTITION BY. A value can be a name (`param_x = format
+    // FORMAT CSV`), so a word of the body comes only after a complete
+    // operand. A value is never in parentheses (the parser refuses `a =
+    // (SELECT 1)`), so a query in parentheses is always the body.
     if next.is_some_and(|(_, k)| k.is_word("SETTINGS")) {
+        let mut prev = t.next()?.1;
         next = t.next();
         while let Some((_, k)) = next
-            && !starts_insert_body(k)
+            && !(matches!(k, Tok::Group { query: true })
+                || (starts_insert_body(k) && completes_operand(prev)))
         {
+            prev = k;
             next = t.next();
         }
     }
@@ -437,6 +448,27 @@ fn starts_insert_body(tok: Tok<'_>) -> bool {
         Tok::Word(w) => is_one_of(&["VALUES", "FORMAT", "SELECT", "WITH", "FROM"], w),
         Tok::Group { query } => query,
         _ => false,
+    }
+}
+
+/// The words after which an operand comes in an expression of the INSERT
+/// header (`x IN (SELECT 1)`, `x IS NOT DISTINCT FROM 1`).
+const EXPRESSION_OPERATOR_KEYWORDS: &[&str] = &[
+    "AND", "OR", "NOT", "IN", "LIKE", "ILIKE", "BETWEEN", "IS", "AS", "CASE", "WHEN", "THEN",
+    "ELSE", "DIV", "MOD", "REGEXP", "INTERVAL", "GLOBAL", "ANY", "ALL", "EXISTS", "DISTINCT",
+];
+
+/// Tells whether the token `prev` of an expression of the INSERT header ends
+/// an operand, so that the next clause can follow it: a name, a literal, an
+/// alias or a group, not an operator (`1 (SELECT 1)` and `x AS w (SELECT 1)`
+/// are an expression and a query). The parser reads `x (SELECT 1)` as a
+/// function call and refuses the INSERT; here the query ends the expression,
+/// and the server reports the syntax error.
+fn completes_operand(prev: Tok<'_>) -> bool {
+    match prev {
+        Tok::Name | Tok::Group { .. } => true,
+        Tok::Word(w) => !is_one_of(EXPRESSION_OPERATOR_KEYWORDS, w),
+        Tok::Punct(_) => false,
     }
 }
 
@@ -552,10 +584,11 @@ fn group_end(b: &[u8], i: usize) -> usize {
     b.len()
 }
 
-/// Tells whether the `(` at `i` starts a query (`(SELECT 1)`, `((WITH ...`):
-/// its first word is SELECT or WITH, and a `)`, `,` or `.` does not follow it
-/// (a column named `select`, or `select.x` of a Nested column; the parser also
-/// reads `(SELECT .5)` as columns).
+/// Tells whether the `(` at `i` starts a query (`(SELECT 1)`, `((WITH ...`,
+/// `(FROM t SELECT x)`): its first word is SELECT, WITH or FROM, and a `)`,
+/// `,` or `.` does not follow it (a column named `select` or `from`, or
+/// `select.x` of a Nested column; the parser also reads `(SELECT .5)` as
+/// columns).
 fn group_is_query(b: &[u8], i: usize) -> bool {
     if b[i] != b'(' {
         return false;
@@ -571,7 +604,10 @@ fn group_is_query(b: &[u8], i: usize) -> bool {
     }
     let m = word_end(b, k);
     let word = &b[k..m];
-    if !word.eq_ignore_ascii_case(b"SELECT") && !word.eq_ignore_ascii_case(b"WITH") {
+    if !word.eq_ignore_ascii_case(b"SELECT")
+        && !word.eq_ignore_ascii_case(b"WITH")
+        && !word.eq_ignore_ascii_case(b"FROM")
+    {
         return false;
     }
     let next = skip_whitespace_and_comments(b, m);
@@ -1484,6 +1520,30 @@ mod tests {
                 "INSERT INTO t FROM INFILE 'f' FORMAT CSV\n1\n\nSELECT 7;",
                 &["INSERT INTO t FROM INFILE 'f' FORMAT CSV\n1\n\nSELECT 7;"],
             ),
+            (
+                "insert of a from-first query in parentheses takes no data",
+                "INSERT INTO t (FROM numbers(1) SELECT 1) FORMAT CSV ;\nSELECT 7;",
+                &[
+                    "INSERT INTO t (FROM numbers(1) SELECT 1) FORMAT CSV ;",
+                    "SELECT 7;",
+                ],
+            ),
+            (
+                "a subquery in partition by is in the expression",
+                "INSERT INTO FUNCTION null('x UInt8') PARTITION BY x IN (SELECT 1) FORMAT CSV\n1\n\nSELECT 7;",
+                &[
+                    "INSERT INTO FUNCTION null('x UInt8') PARTITION BY x IN (SELECT 1) FORMAT CSV\n1",
+                    "SELECT 7;",
+                ],
+            ),
+            (
+                "a setting value named format",
+                "INSERT INTO t SETTINGS param_x = format FORMAT CSV\n1\n\nSELECT 7;",
+                &[
+                    "INSERT INTO t SETTINGS param_x = format FORMAT CSV\n1",
+                    "SELECT 7;",
+                ],
+            ),
         ];
         for (name, input, want) in cases {
             assert_eq!(sqls(input), *want, "{name}");
@@ -1791,6 +1851,40 @@ mod tests {
                 "INSERT INTO FUNCTION null('v String') PARTITION BY DATE '2020-01-01' VALUES",
                 &[true],
             ),
+            // The next clause comes only after a complete operand of the
+            // PARTITION BY expression or of a SETTINGS value (clickhouse-client
+            // 26.10: NO_DATA_TO_INSERT, or the query runs).
+            (
+                "INSERT INTO FUNCTION null('x UInt8') PARTITION BY x IN (SELECT 1) VALUES",
+                &[true],
+            ),
+            (
+                "INSERT INTO FUNCTION null('x UInt8') PARTITION BY (SELECT 1) SELECT 1",
+                &[false],
+            ),
+            (
+                "INSERT INTO FUNCTION null('x UInt8') PARTITION BY x AS w (SELECT 1)",
+                &[false],
+            ),
+            (
+                "INSERT INTO FUNCTION null('format UInt8') PARTITION BY format FORMAT CSV",
+                &[true],
+            ),
+            (
+                "INSERT INTO FUNCTION null('format UInt8') PARTITION BY 1 + format FORMAT CSV",
+                &[true],
+            ),
+            (
+                "INSERT INTO FUNCTION null('x UInt8') PARTITION BY x IS NOT DISTINCT FROM 1 VALUES",
+                &[true],
+            ),
+            ("INSERT INTO t SETTINGS param_x = values VALUES", &[true]),
+            (
+                "INSERT INTO t SETTINGS max_threads = 1 (SELECT 1, 2)",
+                &[false],
+            ),
+            ("INSERT INTO t (FROM numbers(1) SELECT 1, 2)", &[false]),
+            ("INSERT INTO t (from) VALUES", &[true]),
         ];
         for (input, want) in cases {
             let got: Vec<bool> = split_statements(input)
