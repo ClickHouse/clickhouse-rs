@@ -23,6 +23,14 @@ The official Rust client for connecting to ClickHouse, originally developed by [
 * Provides APIs for selecting or inserting data, executing DDLs, and client-side batching.
 * Provides convenient mocks for unit testing.
 
+## Row validation {#row-validation}
+
+Schema validation is enabled by default. You can disable it with `Client::with_validation(false)` to use plain
+[`RowBinary`](/reference/formats/RowBinary/RowBinary), but that format carries no type metadata. A schema mismatch can
+therefore silently return incorrect values or row counts, or insert incorrect values. An insert can also fail with the
+server's `CANNOT_READ_ALL_DATA` error, and a fetch can return `NotEnoughData` if the response ends partway through a
+row. Keep validation enabled unless you verify your Rust `Row` types against the table schema yourself.
+
 ## Installation {#installation}
 
 To use the crate, add the following to your `Cargo.toml`:
