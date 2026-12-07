@@ -148,9 +148,74 @@ impl SqlBuilder {
         }
     }
 
+    /// Returns `true` if the query has `{name:Identifier}` placeholders
+    /// and no placeholder that declares another type for `name`.
+    pub(crate) fn is_identifier_param(&self, name: &str) -> bool {
+        declares_identifier(&self.to_string(), name)
+    }
+
     fn error(&mut self, err: impl Display) {
         *self = Self::Failed(error_msg(err));
     }
+}
+
+/// Skips string literals, quoted identifiers and comments.
+fn declares_identifier(sql: &str, name: &str) -> bool {
+    let mut found = false;
+    let mut rest = sql;
+
+    while let Some(c) = rest.chars().next() {
+        let tail = &rest[c.len_utf8()..];
+        rest = match c {
+            '\'' | '"' | '`' => skip_quoted(tail, c),
+            '-' if tail.starts_with('-') => skip_past(tail, "\n"),
+            '/' if tail.starts_with('*') => skip_past(&tail[1..], "*/"),
+            '{' => {
+                match placeholder_type(tail, name) {
+                    Some(true) => found = true,
+                    Some(false) => return false,
+                    None => {}
+                }
+                tail
+            }
+            _ => tail,
+        };
+    }
+
+    found
+}
+
+/// For text after `{`: `None` if it isn't a placeholder for `name`,
+/// otherwise whether the declared type is `Identifier`.
+fn placeholder_type(text: &str, name: &str) -> Option<bool> {
+    let declared = text
+        .trim_start()
+        .strip_prefix(name)?
+        .trim_start()
+        .strip_prefix(':')?
+        .trim_start();
+
+    Some(
+        declared
+            .strip_prefix("Identifier")
+            .is_some_and(|after| after.trim_start().starts_with('}')),
+    )
+}
+
+fn skip_quoted(text: &str, quote: char) -> &str {
+    let mut chars = text.chars();
+    while let Some(c) = chars.next() {
+        if c == '\\' {
+            chars.next();
+        } else if c == quote {
+            break;
+        }
+    }
+    chars.as_str()
+}
+
+fn skip_past<'a>(text: &'a str, end: &str) -> &'a str {
+    text.find(end).map_or("", |idx| &text[idx + end.len()..])
 }
 
 #[inline]
@@ -176,6 +241,30 @@ mod tests {
     #[derive(Row)]
     #[clickhouse(crate = "crate")]
     struct Unnamed(u32, u32);
+
+    #[test]
+    fn identifier_params() {
+        let check = |sql: &str| SqlBuilder::new(sql).is_identifier_param("x");
+
+        assert!(check("SELECT a.{x:Identifier} FROM t"));
+        assert!(check("SELECT { x : Identifier } FROM t"));
+        assert!(check("SELECT {y:String}, {x:Identifier}, ?"));
+        assert!(check("SELECT {'k': 1}, {x:Identifier}"));
+
+        assert!(!check("SELECT {x:String}"));
+        assert!(!check("SELECT {x:Array(Identifier)}"));
+        assert!(!check("SELECT {xy:Identifier}, {y:Identifier}"));
+        assert!(!check("SELECT {x:Identifier}, {x:String}"));
+        assert!(!check("SELECT '{x:Identifier}', {x:String}"));
+        assert!(!check(r"SELECT 'a\'{x:Identifier}'"));
+        assert!(!check("SELECT `{x:Identifier}`, \"{x:Identifier}\""));
+        assert!(!check("SELECT 1 -- {x:Identifier}\n"));
+        assert!(!check("SELECT 1 /* {x:Identifier} */"));
+
+        let mut sql = SqlBuilder::new("SELECT ?, {x:String}");
+        sql.bind_arg("{x:Identifier}");
+        assert!(!sql.is_identifier_param("x"));
+    }
 
     #[test]
     fn bound_args() {

@@ -343,6 +343,8 @@ impl<W: Write> SerializeTuple for SqlListSerializer<'_, W> {
 
 struct ParamSerializer<'a, W> {
     writer: &'a mut W,
+    /// Write a top-level string without escapes, as `{name:Identifier}` needs.
+    verbatim: bool,
 }
 
 impl<'a, W: Write> Serializer for ParamSerializer<'a, W> {
@@ -393,6 +395,10 @@ impl<'a, W: Write> Serializer for ParamSerializer<'a, W> {
     fn serialize_str(self, value: &str) -> Result {
         // ClickHouse expects strings in params to be unquoted until inside a nested type
         // nested types go through serialize_seq which'll quote strings
+        if self.verbatim {
+            self.writer.write_str(value)?;
+            return Ok(());
+        }
         Ok(escape::escape(value, self.writer)?)
     }
 
@@ -436,7 +442,7 @@ impl<'a, W: Write> Serializer for ParamSerializer<'a, W> {
         _variant_index: u32,
         variant: &'static str,
     ) -> Result {
-        Ok(escape::escape(variant, self.writer)?)
+        self.serialize_str(variant)
     }
 
     #[inline]
@@ -517,9 +523,13 @@ pub(crate) fn write_arg(writer: &mut impl Write, value: &impl Serialize) -> Resu
         .map_err(|err| err.to_string())
 }
 
-pub(crate) fn write_param(writer: &mut impl Write, value: &impl Serialize) -> Result<(), String> {
+pub(crate) fn write_param(
+    writer: &mut impl Write,
+    value: &impl Serialize,
+    verbatim: bool,
+) -> Result<(), String> {
     value
-        .serialize(ParamSerializer { writer })
+        .serialize(ParamSerializer { writer, verbatim })
         .map_err(|err| err.to_string())
 }
 
@@ -529,7 +539,7 @@ mod tests {
 
     fn check_param(v: impl Serialize) -> String {
         let mut out = String::new();
-        write_param(&mut out, &v).unwrap();
+        write_param(&mut out, &v, false).unwrap();
         out
     }
 
@@ -538,6 +548,29 @@ mod tests {
         assert_eq!(check_param(None::<i32>), r"\N");
         assert_eq!(check_param(Some(32)), "32");
         assert_eq!(check_param(Some(vec![42, 43])), "[42,43]");
+    }
+
+    #[test]
+    fn it_writes_verbatim_param_strings() {
+        #[derive(Serialize)]
+        struct N(&'static str);
+
+        let check = |v: &dyn Fn(&mut String)| {
+            let mut out = String::new();
+            v(&mut out);
+            out
+        };
+        let raw = "a`b\\c'd\te\nf";
+        assert_eq!(check(&|o| write_param(o, &raw, true).unwrap()), raw);
+        assert_eq!(
+            check(&|o| write_param(o, &Some(N("a`b")), true).unwrap()),
+            "a`b"
+        );
+        assert_eq!(check(&|o| write_param(o, &'`', true).unwrap()), "`");
+        assert_eq!(
+            check(&|o| write_param(o, &vec!["a'b"], true).unwrap()),
+            r"['a\'b']"
+        );
     }
 
     fn check(v: impl Serialize) -> String {
