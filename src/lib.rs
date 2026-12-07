@@ -388,20 +388,23 @@ impl Client {
     /// regardless of whether the client requests it (using `Accept-Encoding`).
     /// This setting defaults to `1` (enabled) from server version 25.10 onward.
     ///
-    /// The [`http_zlib_compression_level`] setting governs the compression level used for responses
-    /// (result sets from `Query`), _not_ this method. Though the setting name mentions `zlib`,
-    /// this setting applies to Zstandard compression as well. This setting defaults to `3`
-    /// at the time of writing.
+    /// The server also chooses the compression level used for responses (result sets from `Query`),
+    /// _not_ this method. Which setting controls it depends on the server version:
     ///
-    /// With `Lz4`, the server also uses this level. In the measurements in [issue #490]
-    /// (server 26.4), level 2 and above selected the slower LZ4HC modes. Large `SELECT` queries
-    /// with the default level were about two times slower than with level 1.
+    /// * before 26.11, [`http_zlib_compression_level`] applies to Zstandard and `Lz4` too,
+    ///   although its name mentions `zlib`;
+    /// * from 26.11, Zstandard and `Lz4` use [`output_format_compression_level`] instead.
+    ///
+    /// Both settings default to `3` at the time of writing. With `Lz4`, level 2 and above selects
+    /// the slower LZ4HC modes. In the measurements in [issue #490] (server 26.4), large `SELECT`
+    /// queries with the default level were about two times slower than with level 1.
     /// Level 1 gave faster responses but larger bodies.
     /// If speed is more important than size, set the level to `1`, for example with
-    /// `Client::default().with_setting("http_zlib_compression_level", "1")`.
-    /// A user with `readonly = 1` cannot change this setting.
+    /// `Client::default().with_setting("output_format_compression_level", "1")`
+    /// (use `http_zlib_compression_level` before 26.11).
+    /// A user with `readonly = 1` cannot change these settings.
     ///
-    /// You may override either of these settings using [`Client::with_setting()`].
+    /// You may override any of these settings using [`Client::with_setting()`].
     /// However, beware when doing this with [`readonly`] enabled, as the server will return
     /// an error if attempting to override these settings _unless_ they already match
     /// the server-side setting.
@@ -411,6 +414,7 @@ impl Client {
     ///
     /// [`enable_http_compression`]: https://clickhouse.com/docs/reference/settings/session-settings/enable#enable_http_compression
     /// [`http_zlib_compression_level`]: https://clickhouse.com/docs/reference/settings/session-settings/http#http_zlib_compression_level
+    /// [`output_format_compression_level`]: https://clickhouse.com/docs/reference/settings/formats/output-format#output_format_compression_level
     /// [`readonly`]: https://clickhouse.com/docs/concepts/features/configuration/settings/permissions-for-queries#readonly
     /// [issue #490]: https://github.com/ClickHouse/clickhouse-rs/issues/490
     ///
