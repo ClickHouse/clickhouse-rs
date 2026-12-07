@@ -138,3 +138,55 @@ async fn client_with_url() {
     let actual = crate::fetch_rows::<SimpleRow>(&client, "doesn't matter").await;
     assert_eq!(actual, expected);
 }
+
+#[cfg(feature = "inserter")]
+#[tokio::test]
+async fn write_after_failed_write_returns_an_error() {
+    use clickhouse::error::{Error, Result};
+    use serde::ser::{Error as _, Serializer};
+
+    #[derive(clickhouse::Row, serde::Serialize)]
+    struct Row {
+        #[serde(serialize_with = "fail_on_zero")]
+        id: u32,
+    }
+
+    fn fail_on_zero<S: Serializer>(id: &u32, serializer: S) -> Result<S::Ok, S::Error> {
+        if *id == 0 {
+            return Err(S::Error::custom("bad row"));
+        }
+        serializer.serialize_u32(*id)
+    }
+
+    fn assert_aborted(result: Result<()>) {
+        match result {
+            Err(Error::Other(err)) => {
+                assert_eq!(err.to_string(), "a previous error aborted this INSERT");
+            }
+            other => panic!("unexpected result: {other:?}"),
+        }
+    }
+
+    let mock = test::Mock::new();
+    let client = Client::default().with_mock(&mock).with_validation(false);
+
+    let mut insert = client.insert::<Row>("test").await.unwrap();
+    insert.write(&Row { id: 1 }).await.unwrap();
+    insert.write(&Row { id: 0 }).await.unwrap_err();
+    assert_aborted(insert.write(&Row { id: 2 }).await);
+    assert_aborted(insert.write(&Row { id: 3 }).await);
+    insert.end().await.unwrap_err();
+
+    let mut inserter = client.inserter::<Row>("test").with_max_rows(100);
+    inserter.write(&Row { id: 1 }).await.unwrap();
+    inserter.write(&Row { id: 0 }).await.unwrap_err();
+    assert_aborted(inserter.write(&Row { id: 2 }).await);
+    assert_eq!(inserter.pending().rows, 0);
+    inserter.commit().await.unwrap_err();
+
+    // The next `INSERT` works.
+    let recording = mock.add(test::handlers::record::<u32>());
+    inserter.write(&Row { id: 4 }).await.unwrap();
+    assert_eq!(inserter.force_commit().await.unwrap().rows, 1);
+    assert_eq!(recording.collect::<Vec<_>>().await, [4]);
+}

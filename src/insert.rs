@@ -3,7 +3,7 @@ use crate::row_metadata::RowMetadata;
 use crate::rowbinary::{serialize_row_binary, serialize_with_validation};
 use crate::{
     Client, RowWrite,
-    error::Result,
+    error::{Error, Result},
     formats,
     row::{self, Row},
 };
@@ -169,9 +169,8 @@ impl<T> Insert<T> {
     /// failed. Once failed, the whole `INSERT` is aborted and cannot be
     /// used anymore.
     ///
-    /// # Panics
-    ///
-    /// If called after the previous call that returned an error.
+    /// After such a failure, each next call returns an error and does not
+    /// serialize the row.
     pub fn write<'a>(
         &'a mut self,
         row: &T::Value<'_>,
@@ -202,6 +201,10 @@ impl<T> Insert<T> {
         // We don't want to wait for the buffer to be full before we start the request,
         // in the event of an error.
         self.init_request_if_required()?;
+
+        if self.is_aborted() {
+            return Err(Error::Other("a previous error aborted this INSERT".into()));
+        }
 
         // The following calls need an `impl BufMut`
         let buffer = self.insert.buffer_mut();
@@ -246,6 +249,10 @@ impl<T> Insert<T> {
         }
 
         Ok(())
+    }
+
+    pub(crate) fn is_aborted(&self) -> bool {
+        self.insert.is_closed()
     }
 
     fn abort(&mut self) {
