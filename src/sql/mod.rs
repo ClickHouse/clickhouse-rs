@@ -169,7 +169,9 @@ fn declares_identifier(sql: &str, name: &str) -> bool {
         rest = match c {
             '\'' | '"' | '`' => skip_quoted(tail, c),
             '-' if tail.starts_with('-') => skip_past(tail, "\n"),
-            '/' if tail.starts_with('*') => skip_past(&tail[1..], "*/"),
+            '/' if tail.starts_with('/') => skip_past(tail, "\n"),
+            '#' if tail.starts_with([' ', '!']) => skip_past(tail, "\n"),
+            '/' if tail.starts_with('*') => skip_block_comment(&tail[1..]),
             '{' => {
                 match placeholder_type(tail, name) {
                     Some(true) => found = true,
@@ -212,6 +214,25 @@ fn skip_quoted(text: &str, quote: char) -> &str {
         }
     }
     chars.as_str()
+}
+
+/// ClickHouse block comments can be nested.
+fn skip_block_comment(text: &str) -> &str {
+    let mut depth = 1;
+    let mut rest = text;
+    while depth > 0 {
+        let Some(c) = rest.chars().next() else { break };
+        if let Some(after) = rest.strip_prefix("/*") {
+            depth += 1;
+            rest = after;
+        } else if let Some(after) = rest.strip_prefix("*/") {
+            depth -= 1;
+            rest = after;
+        } else {
+            rest = &rest[c.len_utf8()..];
+        }
+    }
+    rest
 }
 
 fn skip_past<'a>(text: &'a str, end: &str) -> &'a str {
@@ -260,6 +281,11 @@ mod tests {
         assert!(!check("SELECT `{x:Identifier}`, \"{x:Identifier}\""));
         assert!(!check("SELECT 1 -- {x:Identifier}\n"));
         assert!(!check("SELECT 1 /* {x:Identifier} */"));
+        assert!(!check("SELECT 1 /* /* */ {x:Identifier} */"));
+        assert!(!check("SELECT 1 // {x:Identifier}\n"));
+        assert!(!check("SELECT 1 # {x:Identifier}\n"));
+        assert!(!check("#!shebang {x:Identifier}\nSELECT 1"));
+        assert!(check("SELECT /* /* */ */ {x:Identifier}"));
 
         let mut sql = SqlBuilder::new("SELECT ?, {x:String}");
         sql.bind_arg("{x:Identifier}");
