@@ -99,6 +99,9 @@ pub enum DataTypeNode {
     Variant(Vec<DataTypeNode>),
 
     Dynamic,
+    /// `Dynamic(max_types=N)`. The values are encoded as for a plain `Dynamic`,
+    /// but the server treats a different `max_types` as a different type.
+    DynamicWithMaxTypes(u8),
     JSON,
 
     // TODO: Rename for better representation
@@ -366,6 +369,7 @@ impl Display for DataTypeNode {
             }
             JSON => write!(f, "JSON"),
             Dynamic => write!(f, "Dynamic"),
+            DynamicWithMaxTypes(max_types) => write!(f, "Dynamic(max_types={max_types})"),
             Point => write!(f, "Point"),
             Ring => write!(f, "Ring"),
             LineString => write!(f, "LineString"),
@@ -883,7 +887,8 @@ fn parse_tuple(input: &str) -> Result<DataTypeNode, TypesError> {
 }
 
 /// `Dynamic(max_types=N)`: `max_types` only limits how the server stores the column,
-/// the values are encoded as for a plain `Dynamic`.
+/// the values are encoded as for a plain `Dynamic`. It is kept so that the type
+/// is written back as the server declared it.
 fn parse_dynamic(input: &str) -> Result<DataTypeNode, TypesError> {
     let max_types = input
         .strip_prefix("Dynamic(")
@@ -893,7 +898,7 @@ fn parse_dynamic(input: &str) -> Result<DataTypeNode, TypesError> {
         .and_then(|value| value.trim().parse::<u8>().ok());
 
     match max_types {
-        Some(max_types) if max_types <= 254 => Ok(DataTypeNode::Dynamic),
+        Some(max_types) if max_types <= 254 => Ok(DataTypeNode::DynamicWithMaxTypes(max_types)),
         _ => Err(TypesError::TypeParsingError(format!(
             "Invalid Dynamic format, expected Dynamic or Dynamic(max_types=N) with N from 0 to 254, got {input}"
         ))),
@@ -1268,31 +1273,41 @@ mod tests {
         assert_eq!(DataTypeNode::new("Dynamic").unwrap(), DataTypeNode::Dynamic);
         assert_eq!(
             DataTypeNode::new("Dynamic(max_types=4)").unwrap(),
-            DataTypeNode::Dynamic
+            DataTypeNode::DynamicWithMaxTypes(4)
         );
         assert_eq!(
             DataTypeNode::new("Dynamic(max_types = 0)").unwrap(),
-            DataTypeNode::Dynamic
+            DataTypeNode::DynamicWithMaxTypes(0)
         );
         assert_eq!(
             DataTypeNode::new("Dynamic(max_types=254)").unwrap(),
-            DataTypeNode::Dynamic
+            DataTypeNode::DynamicWithMaxTypes(254)
         );
         assert_eq!(
             DataTypeNode::new("Array(Dynamic(max_types=2))").unwrap(),
-            DataTypeNode::Array(Box::new(DataTypeNode::Dynamic))
+            DataTypeNode::Array(Box::new(DataTypeNode::DynamicWithMaxTypes(2)))
         );
         assert_eq!(
             DataTypeNode::new("Map(String, Dynamic(max_types=2))").unwrap(),
             DataTypeNode::Map([
                 Box::new(DataTypeNode::String),
-                Box::new(DataTypeNode::Dynamic)
+                Box::new(DataTypeNode::DynamicWithMaxTypes(2))
             ])
         );
         assert_eq!(
             DataTypeNode::new("JSON(a Dynamic(max_types=2))").unwrap(),
-            DataTypeNode::JsonWithHint(vec![("a".to_string(), Box::new(DataTypeNode::Dynamic))])
+            DataTypeNode::JsonWithHint(vec![(
+                "a".to_string(),
+                Box::new(DataTypeNode::DynamicWithMaxTypes(2))
+            )])
         );
+        for type_name in [
+            "Dynamic(max_types=4)",
+            "Array(Dynamic(max_types=2))",
+            "JSON(a Dynamic(max_types=2))",
+        ] {
+            assert_eq!(DataTypeNode::new(type_name).unwrap().to_string(), type_name);
+        }
         for invalid in [
             "Dynamic()",
             "Dynamic(max_types=)",
