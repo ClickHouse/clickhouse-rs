@@ -601,7 +601,7 @@ Usage of all mentioned data types are covered in the following examples:
     use time::Date;
     #[derive(Serialize, Deserialize)]
     enum MyRowVariant {
-        Array(Vec<i16>),
+        Array(Vec<u16>),
         Boolean(bool),
         #[serde(with = "clickhouse::serde::time::date")]
         Date(time::Date),
