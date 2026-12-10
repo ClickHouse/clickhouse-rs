@@ -239,6 +239,10 @@ async fn queries_after_format_clause_error() {
 #[tokio::test]
 async fn fetch_with_default_format_setting() {
     let client = prepare_database!();
+    if !has_default_format_setting(&client).await {
+        eprintln!("Skipping test as the server has no `default_format` setting");
+        return;
+    }
 
     for validation in [true, false] {
         let client = client.clone().with_validation(validation);
@@ -271,16 +275,18 @@ async fn fetch_native_with_other_format() {
     };
     assert_eq!(err.to_string(), expected, "{query}");
 
-    let mut cursor = client
-        .clone()
-        .with_setting("default_format", "JSONEachRow")
-        .query(FORMAT_QUERY)
-        .fetch_native()
-        .unwrap();
-    let Err(err) = cursor.next().await else {
-        panic!("{FORMAT_QUERY}: expected an error");
-    };
-    assert_eq!(err.to_string(), expected, "{FORMAT_QUERY}");
+    if has_default_format_setting(&client).await {
+        let mut cursor = client
+            .clone()
+            .with_setting("default_format", "JSONEachRow")
+            .query(FORMAT_QUERY)
+            .fetch_native()
+            .unwrap();
+        let Err(err) = cursor.next().await else {
+            panic!("{FORMAT_QUERY}: expected an error");
+        };
+        assert_eq!(err.to_string(), expected, "{FORMAT_QUERY}");
+    }
 
     // The same client still runs queries after the error.
     // A `FORMAT Native` clause, in any case, is not an error.
@@ -293,4 +299,16 @@ async fn fetch_native_with_other_format() {
         let block = cursor.next().await.unwrap().expect(&query);
         assert_eq!(block.num_rows(), 3, "{query}");
     }
+}
+
+// Older servers, such as 26.7, have no `default_format` setting. The server then reads only the first
+// `default_format` URL parameter, which is the one the client sends, and rejects
+// `SETTINGS default_format = ...` as an unknown setting.
+async fn has_default_format_setting(client: &Client) -> bool {
+    client
+        .query("SELECT count() FROM system.settings WHERE name = 'default_format'")
+        .fetch_one::<u64>()
+        .await
+        .unwrap()
+        > 0
 }
