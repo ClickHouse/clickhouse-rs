@@ -58,7 +58,9 @@ async fn deferred_lz4() {
 
     // With compression, the server keeps a short result in its buffers, and an error in it comes
     // as the response status. So the query fails at a fixed row, after several megabytes of data.
+    // Parallel formatting would keep up to `max_threads` blocks in the server before it writes them.
     let mut cursor = client
+        .with_setting("output_format_parallel_formatting", "0")
         .query("SELECT toUInt32(throwIf(number = 3000000) + number) FROM numbers(10000000)")
         .fetch::<u32>()
         .unwrap();
