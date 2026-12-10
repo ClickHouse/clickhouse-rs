@@ -56,38 +56,10 @@ async fn max_execution_time(mut client: Client, wait_end_of_query: bool) -> u8 {
 async fn deferred_lz4() {
     let client = prepare_database!().with_compression(Compression::Lz4);
 
-    client
-        .query("CREATE TABLE test(no UInt32) ENGINE = MergeTree ORDER BY no")
-        .execute()
-        .await
-        .unwrap();
-
-    #[derive(serde::Serialize, clickhouse::Row)]
-    struct Row {
-        no: u32,
-    }
-
-    let part_count = 100;
-    let part_size = 100_000;
-
-    // Due to compression we need more complex test here: write a lot of big parts.
-    for i in 0..part_count {
-        let mut insert = client.insert::<Row>("test").await.unwrap();
-
-        for j in 0..part_size {
-            let row = Row {
-                no: i * part_size + j,
-            };
-
-            insert.write(&row).await.unwrap();
-        }
-
-        insert.end().await.unwrap();
-    }
-
+    // With compression, the server keeps a short result in its buffers, and an error in it comes
+    // as the response status. So the query fails at a fixed row, after several megabytes of data.
     let mut cursor = client
-        .with_setting("max_execution_time", "0.1")
-        .query("SELECT no FROM test")
+        .query("SELECT toUInt32(throwIf(number = 3000000) + number) FROM numbers(10000000)")
         .fetch::<u32>()
         .unwrap();
 
@@ -95,7 +67,10 @@ async fn deferred_lz4() {
 
     let err = loop {
         match cursor.next().await {
-            Ok(Some(_)) => i += 1,
+            Ok(Some(no)) => {
+                assert_eq!(no, i);
+                i += 1;
+            }
             Ok(None) => panic!("DB exception hasn't been found"),
             Err(err) => break err,
         }
@@ -105,8 +80,8 @@ async fn deferred_lz4() {
 
     let err_s = err.to_string();
     assert!(
-        err_s.contains("TIMEOUT_EXCEEDED"),
-        "expected TIMEOUT_EXCEEDED in error string, got {err_s:?}; original: {err:?}"
+        err_s.contains("FUNCTION_THROW_IF_VALUE_IS_NON_ZERO"),
+        "expected FUNCTION_THROW_IF_VALUE_IS_NON_ZERO in error string, got {err_s:?}; original: {err:?}"
     );
 }
 
