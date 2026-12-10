@@ -259,6 +259,13 @@ How to choose between all these features? Here are some considerations:
 * To be more environment-agnostic, prefer `rustls-tls` over `native-tls`.
 * Enable `rustls-tls-native-roots` or `native-tls` if you want to use self-signed certificates.
 
+> [!WARNING]
+>
+> The `ring` crypto provider has been [deprecated by RusTLS](https://github.com/rustls/rustls/pull/3487)
+> due to a lack of support for [post-quantum cryptography (PQC)](https://en.wikipedia.org/wiki/Post-quantum_cryptography).
+>
+> The `aws-ls-rs` crypto provider (`rustls-tls-aws-lc`) feature is recommended instead.
+
 [native-tls]: https://docs.rs/native-tls
 [rustls]: https://docs.rs/rustls
 [webpki-roots]: https://docs.rs/webpki-roots
