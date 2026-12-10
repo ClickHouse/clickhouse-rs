@@ -510,6 +510,8 @@ impl InsertFormatted {
             pairs.append_pair(name, value);
         }
 
+        pairs.extend_pairs(client.roles.iter().map(|role| (settings::ROLE, role)));
+
         drop(pairs);
 
         let mut builder = Request::post(url.as_str());
