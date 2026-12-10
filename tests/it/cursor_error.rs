@@ -57,10 +57,12 @@ async fn deferred_lz4() {
     let client = prepare_database!().with_compression(Compression::Lz4);
 
     // With compression, the server keeps a short result in its buffers, and an error in it comes
-    // as the response status. So the query fails at a fixed row, after several megabytes of data.
-    // Parallel formatting would keep up to `max_threads` blocks (by default, one per core) in the
-    // server and drop them at the error.
+    // as the response status. So the query fails at a fixed row, after 45 blocks of data, and the
+    // settings stop the server from holding those blocks back. Parallel formatting would keep up
+    // to `max_threads` blocks (by default, one per core) and drop them at the error.
     let mut cursor = client
+        .with_setting("max_block_size", "65536")
+        .with_setting("http_response_buffer_size", "0")
         .with_setting("output_format_parallel_formatting", "0")
         .query("SELECT toUInt32(throwIf(number = 3000000) + number) FROM numbers(10000000)")
         .fetch::<u32>()
