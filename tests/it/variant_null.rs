@@ -474,3 +474,81 @@ async fn variant_null_insert_in_tuple() {
         .unwrap();
     assert_eq!(fetched, rows);
 }
+
+#[tokio::test]
+async fn variant_null_insert_in_map_as_vec() {
+    let client = prepare_database!();
+
+    #[derive(Debug, PartialEq, Row, Serialize, Deserialize)]
+    struct MyRow {
+        id: u32,
+        m: Vec<(String, Option<InsertVariant>)>,
+    }
+
+    client
+        .query(
+            "
+            CREATE OR REPLACE TABLE test_var_null_insert_map
+            (
+                `id` UInt32,
+                `m` Map(String, Variant(String, UInt64))
+            )
+            ENGINE = MergeTree
+            ORDER BY id",
+        )
+        .with_setting("allow_experimental_variant_type", "1")
+        .execute()
+        .await
+        .unwrap();
+
+    // Each entry after the first must get the same encoding as the first.
+    let rows = [
+        MyRow {
+            id: 1,
+            m: vec![
+                (
+                    "a".to_string(),
+                    Some(InsertVariant::String("hello".to_string())),
+                ),
+                ("b".to_string(), None),
+                ("c".to_string(), Some(InsertVariant::UInt64(42))),
+                ("d".to_string(), None),
+            ],
+        },
+        MyRow {
+            id: 2,
+            m: vec![("e".to_string(), None), ("f".to_string(), None)],
+        },
+        MyRow { id: 3, m: vec![] },
+    ];
+
+    let mut insert = client
+        .insert::<MyRow>("test_var_null_insert_map")
+        .await
+        .unwrap();
+    for row in &rows {
+        insert.write(row).await.unwrap();
+    }
+    insert.end().await.unwrap();
+
+    let on_server = client
+        .query("SELECT toString(m) FROM test_var_null_insert_map ORDER BY id")
+        .fetch_all::<String>()
+        .await
+        .unwrap();
+    assert_eq!(
+        on_server,
+        [
+            "{'a':'hello','b':NULL,'c':42,'d':NULL}",
+            "{'e':NULL,'f':NULL}",
+            "{}"
+        ]
+    );
+
+    let fetched = client
+        .query("SELECT ?fields FROM test_var_null_insert_map ORDER BY id")
+        .fetch_all::<MyRow>()
+        .await
+        .unwrap();
+    assert_eq!(fetched, rows);
+}

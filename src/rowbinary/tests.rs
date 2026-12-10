@@ -284,6 +284,77 @@ fn it_serializes_option_for_nullable_and_variant() {
     assert_eq!(actual, expected);
 }
 
+#[derive(Debug, PartialEq, Serialize)]
+enum WideVariant {
+    String(String),
+    UInt64(u64),
+    Bool(bool),
+}
+
+#[derive(Debug, PartialEq, Serialize)]
+struct MapAsVec {
+    map: Vec<(String, Option<WideVariant>)>,
+}
+
+impl Row for MapAsVec {
+    const NAME: &'static str = "MapAsVec";
+    const COLUMN_NAMES: &'static [&'static str] = &["map"];
+    const COLUMN_COUNT: usize = 1;
+    const KIND: crate::row::RowKind = crate::row::RowKind::Struct;
+
+    type Value<'a> = MapAsVec;
+}
+
+// A map written as `Vec<(K, V)>` is validated entry by entry, so every entry gets
+// the `Variant` NULL encoding and the same checks, not only the first one.
+#[test]
+fn it_validates_every_entry_of_a_map_as_vec() {
+    let metadata = RowMetadata {
+        columns: vec![Column::new(
+            "map".to_string(),
+            DataTypeNode::new("Map(String, Variant(String, UInt64))").unwrap(),
+        )],
+        access_type: AccessType::WithSeqAccess,
+    };
+
+    let value = MapAsVec {
+        map: vec![
+            ("a".to_string(), Some(WideVariant::UInt64(1))),
+            ("b".to_string(), None),
+            ("c".to_string(), Some(WideVariant::String("x".to_string()))),
+        ],
+    };
+    let mut actual = Vec::new();
+    super::serialize_with_validation(&mut actual, &value, &metadata).unwrap();
+    let expected = vec![
+        0x03, //
+        // "a": UInt64 1
+        0x01, b'a', //
+        0x01, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, //
+        // "b": NULL
+        0x01, b'b', //
+        0xFF, //
+        // "c": String "x"
+        0x01, b'c', //
+        0x00, 0x01, b'x', //
+    ];
+    assert_eq!(actual, expected);
+
+    // `Bool` is not a type of this `Variant`, and it is in the second entry.
+    let value = MapAsVec {
+        map: vec![
+            ("a".to_string(), None),
+            ("b".to_string(), Some(WideVariant::Bool(true))),
+        ],
+    };
+    let err = super::serialize_with_validation(&mut Vec::new(), &value, &metadata).unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("Variant identifier 2 is out of bounds, max allowed index is 1"),
+        "{err}"
+    );
+}
+
 #[test]
 fn it_serializes_time64() {
     let value = 42_000_000_000;
