@@ -221,7 +221,9 @@ async fn insert_with_json_hint() {
                     i UInt8,
                     jv JSON(
                         foo String,
-                        bar Int
+                        bar Int,
+                        SKIPper String,
+                        SKIP_REGEXP Int64
                     )
                 )
                 ENGINE = MergeTree
@@ -237,7 +239,9 @@ async fn insert_with_json_hint() {
         i: 1,
         jv: r#"{
             "foo": "hello",
-            "bar": 123
+            "bar": 123,
+            "SKIPper": "kept",
+            "SKIP_REGEXP": 456
         }"#
         .to_string(),
     };
@@ -694,7 +698,7 @@ async fn insert_with_role() {
             .unwrap(),
     )
     .await
-    .expect_err("user should be able to insert into `foo` now");
+    .expect("user should be able to insert into `foo` now");
 
     // Roles should not propagate back to the parent instance
     insert_foos(user_client.insert("foo").await.unwrap())
@@ -703,7 +707,7 @@ async fn insert_with_role() {
 
     insert_foos(user_client.insert("foo").await.unwrap().with_roles([&role]))
         .await
-        .expect_err("user should be able to insert into `foo` now");
+        .expect("user should be able to insert into `foo` now");
 
     // `with_default_roles` should clear the role
     insert_foos(

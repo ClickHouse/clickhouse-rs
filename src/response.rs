@@ -37,7 +37,8 @@ pub(crate) type ResponseFuture =
     Pin<Box<dyn Future<Output = Result<(Chunks, Option<Box<QuerySummary>>)>> + Send>>;
 
 impl Response {
-    pub(crate) fn new(response: HyperResponseFuture) -> Self {
+    /// If `format` is set, the response fails when the server sends the data in another format.
+    pub(crate) fn new(response: HyperResponseFuture, format: Option<ExpectedFormat>) -> Self {
         let span = tracing::info_span!(
             "response",
             otel.status_code = tracing::field::Empty,
@@ -46,7 +47,9 @@ impl Response {
             db.response_code = tracing::field::Empty,
         );
 
-        Self::Waiting(Box::pin(collect_response(response).instrument(span)))
+        Self::Waiting(Box::pin(
+            collect_response(response, format).instrument(span),
+        ))
     }
 
     pub(crate) fn into_future(self) -> ResponseFuture {
@@ -74,6 +77,7 @@ impl Response {
 
 async fn collect_response(
     response: HyperResponseFuture,
+    format: Option<ExpectedFormat>,
 ) -> Result<(Chunks, Option<Box<QuerySummary>>)> {
     let (parts, body) = response.await?.into_parts();
 
@@ -87,6 +91,10 @@ async fn collect_response(
     );
 
     if status == StatusCode::OK && exception_code.is_none() {
+        if let Some(format) = format {
+            check_format(&parts.headers, format)?;
+        }
+
         let tag = parts
             .headers
             .get("X-ClickHouse-Exception-Tag")
@@ -186,6 +194,45 @@ fn reason(status: StatusCode, exception_code: Option<String>) -> String {
             status.canonical_reason().unwrap_or("<unknown>"),
         )
     })
+}
+
+/// The format that a cursor can read, and the method that created the cursor.
+#[derive(Clone, Copy)]
+pub(crate) struct ExpectedFormat {
+    pub(crate) method: &'static str,
+    pub(crate) format: &'static str,
+}
+
+// A `FORMAT` clause in the query has priority over `default_format`, and a `default_format`
+// setting from the user replaces the one that the cursor asks for. Either way the server can
+// send the data in a format that the cursor cannot read.
+fn check_format(headers: &HeaderMap, expected: ExpectedFormat) -> Result<()> {
+    // The server sends no header for a statement without a result, and a proxy can remove it.
+    let Some(format) = headers.get("X-ClickHouse-Format") else {
+        return Ok(());
+    };
+
+    // The server accepts a format name in any case and sends the name as written in the query.
+    if format
+        .as_bytes()
+        .eq_ignore_ascii_case(expected.format.as_bytes())
+    {
+        return Ok(());
+    }
+
+    let format = String::from_utf8_lossy(format.as_bytes());
+    let ExpectedFormat {
+        method,
+        format: expected,
+    } = expected;
+    Err(Error::Other(
+        format!(
+            "the server sent the result in the `{format}` format, but `{method}` can read only \
+             `{expected}`. Remove the `FORMAT` clause or the `default_format` setting, or use \
+             `fetch_bytes()` to read the raw bytes"
+        )
+        .into(),
+    ))
 }
 
 // === Chunks ===
@@ -379,10 +426,13 @@ where
 fn extract_exception(chunk: &[u8], tag: Option<&[u8]>) -> Option<Error> {
     // 25.11 introduced a new exception tagging format that's incompatible with the previous
     // https://github.com/ClickHouse/clickhouse-rs/issues/359
-    if let Some(tag) = tag
-        && chunk.ends_with(b"__exception__\r\n")
-    {
-        extract_exception_new(chunk, tag)
+    if let Some(tag) = tag {
+        // A server that sent a tag writes exceptions only in the new format, so text in the data
+        // that merely looks like an old exception must not end the stream.
+        chunk
+            .ends_with(b"__exception__\r\n")
+            .then(|| extract_exception_new(chunk, tag))
+            .flatten()
     } else if chunk.ends_with(b"))\n") {
         // `))\n` is very rare in real data, so it's fast dirty check.
         // In random data, it occurs with a probability of ~6*10^-8 only.
@@ -470,6 +520,48 @@ fn parse_msg_len(len_bytes: &[u8]) -> Result<usize, Error> {
 }
 
 #[test]
+fn it_checks_format() {
+    let headers = |format: &'static str| {
+        let mut headers = HeaderMap::new();
+        headers.insert("X-ClickHouse-Format", format.parse().unwrap());
+        headers
+    };
+
+    let row_binary = ExpectedFormat {
+        method: "fetch()",
+        format: "RowBinary",
+    };
+    let native = ExpectedFormat {
+        method: "fetch_native()",
+        format: "Native",
+    };
+
+    assert!(check_format(&HeaderMap::new(), row_binary).is_ok());
+    assert!(check_format(&headers("RowBinary"), row_binary).is_ok());
+    assert!(check_format(&headers("rowbinary"), row_binary).is_ok());
+    assert!(check_format(&headers("Native"), native).is_ok());
+
+    for (format, expected) in [
+        ("JSONEachRow", row_binary),
+        ("Null", row_binary),
+        ("RowBinaryWithNamesAndTypes", row_binary),
+        ("JSONEachRow", native),
+        ("RowBinary", native),
+    ] {
+        let err = check_format(&headers(format), expected).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            format!(
+                "the server sent the result in the `{format}` format, but `{}` can read only \
+                 `{}`. Remove the `FORMAT` clause or the `default_format` setting, or use \
+                 `fetch_bytes()` to read the raw bytes",
+                expected.method, expected.format
+            )
+        );
+    }
+}
+
+#[test]
 fn it_extracts_exception_old() {
     let errors = [
         "Code: 159. DB::Exception: Timeout exceeded: elapsed 1.2 seconds, maximum: 0.1. (TIMEOUT_EXCEEDED) (version 24.10.1.2812 (official build))",
@@ -491,4 +583,13 @@ fn it_extracts_exception_new() {
 
     let err = extract_exception(chunk, Some(tag)).expect("failed to extract exception");
     assert_eq!(err.to_string(), format!("bad response: {error}"));
+}
+
+#[test]
+fn it_ignores_old_exception_text_when_tagged() {
+    // A string column can end a chunk with text shaped like an old-format exception.
+    let chunk = b"\x05helloCode: 202. DB::Exception: Too many simultaneous queries. (TOO_MANY_SIMULTANEOUS_QUERIES) (version 25.12.1.649 (official build))\n";
+
+    assert!(extract_exception(chunk, Some(b"rnywyenlaeqynhmu")).is_none());
+    assert!(extract_exception(chunk, None).is_some());
 }

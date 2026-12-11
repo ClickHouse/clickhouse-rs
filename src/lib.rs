@@ -146,8 +146,29 @@ impl std::fmt::Debug for Client {
 
 /// Cache for [`RowMetadata`] to avoid allocating it for the same struct more than once
 /// during the application lifecycle. Key: fully qualified table name (e.g. `database.table`).
+///
+/// The lock on the map is never held during a request. Each table has its own entry,
+/// so `DESCRIBE TABLE` for one table doesn't block inserts into the other tables.
 #[derive(Default)]
-pub(crate) struct InsertMetadataCache(RwLock<HashMap<String, Arc<InsertMetadata>>>);
+pub(crate) struct InsertMetadataCache(RwLock<HashMap<String, Arc<InsertMetadataEntry>>>);
+
+/// `None` until the metadata is fetched. The write lock is held during the fetch,
+/// so concurrent inserts into the same table send only one `DESCRIBE TABLE`.
+type InsertMetadataEntry = RwLock<Option<Arc<InsertMetadata>>>;
+
+impl InsertMetadataCache {
+    async fn entry(&self, raw_table_name: &str) -> Arc<InsertMetadataEntry> {
+        if let Some(entry) = self.0.read().await.get(raw_table_name) {
+            return entry.clone();
+        }
+
+        let mut entries = self.0.write().await;
+        entries
+            .entry(raw_table_name.to_string())
+            .or_default()
+            .clone()
+    }
+}
 
 impl Client {
     /// Creates a new client with a specified underlying HTTP client.
@@ -351,6 +372,39 @@ impl Client {
     /// Specifies a compression mode. See [`Compression`] for details.
     /// By default, `Lz4` is used if the `lz4` feature is enabled.
     ///
+    /// This sets `Accept-Encoding: <lz4|zstd>` for `Query` and `decompress=1` for `Insert`,
+    /// `InsertFormatted`, `BufInsertFormatted`, and `InsertNative`.
+    ///
+    /// The compression level for [Zstandard] _only_ applies for `Insert`, `InsertFormatted`,
+    /// `BufInsertFormatted` and `InsertNative`. Compression for responses (result sets from `Query`)
+    /// is controlled by server-side settings; see below for details.
+    ///
+    /// [Zstandard]: Compression::Zstd
+    ///
+    /// # Note: Response Compression Controlled by Server Settings
+    /// The [`enable_http_compression`] setting governs whether the server will compress responses
+    /// (result sets from `Query`).
+    /// If set to `0` (disabled), the server will not compress the response,
+    /// regardless of whether the client requests it (using `Accept-Encoding`).
+    /// This setting defaults to `1` (enabled) from server version 25.10 onward.
+    ///
+    /// The [`http_zlib_compression_level`] setting governs the compression level used for responses
+    /// (result sets from `Query`), _not_ this method. Though the setting name mentions `zlib`,
+    /// this setting applies to Zstandard compression as well. This setting defaults to `3`
+    /// at the time of writing.
+    ///
+    /// You may override either of these settings using [`Client::with_setting()`].
+    /// However, beware when doing this with [`readonly`] enabled, as the server will return
+    /// an error if attempting to override these settings _unless_ they already match
+    /// the server-side setting.
+    ///
+    /// For the same reason, it is too hazardous for this client to send these settings
+    /// unconditionally, so the decision is left to the caller.
+    ///
+    /// [`enable_http_compression`]: https://clickhouse.com/docs/reference/settings/session-settings/enable#enable_http_compression
+    /// [`http_zlib_compression_level`]: https://clickhouse.com/docs/reference/settings/session-settings/http#http_zlib_compression_level
+    /// [`readonly`]: https://clickhouse.com/docs/concepts/features/configuration/settings/permissions-for-queries#readonly
+    ///
     /// # Examples
     /// ```
     /// # use clickhouse::{Client, Compression};
@@ -390,6 +444,12 @@ impl Client {
     }
 
     /// Used to specify a header that will be passed to all queries.
+    ///
+    /// # Note: Some Headers May Be Overridden
+    /// For query requests with server-side parameters (settings named `param_*`,
+    /// including those added by [`query::Query::param`]), the client replaces
+    /// `Content-Type` and removes caller-provided `Content-Length` and
+    /// `Transfer-Encoding` so it can frame the request body.
     ///
     /// # Example
     /// ```
@@ -674,7 +734,9 @@ impl Client {
     /// This applies to all cloned instances of this `Client` (using the same URL and database)
     /// as well.
     ///
-    /// This may need to wait to acquire a lock if a query is concurrently writing into the cache.
+    /// This does not wait for a metadata request that is in progress.
+    /// Inserts that already wait for that request use its result,
+    /// but the result is not put into the cache.
     ///
     /// Cancel-safe.
     pub async fn clear_cached_metadata(&self) {
@@ -751,17 +813,20 @@ impl Client {
             ttl_expression: String,
         }
 
-        {
-            let read_lock = self.insert_metadata_cache.0.read().await;
+        let entry = self.insert_metadata_cache.entry(raw_table_name).await;
 
-            if let Some(metadata) = read_lock.get(raw_table_name) {
-                return Ok(metadata.clone());
-            }
+        if let Some(metadata) = &*entry.read().await {
+            return Ok(metadata.clone());
+        }
+
+        let mut cached = entry.write().await;
+
+        // Another insert can fetch the metadata while this one waits for the write lock.
+        if let Some(metadata) = &*cached {
+            return Ok(metadata.clone());
         }
 
         // TODO: should it be moved to a cold function?
-        let mut write_lock = self.insert_metadata_cache.0.write().await;
-
         let mut columns_cursor = self
             .insert_metadata_query(raw_table_name)
             .fetch::<DescribeColumn>()?;
@@ -793,7 +858,7 @@ impl Client {
             column_lookup,
         });
 
-        write_lock.insert(raw_table_name.to_string(), metadata.clone());
+        *cached = Some(metadata.clone());
         Ok(metadata)
     }
 }
@@ -818,10 +883,6 @@ mod settings {
     pub(crate) const DATABASE: &str = "database";
     pub(crate) const DEFAULT_FORMAT: &str = "default_format";
     pub(crate) const DECOMPRESS: &str = "decompress";
-    pub(crate) const ENABLE_HTTP_COMPRESSION: &str = "enable_http_compression";
-
-    #[cfg_attr(not(feature = "zstd"), expect(dead_code))]
-    pub(crate) const HTTP_ZLIB_COMPRESSION_LEVEL: &str = "http_zlib_compression_level";
     pub(crate) const ROLE: &str = "role";
     pub(crate) const QUERY: &str = "query";
     pub(crate) const QUERY_ID: &str = "query_id";

@@ -259,6 +259,13 @@ How to choose between all these features? Here are some considerations:
 * To be more environment-agnostic, prefer `rustls-tls` over `native-tls`.
 * Enable `rustls-tls-native-roots` or `native-tls` if you want to use self-signed certificates.
 
+> [!WARNING]
+>
+> The `ring` crypto provider has been [deprecated by RusTLS](https://github.com/rustls/rustls/pull/3487)
+> due to a lack of support for [post-quantum cryptography (PQC)](https://en.wikipedia.org/wiki/Post-quantum_cryptography).
+>
+> The `aws-ls-rs` crypto provider (`rustls-tls-aws-lc`) feature is recommended instead.
+
 [native-tls]: https://docs.rs/native-tls
 [rustls]: https://docs.rs/rustls
 [webpki-roots]: https://docs.rs/webpki-roots
@@ -511,7 +518,9 @@ Usage of all mentioned data types are covered in the following examples:
     ```
     </details>
 * `Tuple(A, B, ...)` maps to/from `(A, B, ...)` or a newtype around it.
-* `Array(_)` maps to/from any slice, e.g. `Vec<_>`, `&[_]`, and `UUID` (using `serde::uuid_vec`). Newtypes are also supported. 
+* `Array(_)` maps to/from any slice, e.g. `Vec<_>`, `&[_]`, and `UUID` (using `serde::uuid_vec`). Newtypes are also supported.
+  For `clickhouse::serde::{chrono,time}::*` helpers (e.g. `Date32` or `DateTime64(_)`) add `::vec` to map `Array(_)` to/from `Vec<_>`,
+  or `::vec::option` to map `Array(Nullable(_))` to/from `Vec<Option<_>>`.
     <details>
     <summary>Example</summary>
 
@@ -523,6 +532,8 @@ Usage of all mentioned data types are covered in the following examples:
     struct MyRow {
         #[serde(with = "clickhouse::serde::uuid_vec")]
         uuids: Vec<uuid::Uuid>,
+        #[serde(with = "clickhouse::serde::chrono::date32::vec")]
+        dates: Vec<chrono::NaiveDate>,
     }
     ```
     </details>
