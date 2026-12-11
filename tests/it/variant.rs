@@ -14,7 +14,8 @@ async fn variant_data_type() {
     // and should be defined in _exactly_ the same order in the enum.
     #[derive(Debug, PartialEq, Serialize, Deserialize)]
     enum MyRowVariant {
-        Array(Vec<i16>),
+        ArraySigned(Vec<i16>),
+        ArrayUnsigned(Vec<u16>),
         Boolean(bool),
         // attributes should work in this case, too
         #[serde(with = "clickhouse::serde::time::date")]
@@ -41,7 +42,7 @@ async fn variant_data_type() {
     }
 
     // No matter the order of the definition on the Variant types, it will always be sorted as follows:
-    // Variant(Array(Int16), Bool, FixedString(6), Float32, Float64, Int128, Int16, Int32, Int64, Int8, String, UInt128, UInt16, UInt32, UInt64, UInt8)
+    // Variant(Array(Int16), Array(UInt16), Bool, FixedString(6), Float32, Float64, Int128, Int16, Int32, Int64, Int8, String, UInt128, UInt16, UInt32, UInt64, UInt8)
     client
         .query(
             "
@@ -49,6 +50,7 @@ async fn variant_data_type() {
             (
                 `var` Variant(
                     Array(Int16),
+                    Array(UInt16),
                     Bool,
                     Date,
                     FixedString(6),
@@ -68,7 +70,8 @@ async fn variant_data_type() {
         .unwrap();
 
     let vars = [
-        MyRowVariant::Array(vec![1, 2]),
+        MyRowVariant::ArraySigned(vec![-1, i16::MAX]),
+        MyRowVariant::ArrayUnsigned(vec![1, u16::MAX]),
         MyRowVariant::Boolean(true),
         MyRowVariant::Date(time::Date::from_calendar_date(2021, January, 1).unwrap()),
         MyRowVariant::FixedString(*b"foobar"),
