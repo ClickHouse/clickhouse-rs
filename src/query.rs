@@ -429,6 +429,10 @@ impl Query {
     /// `[A-Za-z_][A-Za-z0-9_]*`. An invalid name returns [`Error::InvalidParams`]
     /// during execution.
     ///
+    /// The server unescapes values for types such as `String`, but it uses the
+    /// value of an `Identifier` parameter as-is. Thus a string value is not
+    /// escaped if the query declares `{name: Identifier}`.
+    ///
     /// A query with parameters is sent as a `multipart/form-data` body. The server
     /// limits each form field to `http_max_field_value_size` bytes (128 KiB by default).
     /// The SQL text is split across several fields as needed, so the limit applies
@@ -436,7 +440,8 @@ impl Query {
     /// default settings profile; setting it per query or per user has no effect.
     pub fn param(mut self, name: &str, value: impl Serialize) -> Self {
         let mut param = String::from("");
-        if let Err(err) = ser::write_param(&mut param, &value) {
+        let verbatim = self.sql.is_identifier_param(name);
+        if let Err(err) = ser::write_param(&mut param, &value, verbatim) {
             self.sql = SqlBuilder::Failed(format!("invalid param: {err}"));
             self
         } else {

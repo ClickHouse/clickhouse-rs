@@ -434,3 +434,20 @@ async fn query_with_role() {
         .await
         .expect("user should be able to query `foo` now");
 }
+
+// See #544.
+#[tokio::test]
+async fn identifier_param_with_special_chars() {
+    let client = prepare_database!();
+
+    for name in ["plain", "a`b", "a'b", r"a\b", "a\tb"] {
+        let value = client
+            .query("SELECT {name: Identifier} FROM (SELECT toUInt8(1) AS ?)")
+            .bind(Identifier(name))
+            .param("name", name)
+            .fetch_one::<u8>()
+            .await
+            .unwrap_or_else(|err| panic!("identifier {name:?}: {err}"));
+        assert_eq!(value, 1);
+    }
+}
