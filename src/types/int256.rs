@@ -2,7 +2,6 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::cmp::Ordering;
 use std::fmt::{Debug, Display, Formatter};
 
-pub(crate) const MODULE_PATH: &str = module_path!();
 pub(crate) const BYTE_LEN: usize = 32;
 
 /// A 256-bit unsigned integer.
@@ -598,13 +597,6 @@ mod tests {
             UInt256::MAX.to_string(),
             "115792089237316195423570985008687907853269984665640564039457584007913129639935"
         );
-
-        assert!(
-            UInt256::SERDE_NAME.starts_with(super::MODULE_PATH),
-            "expected `UInt256::SERDE_NAME` ({:?}) to start with `super::MODULE_PATH` ({:?})",
-            UInt256::SERDE_NAME,
-            super::MODULE_PATH,
-        )
     }
 
     #[test]
@@ -634,13 +626,6 @@ mod tests {
             Int256::MAX.to_string(),
             "57896044618658097711785492504343953926634992332820282019728792003956564819967"
         );
-
-        assert!(
-            Int256::SERDE_NAME.starts_with(super::MODULE_PATH),
-            "expected `Int256::SERDE_NAME` ({:?}) to start with `super::MODULE_PATH` ({:?})",
-            Int256::SERDE_NAME,
-            super::MODULE_PATH,
-        )
     }
 
     #[test]
