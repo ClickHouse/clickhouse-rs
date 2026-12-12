@@ -371,15 +371,20 @@ tests read their own queries from `system.query_log`.
   (`FORMAT_IS_NOT_SUITABLE_FOR_OUTPUT`; `clickhouse-client` reports it only
   after the query runs, so an error of the query comes first there). A
   statement has one clause, and one more for each `EXPLAIN AST` (it keeps the
-  clause of the explained statement); in an `EXPLAIN` of an `INSERT`, the
-  `INSERT` keeps its `FORMAT`. The program removes the last clause, also when
-  an `EXPLAIN AST` has only one, which can belong to the explained statement
-  (known shim gap `[shim-explain-ast-format]`). With more clauses (`FORMAT Native FORMAT TSV`), or with other text than a
-  `SETTINGS` list after the last one, it removes none: the server reports
-  the syntax error, as for `clickhouse-client`. A first clause with a name
-  that is not an output format does not count (`FORMAT xyz FORMAT TSV`): the
-  program removes the second one, and the server reports `UNKNOWN_FORMAT`
-  where `clickhouse-client` reports `SYNTAX_ERROR`. An
+  clause of the explained statement). The program removes the last clause,
+  also when an `EXPLAIN AST` has only one, which can belong to the explained
+  statement (known shim gap `[shim-explain-ast-format]`). With more clauses
+  (`FORMAT Native FORMAT TSV`), or with other text than a `SETTINGS` list
+  after the last one, it removes none: the server reports the syntax error,
+  as for `clickhouse-client`. Known differences, in forms that no test of the
+  allowlist has: a first clause with a name that is not an output format
+  does not count (`FORMAT xyz FORMAT TSV`: the program removes the second
+  one, and the server reports `UNKNOWN_FORMAT` where `clickhouse-client`
+  reports `SYNTAX_ERROR`); a pipe `|>` after the `SETTINGS` list is not seen
+  as other text; in an `EXPLAIN` of an `INSERT`, the program does not count
+  the clauses and removes the last one, but the server gives the first
+  `FORMAT` to the `INSERT` (with `input` or with data), the next one to the
+  `EXPLAIN`, and ignores the text after it. An
   expression alone (`SET implicit_select = 1`) has no `FORMAT` clause: the
   text goes to the server as it is (`SYNTAX_ERROR`, as in
   `clickhouse-client`). It keeps

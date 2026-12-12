@@ -156,8 +156,10 @@ fn find_format_clause(sql: &str) -> Option<(usize, usize, String)> {
 /// statement (`EXPLAIN AST SELECT 1 FORMAT TSV FORMAT TSV`, `EXPLAIN AST
 /// EXPLAIN AST SELECT 1 FORMAT TSV FORMAT TSV FORMAT TSV`). `None` for an
 /// EXPLAIN of an INSERT (of any kind, `EXPLAIN SYNTAX INSERT INTO t FORMAT TSV
-/// FORMAT TSV`): the INSERT keeps its FORMAT, and the server can read the
-/// text after it as data, so the count is not checked.
+/// FORMAT TSV`): there the server gives a FORMAT to the INSERT and ignores
+/// text after the clause of the EXPLAIN, so the count is not checked (the
+/// README lists the forms where the last clause is not the one of the
+/// EXPLAIN).
 fn extra_format_clauses(sql: &str) -> Option<usize> {
     let b = sql.as_bytes();
     let word = |i: usize| {
@@ -1262,12 +1264,6 @@ mod tests {
             (
                 "EXPLAIN AST EXPLAIN SYNTAX INSERT INTO t FORMAT TSV FORMAT TSV FORMAT TSV",
                 "EXPLAIN AST EXPLAIN SYNTAX INSERT INTO t FORMAT TSV FORMAT TSV ",
-                "TSV",
-                true,
-            ),
-            (
-                "EXPLAIN PLAN json = 1 INSERT INTO t SELECT 'a' FORMAT TSV FORMAT TSV",
-                "EXPLAIN PLAN json = 1 INSERT INTO t SELECT 'a' FORMAT TSV ",
                 "TSV",
                 true,
             ),
