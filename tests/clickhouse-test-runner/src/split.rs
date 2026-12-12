@@ -87,9 +87,7 @@ pub(crate) fn split_statements(text: &str) -> Vec<Statement> {
         let sql = if sql_end < b.len() && b[sql_end] == b';' {
             &text[begin..=sql_end]
         } else if matches!(kind, End::Data { .. })
-            || (kind == End::Sql
-                && sql_end == b.len()
-                && leading_keyword(&text[begin..]) == "INSERT")
+            || (kind == End::Sql && sql_end == b.len() && is_insert(&text[begin..]))
         {
             &text[begin..sql_end]
         } else {
@@ -259,7 +257,7 @@ fn scan_statement_end(text: &str, start: usize) -> (usize, End) {
 /// excluded: its data ends at `;`, like a query.
 fn insert_data_start(text: &str, start: usize, format_end: usize) -> Option<usize> {
     let b = text.as_bytes();
-    if leading_keyword(&text[start..format_end]) != "INSERT" {
+    if !is_insert(&text[start..format_end]) {
         return None;
     }
     let keyword = format_end - "FORMAT".len();
@@ -322,7 +320,7 @@ fn parser_data_start(b: &[u8], mut i: usize) -> usize {
 }
 
 /// What an INSERT inserts, read where `ParserInsertQuery` reads it: after
-/// `INSERT INTO [TABLE]`, the table (`[db.]name`, or `FUNCTION f(...)
+/// `[WITH ...] INSERT INTO [TABLE]`, the table (`[db.]name`, or `FUNCTION f(...)
 /// [PARTITION BY ...]`), the column list, `FROM INFILE ...` and `SETTINGS
 /// ...`, in this order. Text that the parser refuses (no INTO, a name in
 /// letters that are not ASCII, another word before VALUES) is not read as an
@@ -346,10 +344,10 @@ enum InsertBody {
 /// first.
 fn insert_body(sql: &str) -> Option<InsertBody> {
     let b = sql.as_bytes();
-    let mut t = Tokens { s: sql, i: 0 };
-    if !t.next()?.1.is_word("INSERT") {
-        return None;
-    }
+    let mut t = Tokens {
+        s: sql,
+        i: after_insert_keyword(sql)?,
+    };
     if !t.next()?.1.is_word("INTO") {
         return None;
     }
@@ -447,6 +445,38 @@ fn insert_body(sql: &str) -> Option<InsertBody> {
         // Another token: the parser refuses the INSERT (`INSERT INTO t typo
         // VALUES`), and the server reports the error.
         _ => None,
+    }
+}
+
+/// Tells whether `sql` is an INSERT statement: it starts with INSERT, or
+/// with the WITH clause of an INSERT (`WITH 1 AS x INSERT INTO t ...`).
+pub(crate) fn is_insert(sql: &str) -> bool {
+    after_insert_keyword(sql).is_some()
+}
+
+/// Returns the offset after the INSERT keyword of the INSERT statement `sql`.
+/// `ParserInsertQuery` reads a WITH clause before `INSERT INTO`: its elements
+/// are expressions with an alias and queries in parentheses, so the first
+/// top-level `INSERT INTO` ends it. A top-level SELECT first shows a query
+/// (`WITH 1 AS insert SELECT insert`).
+fn after_insert_keyword(sql: &str) -> Option<usize> {
+    let mut t = Tokens { s: sql, i: 0 };
+    let first = t.next()?.1;
+    if first.is_word("INSERT") {
+        return Some(t.i);
+    }
+    if !first.is_word("WITH") {
+        return None;
+    }
+    loop {
+        let tok = t.next()?.1;
+        if tok.is_word("SELECT") {
+            return None;
+        }
+        let mut peek = t;
+        if tok.is_word("INSERT") && peek.next().is_some_and(|(_, k)| k.is_word("INTO")) {
+            return Some(t.i);
+        }
     }
 }
 
@@ -645,21 +675,38 @@ fn group_is_query(b: &[u8], i: usize) -> bool {
 
 /// Tells whether `sql` calls the table function `input` (at any depth), with
 /// which an `INSERT ... SELECT` reads data (`selectReadsInlineDataViaInputFunction`
-/// in ClickHouse compares the name `input` exactly).
+/// in ClickHouse compares the name `input` exactly). The name can be quoted
+/// (`` `input` ``, `"input"`, `“input”`, with the escapes of a quoted name):
+/// the parser compares the decoded name.
 fn calls_input(sql: &str) -> bool {
     let b = sql.as_bytes();
+    let call = |name: Option<&str>, end: usize| {
+        name == Some("input") && b.get(skip_whitespace_and_comments(b, end)) == Some(&b'(')
+    };
     let mut i = 0;
     while i < b.len() {
         let c = b[i];
         match c {
-            b'\'' | b'"' | b'`' => i = skip_quoted(b, i),
-            _ if starts_unicode_quote(b, i) => i = skip_unicode_quoted(b, i),
+            b'\'' => i = skip_quoted(b, i),
+            b'"' | b'`' => {
+                let j = skip_quoted(b, i);
+                if call(unquote_identifier(&sql[i..j]).as_deref(), j) {
+                    return true;
+                }
+                i = j;
+            }
+            _ if starts_unicode_quote(b, i) => {
+                let j = skip_unicode_quoted(b, i);
+                if call(unicode_unquoted(&sql[i..j], true), j) {
+                    return true;
+                }
+                i = j;
+            }
             _ if starts_line_comment(&b[i..]) => i = skip_line_comment(b, i),
             _ if b[i..].starts_with(b"/*") => i = skip_block_comment(b, i),
             _ if is_word_byte(c) => {
                 let j = word_end(b, i);
-                if &sql[i..j] == "input" && b.get(skip_whitespace_and_comments(b, j)) == Some(&b'(')
-                {
+                if call(Some(&sql[i..j]), j) {
                     return true;
                 }
                 i = j;
@@ -1214,6 +1261,23 @@ mod tests {
                 &["SELECT 1 AS `a;b`;", "SELECT 2"],
             ),
             (
+                "inline data of an INSERT after WITH",
+                "WITH 1 AS x INSERT INTO t FORMAT TSV\nrow\n\nSELECT 77;\nSELECT 2;",
+                &[
+                    "WITH 1 AS x INSERT INTO t FORMAT TSV\nrow",
+                    "SELECT 77;",
+                    "SELECT 2;",
+                ],
+            ),
+            (
+                "inline data of an INSERT with a quoted input",
+                "INSERT INTO t SELECT * FROM `input`('s String') FORMAT TSV\nrow\n\nSELECT 77;",
+                &[
+                    "INSERT INTO t SELECT * FROM `input`('s String') FORMAT TSV\nrow",
+                    "SELECT 77;",
+                ],
+            ),
+            (
                 "semicolon in Unicode quotes",
                 "SELECT ‘a;b’ AS “c;d”; SELECT length(‘a;b’); SELECT ‘a\\’; SELECT 2",
                 &[
@@ -1659,6 +1723,39 @@ mod tests {
             ("INSERT INTO t FORMAT CSV; SELECT 7", &[false, false]),
             ("EXPLAIN INSERT INTO t VALUES (1)", &[false]),
             ("SELECT 'VALUES (1)'", &[false]),
+            // The WITH clause of an INSERT, and a quoted name of `input`.
+            ("WITH 1 AS x INSERT INTO t VALUES (1)", &[true]),
+            (
+                "WITH 1 AS x INSERT INTO t FORMAT TSV\nrow\n\nSELECT 1",
+                &[true, false],
+            ),
+            (
+                "WITH (SELECT 2) AS y, z AS (SELECT 3) INSERT INTO t SELECT * FROM input('s String') FORMAT TSV\nrow\n",
+                &[true],
+            ),
+            ("WITH 1 AS insert SELECT insert FORMAT TSV", &[false]),
+            (
+                "INSERT INTO t SELECT * FROM `input`('s String') FORMAT TSV\nrow\n",
+                &[true],
+            ),
+            (
+                "INSERT INTO t SELECT * FROM \"inp\\x75t\"('s String') FORMAT TSV\nrow\n",
+                &[true],
+            ),
+            (
+                "INSERT INTO t SELECT * FROM “input”('s String') FORMAT TSV\nrow\n",
+                &[true],
+            ),
+            // The parser compares the name with case, and a string is not a
+            // name.
+            (
+                "INSERT INTO t SELECT * FROM `INPUT`('s String') FORMAT TSV\nrow\n",
+                &[false],
+            ),
+            (
+                "INSERT INTO t SELECT * FROM s WHERE 'input'('s') FORMAT TSV\nrow\n",
+                &[false],
+            ),
         ];
         for (input, want) in cases {
             let got: Vec<bool> = split_statements(input)
@@ -1689,6 +1786,14 @@ mod tests {
                 &[true],
             ),
             ("SELECT 1;\nINSERT INTO t FORMAT CSV\n", &[false, true]),
+            ("WITH 1 AS x INSERT INTO t FORMAT TSV", &[true]),
+            ("with 1 as x /* c */ insert -- c\n into t values", &[true]),
+            (
+                "INSERT INTO t SELECT * FROM `input`('s String') FORMAT TSV",
+                &[true],
+            ),
+            ("WITH 1 AS insert SELECT insert FORMAT TSV", &[false]),
+            ("WITH x AS (INSERT INTO t VALUES) SELECT 1", &[false]),
             // Data after the format name, or after VALUES.
             ("INSERT INTO t FORMAT CSV 1", &[false]),
             ("INSERT INTO t FORMAT CSV\n\n", &[false]),

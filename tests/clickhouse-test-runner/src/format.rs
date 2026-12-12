@@ -2,10 +2,10 @@
 //! query.
 
 use crate::split::{
-    dollar_token_end, is_dollar_word, is_one_of, is_space, is_word_byte, leading_keyword,
-    read_identifier, skip_block_comment, skip_line_comment, skip_quoted, skip_unicode_quoted,
-    skip_whitespace_and_comments, starts_line_comment, starts_unicode_quote, utf8_space_len,
-    word_end,
+    dollar_token_end, is_dollar_word, is_insert, is_one_of, is_space, is_word_byte,
+    leading_keyword, read_identifier, skip_block_comment, skip_line_comment, skip_quoted,
+    skip_unicode_quoted, skip_whitespace_and_comments, starts_line_comment, starts_unicode_quote,
+    utf8_space_len, word_end,
 };
 
 /// How the shim writes a result set.
@@ -77,7 +77,8 @@ const RESULT_KEYWORDS: &[&str] = &[
 
 pub(crate) fn returns_rows(sql: &str) -> bool {
     let k = leading_keyword(sql);
-    RESULT_KEYWORDS.contains(&k.as_str())
+    // `WITH 1 AS x INSERT INTO t ...` is an INSERT.
+    RESULT_KEYWORDS.contains(&k.as_str()) && !(k == "WITH" && is_insert(sql))
 }
 
 /// Removes a top-level `FORMAT <name>` clause from a result-set statement and
@@ -122,15 +123,30 @@ const OPERAND_START_KEYWORDS: &[&str] = &["DISTINCT", "NOT", "CASE"];
 const AFTER_NOT_KEYWORDS: &[&str] = &["IN", "LIKE", "ILIKE", "BETWEEN", "REGEXP"];
 
 /// Returns the position of a top-level `FORMAT <name>` clause.
+///
+/// After the clause, the server accepts only a SETTINGS clause. With other
+/// text after it, or a second clause (`FORMAT Native FORMAT TSV`), the
+/// statement has none here: it goes to the server as it is, and the server
+/// gives SYNTAX_ERROR. To remove one of the clauses would make it valid.
 fn find_format_clause(sql: &str) -> Option<(usize, usize, String)> {
     let b = sql.as_bytes();
+    let mut clause = None;
     scan_format_keywords(sql, |i, j| {
         // `ORDER BY format DESC` and `FROM format t` end the query too: a
         // word after FORMAT that is not a format name shows an identifier
         // named `format`.
         let (name, m, _) = read_identifier(sql, j)?;
-        (is_format_name(&name) && ends_query(b, m)).then_some((i, m, name))
-    })
+        if !is_format_name(&name) {
+            return None;
+        }
+        if clause.is_some() || !ends_query(b, m) {
+            clause = None;
+            return Some(());
+        }
+        clause = Some((i, m, name));
+        None
+    });
+    clause
 }
 
 /// Tells whether the word FORMAT at `at`, the last word of `head`, can start
@@ -258,10 +274,14 @@ fn scan_format_keywords<T>(sql: &str, mut f: impl FnMut(usize, usize) -> Option<
             // (`f$format`, `$a$b$`).
             _ if is_word_byte(c) || c == b'$' => {
                 let j = word_end(b, i);
+                // A word after the `.` of a name is a name, also after
+                // whitespace or a comment (`t. /* c */ format`). Just after
+                // the `.` of a number, the lexer refuses it (`2.format`).
+                let after_dot = before.dot || (i > 0 && b[i - 1] == b'.');
                 if depth == 0
                     && after_operand
                     && b[i..j].eq_ignore_ascii_case(b"FORMAT")
-                    && (i == 0 || b[i - 1] != b'.')
+                    && !after_dot
                     && let Some(found) = f(i, j)
                 {
                     return Some(found);
@@ -271,7 +291,7 @@ fn scan_format_keywords<T>(sql: &str, mut f: impl FnMut(usize, usize) -> Option<
                     word,
                     WordContext {
                         first: i == first,
-                        after_dot: i > 0 && b[i - 1] == b'.',
+                        after_dot,
                         word_before,
                         set_distinct: before.set_distinct,
                         after_pipe: before.pipe,
@@ -1004,6 +1024,48 @@ mod tests {
                 "jsoneachrow",
                 false,
             ),
+            // Two clauses, or a clause after SETTINGS: the server gives
+            // SYNTAX_ERROR for the text as it is.
+            (
+                "SELECT 99 FORMAT Native FORMAT TSV",
+                "SELECT 99 FORMAT Native FORMAT TSV",
+                "TabSeparated",
+                true,
+            ),
+            (
+                "SELECT 1 FORMAT TSV SETTINGS max_threads = 1 FORMAT TSV",
+                "SELECT 1 FORMAT TSV SETTINGS max_threads = 1 FORMAT TSV",
+                "TabSeparated",
+                true,
+            ),
+            (
+                "SELECT 1 FORMAT Native FORMAT TSV SETTINGS max_threads = 1",
+                "SELECT 1 FORMAT Native FORMAT TSV SETTINGS max_threads = 1",
+                "TabSeparated",
+                true,
+            ),
+            // After the `.` of a name, also after whitespace or a comment,
+            // `format` is a name. After the number `2.` and a space, it is the
+            // clause; just after the `.`, the lexer refuses the number.
+            (
+                "FROM (SELECT 7 AS format) AS t SELECT t. /* gap */ format TSV",
+                "FROM (SELECT 7 AS format) AS t SELECT t. /* gap */ format TSV",
+                "TabSeparated",
+                true,
+            ),
+            (
+                "SELECT t.\n  format FORMAT TSV",
+                "SELECT t.\n  format ",
+                "TSV",
+                true,
+            ),
+            ("SELECT 2. format TSV", "SELECT 2. ", "TSV", true),
+            (
+                "SELECT 2.format TSV",
+                "SELECT 2.format TSV",
+                "TabSeparated",
+                true,
+            ),
         ];
         for (input, sql, name, supported) in cases {
             let (got_sql, f) = split_output_format(input);
@@ -1052,6 +1114,8 @@ mod tests {
         assert!(returns_rows("BACKUP TABLE system.one TO Null"));
         assert!(returns_rows("restore TABLE t FROM Memory('b')"));
         assert!(!returns_rows("INSERT INTO t VALUES (1)"));
+        assert!(!returns_rows("WITH 1 AS x INSERT INTO t VALUES (1)"));
+        assert!(returns_rows("WITH 1 AS insert SELECT insert"));
         assert!(!returns_rows("CREATE TABLE t (x UInt8) ENGINE = Memory"));
     }
 }

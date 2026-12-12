@@ -999,6 +999,51 @@ fn lexer_and_insert_forms() {
         let (got, err, code) = shim(query);
         assert_eq!((got.as_str(), code), want, "{query}: {err}");
     }
+
+    // An INSERT after a WITH clause, and an INSERT with a quoted name of
+    // `input`: the data ends at the empty line, and the next statement runs.
+    // (The values are those of clickhouse-client 26.10.)
+    let script = "CREATE TEMPORARY TABLE w (s String);\n\
+         WITH 1 AS x INSERT INTO w FORMAT TSV\none\n\n\
+         SELECT 77;\n\
+         INSERT INTO w SELECT * FROM `input`('s String') FORMAT TSV\ntwo\n\n\
+         INSERT INTO w SELECT * FROM \"input\"('s String') FORMAT TSV\nthree\n\n\
+         WITH 1 AS x INSERT INTO w VALUES ('four');\n\
+         SELECT arraySort(groupArray(s)) FROM w;\n";
+    let (got, err, code) = shim_stdin(&[], script.as_bytes());
+    assert_eq!(
+        (got.as_str(), code),
+        ("77\n['four','one','three','two']\n", 0),
+        "{err}"
+    );
+    let other = OwnTable::new("shim_live_with_insert");
+    let w = other.name();
+    let (_, err, code) = shim(&format!("CREATE TABLE {w} (v String) ENGINE = Memory"));
+    assert_eq!(code, 0, "{err}");
+    let query = format!("WITH 1 AS x INSERT INTO {w} FORMAT CSV");
+    let (got, err, code) = shim_stdin(&["--query", &query], b"nine\n");
+    assert_eq!((got.as_str(), code), ("", 0), "{query}: {err}");
+    assert_eq!(server_tsv(&format!("SELECT v FROM {w}")), b"nine\n");
+
+    // The shim does not remove a FORMAT clause where the server refuses the
+    // text (two clauses), and a name after the `.` of a name is not the
+    // clause.
+    for (query, want) in [
+        ("SELECT 99 FORMAT Native FORMAT TSV", ("", 62)),
+        (
+            "SELECT 1 FORMAT TSV SETTINGS max_threads = 1 FORMAT TSV",
+            ("", 62),
+        ),
+        (
+            "FROM (SELECT 7 AS format) AS t SELECT t. /* gap */ format TSV",
+            ("7\n", 0),
+        ),
+        ("SELECT 2. format TSV", ("2\n", 0)),
+        ("SELECT 2.format TSV", ("", 62)),
+    ] {
+        let (got, err, code) = shim(query);
+        assert_eq!((got.as_str(), code), want, "{query}: {err}");
+    }
 }
 
 /// A table of one test run, with a name that no other run uses. Dropped at the

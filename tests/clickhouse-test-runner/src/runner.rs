@@ -12,7 +12,7 @@ use crate::format::{OutputFormat, returns_rows, split_output_format};
 use crate::log::InvocationLog;
 use crate::render::{Context, render_cell, write_string};
 use crate::split::{
-    Statement, dollar_token_end, has_word, heredoc_end, is_word_byte, leading_keyword,
+    Statement, dollar_token_end, has_word, heredoc_end, is_insert, is_word_byte, leading_keyword,
     leading_word_is_call, skip_block_comment, skip_line_comment, skip_quoted, skip_unicode_quoted,
     skip_whitespace_and_comments, starts_line_comment, starts_unicode_quote, starts_with_paren,
     unicode_unquoted, unquote_identifier, word_end,
@@ -692,8 +692,12 @@ fn write_header(out: &mut Vec<u8>, cells: impl Iterator<Item = Vec<u8>>, raw: bo
 /// word that a `(` follows is a function call (`replace('a', 'a', 'b')`), not
 /// a keyword.
 fn is_command(sql: &str) -> bool {
-    !leading_word_is_call(sql)
-        && matches!(
+    if leading_word_is_call(sql) {
+        return false;
+    }
+    // `WITH 1 AS x INSERT INTO t ...` is an INSERT.
+    is_insert(sql)
+        || matches!(
             leading_keyword(sql).as_str(),
             "INSERT"
                 | "DELETE"
@@ -1151,6 +1155,7 @@ mod tests {
             "CREATE TABLE t (x UInt8) ENGINE = Memory",
             "-- c\nALTER TABLE t DELETE WHERE 1",
             "SET implicit_select = 0",
+            "WITH 1 AS x INSERT INTO t VALUES (1)",
         ] {
             assert!(is_command(sql), "{sql}");
         }
@@ -1162,6 +1167,8 @@ mod tests {
             "replace('abc', 'b', 'x')",
             "REPLACE ('a', 'a', 'b')",
             "(replace('a', 'a', 'b'))",
+            "insert('abc', 2, 'x')",
+            "WITH 1 AS insert SELECT insert",
         ] {
             assert!(!is_command(sql), "{sql}");
         }
