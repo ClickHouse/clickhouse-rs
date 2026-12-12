@@ -104,11 +104,29 @@ fi
 # run after an interrupt of the script. Use it only for a known client bug
 # that makes random tests fail; do not use it to grow or check the allowlist.
 
+# A signal to this script does not reach the runner: tests/clickhouse-test
+# runs in a process group of its own, so also Ctrl+C (SIGINT to the process
+# group of the terminal) reaches only this script and tee. (When tee stops,
+# the runner exits with 120 at its next write.) After SIGINT or SIGTERM, the
+# script waits for the current run to end, starts no other run, and exits
+# with 128 + the signal number.
+interrupted=0
+trap 'interrupted=130' INT
+trap 'interrupted=143' TERM
+
+stop_if_interrupted() {
+  if (( interrupted != 0 )); then
+    echo "Error: the script was interrupted (exit code ${interrupted}), so there is no retry. See the output above." >&2
+    exit "${interrupted}"
+  fi
+}
+
 # run_attempt <log> runs the runner on the current selectors and sets
 # attempt_status, attempt_failed and attempt_passed.
 run_attempt() {
   local log="$1" t
   shift
+  stop_if_interrupted
   set +e
   "${runner[@]}" --max-failures-chain 1000000 "$@" -- "${selectors[@]}" 2>&1 | tee "${log}"
   attempt_status=${PIPESTATUS[0]}
@@ -126,14 +144,6 @@ result_names() {
   sed -nE 's/^\[[ 0-9]+\/[ 0-9]+\] ([^ :]+): +\[ [A-Z_]+ \].*/\1/p' "$1"
 }
 
-# tests/clickhouse-test runs in a process group of its own, so a signal to
-# this script alone (not to its process group) does not stop the runner. The
-# script then exits after the current run, with no retry, with 128 + the
-# signal number.
-interrupted=0
-trap 'interrupted=130' INT
-trap 'interrupted=143' TERM
-
 # stop_if_stopped_early: tests/clickhouse-test exits with 1 when tests
 # failed. Each other code that is not 0 means that the run stopped before its
 # end (2: the server died, 3: the time limit, 4: the failure limit, 5: a
@@ -142,10 +152,7 @@ trap 'interrupted=143' TERM
 # result, and a retry runs only the failed tests, so the script exits with
 # that code.
 stop_if_stopped_early() {
-  if (( interrupted != 0 )); then
-    echo "Error: the script was interrupted (exit code ${interrupted}), so there is no retry. See the output above." >&2
-    exit "${interrupted}"
-  fi
+  stop_if_interrupted
   if (( attempt_status != 0 && attempt_status != 1 )); then
     echo "Error: the run stopped early (exit code ${attempt_status}). A retry runs only the failed tests, so there is no retry. See the output above." >&2
     exit "${attempt_status}"
@@ -161,8 +168,9 @@ if (( attempt_status != 0 )) && [[ ${#attempt_failed[@]} -eq 0 ]]; then
   echo "Error: the run failed (exit code ${attempt_status}), but no test failed. See the output above." >&2
   exit "${attempt_status}"
 fi
-# Each selected test that has a test file must have a result in the first
-# run: a retry cannot give a result to a test that did not run. (The current
+# Each selected test that has a test file must have a result in a failed
+# first run: a retry cannot give a result to a test that did not run. A first
+# run that passes is taken as it is, as with RETRY_FAILED=0. (The current
 # directory is the upstream checkout.)
 if (( attempt_status != 0 )); then
   no_result=()
@@ -200,6 +208,7 @@ while (( ${#pending[@]} > 0 && attempt < retries )); do
   done
   pending=("${still_failed[@]}")
 done
+stop_if_interrupted
 
 if [[ -n "${passed_on_retry}" ]]; then
   msg="These tests failed and then passed on a retry: ${passed_on_retry}"

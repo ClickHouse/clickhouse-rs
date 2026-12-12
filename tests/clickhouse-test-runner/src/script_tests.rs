@@ -376,11 +376,19 @@ fn a_retry_must_report_ok() {
             "2",
             &[
                 "1\n00001_a FAIL\n00002_b OK\n00005_e OK",
-                "0\nSIGTERM\n00001_a OK",
+                "1\nSIGTERM\n00001_a FAIL",
             ],
             143,
             "Error: the script was interrupted (exit code 143), so there is no retry.",
             "00001_a",
+        ),
+        // Ctrl+C stops tee, and the runner exits with 120 with no FAIL line.
+        (
+            "1",
+            &["120\nSIGINT\n00001_a OK"],
+            130,
+            "Error: the script was interrupted (exit code 130), so there is no retry.",
+            "00001_a|00002_b|00005_e",
         ),
         (
             "1",
@@ -405,6 +413,33 @@ fn a_retry_must_report_ok() {
         assert_eq!(done, runs.len(), "{runs:?}: {err}");
         assert_eq!(selector, format!("^({last})\\.(sql|sql\\.j2)$"), "{runs:?}");
     }
+}
+
+/// A signal between two runs (here: during the check for tests with no
+/// result, from a `comm` that signals the script) also stops the retry.
+#[test]
+fn an_interrupt_between_runs_stops_the_retry() {
+    let fixture = Fixture::new();
+    let comm = std::env::var("PATH")
+        .unwrap_or_default()
+        .split(':')
+        .map(|d| Path::new(d).join("comm"))
+        .find(|p| p.is_file())
+        .unwrap();
+    fixture.write_exe(
+        "bin/comm",
+        &format!(
+            "#!/bin/sh\nkill -INT \"$PPID\"\nexec {} \"$@\"\n",
+            comm.display()
+        ),
+    );
+    let (code, err, done, _) =
+        run_with_retries(&fixture, "1", &["1\n00001_a FAIL\n00002_b OK\n00005_e OK"]);
+    assert_eq!((code, done), (130, 1), "{err}");
+    assert!(
+        err.contains("Error: the script was interrupted (exit code 130), so there is no retry."),
+        "{err}"
+    );
 }
 
 /// An allowlisted test with no test file in the checkout runs nothing, so a
