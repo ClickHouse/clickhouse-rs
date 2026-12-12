@@ -124,6 +124,7 @@ pub(super) fn type_fixed_width(data_type: &DataTypeNode) -> Option<usize> {
         DataTypeNode::SimpleAggregateFunction(_, inner) => type_fixed_width(inner),
         DataTypeNode::Variant(_) => None,
         DataTypeNode::Dynamic => None,
+        DataTypeNode::DynamicWithMaxTypes(_) => None,
         DataTypeNode::JSON => None,
         DataTypeNode::JsonWithHint(_) => None,
         DataTypeNode::Point => Some(16), // Tuple(Float64, Float64)
