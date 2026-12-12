@@ -216,12 +216,14 @@ fn both_scripts_refuse_an_empty_selection() {
 /// A fake `tests/clickhouse-test` for `RETRY_FAILED`. Each run prints the
 /// results of the file `run-<n>` (first line: the exit code; then
 /// `<test> <status>` lines, or `SIGINT` or `SIGTERM` to send that signal to
-/// the script only), and writes its test selector to `args-<n>`.
+/// the script only), and writes its test selector to `args-<n>` and the PID
+/// of the script (its parent) to `script-pid`.
 const FAKE_RUNNER: &str = "\
 import os, pathlib, signal, sys
 d = pathlib.Path(os.environ['FAKE_RUNS'])
 n = len(list(d.glob('args-*')))
 (d / f'args-{n}').write_text(sys.argv[-1])
+(d / 'script-pid').write_text(str(os.getppid()))
 code, *results = (d / f'run-{n}').read_text().splitlines()
 for i, line in enumerate(results):
     if line in ('SIGINT', 'SIGTERM'):
@@ -376,6 +378,16 @@ fn a_retry_must_report_ok() {
             "2",
             &[
                 "1\n00001_a FAIL\n00002_b OK\n00005_e OK",
+                "0\nSIGTERM\n00001_a OK",
+            ],
+            143,
+            "Error: the script was interrupted (exit code 143), so there is no retry.",
+            "00001_a",
+        ),
+        (
+            "2",
+            &[
+                "1\n00001_a FAIL\n00002_b OK\n00005_e OK",
                 "1\nSIGTERM\n00001_a FAIL",
             ],
             143,
@@ -416,7 +428,9 @@ fn a_retry_must_report_ok() {
 }
 
 /// A signal between two runs (here: during the check for tests with no
-/// result, from a `comm` that signals the script) also stops the retry.
+/// result, from a `comm` that signals the script) also stops the retry. The
+/// PID comes from the fake runner: the parent of `comm` can be a subshell of
+/// the process substitution (bash before 5.2).
 #[test]
 fn an_interrupt_between_runs_stops_the_retry() {
     let fixture = Fixture::new();
@@ -429,7 +443,7 @@ fn an_interrupt_between_runs_stops_the_retry() {
     fixture.write_exe(
         "bin/comm",
         &format!(
-            "#!/bin/sh\nkill -INT \"$PPID\"\nexec {} \"$@\"\n",
+            "#!/bin/sh\nkill -INT \"$(cat \"$FAKE_RUNS/script-pid\")\"\nexec {} \"$@\"\n",
             comm.display()
         ),
     );

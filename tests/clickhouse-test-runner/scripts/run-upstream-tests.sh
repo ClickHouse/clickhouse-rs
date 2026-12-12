@@ -105,11 +105,11 @@ fi
 # that makes random tests fail; do not use it to grow or check the allowlist.
 
 # A signal to this script does not reach the runner: tests/clickhouse-test
-# runs in a process group of its own, so also Ctrl+C (SIGINT to the process
-# group of the terminal) reaches only this script and tee. (When tee stops,
-# the runner exits with 120 at its next write.) After SIGINT or SIGTERM, the
-# script waits for the current run to end, starts no other run, and exits
-# with 128 + the signal number.
+# moves to a process group of its own when it starts, so also Ctrl+C (SIGINT
+# to the process group of the terminal) does not reach it after its start.
+# (Ctrl+C stops tee, and the runner exits with 120 at its next write.) After
+# SIGINT or SIGTERM, the script waits for the current run to end, starts no
+# other run, and exits with 128 + the signal number.
 interrupted=0
 trap 'interrupted=130' INT
 trap 'interrupted=143' TERM
