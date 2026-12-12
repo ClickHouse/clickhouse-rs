@@ -567,55 +567,64 @@ impl Display for IntervalType {
     }
 }
 
+/// Returns the arguments of a `Name(...)` type, or `None` if the input does
+/// not start with `name` followed by `(`, or does not end with `)`.
+/// Using `strip_prefix`/`strip_suffix` instead of fixed byte offsets keeps
+/// malformed names (for example `Arrayé)`) from panicking on a slice that
+/// splits a character, and rejects wrong delimiters such as `Array[Int32]`.
+fn type_args<'a>(input: &'a str, name: &str) -> Option<&'a str> {
+    input
+        .strip_prefix(name)?
+        .strip_prefix('(')?
+        .strip_suffix(')')
+}
+
 fn parse_fixed_string(input: &str) -> Result<DataTypeNode, TypesError> {
-    if input.len() >= 14 {
-        let size_str = &input[12..input.len() - 1];
-        let size = size_str.parse::<usize>().map_err(|err| {
-            TypesError::TypeParsingError(format!(
-                "Invalid FixedString size, expected a valid number. Underlying error: {err}, input: {input}, size_str: {size_str}"
-            ))
-        })?;
-        if size == 0 {
-            return Err(TypesError::TypeParsingError(format!(
-                "Invalid FixedString size, expected a positive number, got zero. Input: {input}"
-            )));
-        }
-        return Ok(DataTypeNode::FixedString(size));
+    let Some(size_str) = type_args(input, "FixedString") else {
+        return Err(TypesError::TypeParsingError(format!(
+            "Invalid FixedString format, expected FixedString(N), got {input}"
+        )));
+    };
+    let size = size_str.parse::<usize>().map_err(|err| {
+        TypesError::TypeParsingError(format!(
+            "Invalid FixedString size, expected a valid number. Underlying error: {err}, input: {input}, size_str: {size_str}"
+        ))
+    })?;
+    if size == 0 {
+        return Err(TypesError::TypeParsingError(format!(
+            "Invalid FixedString size, expected a positive number, got zero. Input: {input}"
+        )));
     }
-    Err(TypesError::TypeParsingError(format!(
-        "Invalid FixedString format, expected FixedString(N), got {input}"
-    )))
+    Ok(DataTypeNode::FixedString(size))
 }
 
 fn parse_array(input: &str) -> Result<DataTypeNode, TypesError> {
-    if input.len() >= 8 {
-        let inner_type_str = &input[6..input.len() - 1];
-        let inner_type = DataTypeNode::new(inner_type_str)?;
-        return Ok(DataTypeNode::Array(Box::new(inner_type)));
-    }
-    Err(TypesError::TypeParsingError(format!(
-        "Invalid Array format, expected Array(InnerType), got {input}"
-    )))
+    let Some(inner_type_str) = type_args(input, "Array") else {
+        return Err(TypesError::TypeParsingError(format!(
+            "Invalid Array format, expected Array(InnerType), got {input}"
+        )));
+    };
+    let inner_type = DataTypeNode::new(inner_type_str)?;
+    Ok(DataTypeNode::Array(Box::new(inner_type)))
 }
 
 fn parse_enum(input: &str) -> Result<DataTypeNode, TypesError> {
-    if input.len() >= 9 {
-        let (enum_type, prefix_len) = if input.starts_with("Enum8") {
-            (EnumType::Enum8, 6)
-        } else if input.starts_with("Enum16") {
-            (EnumType::Enum16, 7)
-        } else {
-            return Err(TypesError::TypeParsingError(format!(
-                "Invalid Enum type, expected Enum8 or Enum16, got {input}"
-            )));
-        };
-        let enum_values_map_str = &input[prefix_len..input.len() - 1];
-        let enum_values_map = parse_enum_values_map(enum_values_map_str)?;
-        return Ok(DataTypeNode::Enum(enum_type, enum_values_map));
-    }
-    Err(TypesError::TypeParsingError(format!(
-        "Invalid Enum format, expected Enum8('name' = value), got {input}"
-    )))
+    let (enum_type, name) = if input.starts_with("Enum8") {
+        (EnumType::Enum8, "Enum8")
+    } else if input.starts_with("Enum16") {
+        (EnumType::Enum16, "Enum16")
+    } else {
+        return Err(TypesError::TypeParsingError(format!(
+            "Invalid Enum type, expected Enum8 or Enum16, got {input}"
+        )));
+    };
+    let Some(enum_values_map_str) = type_args(input, name) else {
+        return Err(TypesError::TypeParsingError(format!(
+            "Invalid Enum format, expected Enum8('name' = value), got {input}"
+        )));
+    };
+    let enum_values_map = parse_enum_values_map(enum_values_map_str)?;
+    Ok(DataTypeNode::Enum(enum_type, enum_values_map))
 }
 
 fn parse_datetime(input: &str) -> Result<DataTypeNode, TypesError> {
@@ -632,14 +641,18 @@ fn parse_datetime(input: &str) -> Result<DataTypeNode, TypesError> {
 }
 
 fn parse_decimal(input: &str) -> Result<DataTypeNode, TypesError> {
-    if input.len() >= 10 {
-        let precision_and_scale_str = input[8..input.len() - 1].split(", ").collect::<Vec<_>>();
-        if precision_and_scale_str.len() != 2 {
-            return Err(TypesError::TypeParsingError(format!(
-                "Invalid Decimal format, expected Decimal(P, S), got {input}"
-            )));
-        }
-        let parsed = precision_and_scale_str
+    let Some(args) = type_args(input, "Decimal") else {
+        return Err(TypesError::TypeParsingError(format!(
+            "Invalid Decimal format, expected Decimal(P), got {input}"
+        )));
+    };
+    let precision_and_scale_str = args.split(", ").collect::<Vec<_>>();
+    if precision_and_scale_str.len() != 2 {
+        return Err(TypesError::TypeParsingError(format!(
+            "Invalid Decimal format, expected Decimal(P, S), got {input}"
+        )));
+    }
+    let parsed = precision_and_scale_str
             .iter()
             .map(|s| s.parse::<u8>())
             .collect::<Result<Vec<_>, _>>()
@@ -648,24 +661,20 @@ fn parse_decimal(input: &str) -> Result<DataTypeNode, TypesError> {
                     "Invalid Decimal format, expected Decimal(P, S), got {input}. Underlying error: {err}"
                 ))
             })?;
-        let precision = parsed[0];
-        let scale = parsed[1];
-        if precision == 0 {
-            return Err(TypesError::TypeParsingError(format!(
-                "Invalid Decimal format, expected Decimal(P, S) with P > 0, got {input}"
-            )));
-        }
-        if precision < scale {
-            return Err(TypesError::TypeParsingError(format!(
-                "Invalid Decimal format, expected Decimal(P, S) with P >= S, got {input}"
-            )));
-        }
-        let size = DecimalType::new(parsed[0])?;
-        return Ok(DataTypeNode::Decimal(precision, scale, size));
+    let precision = parsed[0];
+    let scale = parsed[1];
+    if precision == 0 {
+        return Err(TypesError::TypeParsingError(format!(
+            "Invalid Decimal format, expected Decimal(P, S) with P > 0, got {input}"
+        )));
     }
-    Err(TypesError::TypeParsingError(format!(
-        "Invalid Decimal format, expected Decimal(P), got {input}"
-    )))
+    if precision < scale {
+        return Err(TypesError::TypeParsingError(format!(
+            "Invalid Decimal format, expected Decimal(P, S) with P >= S, got {input}"
+        )));
+    }
+    let size = DecimalType::new(parsed[0])?;
+    Ok(DataTypeNode::Decimal(precision, scale, size))
 }
 
 fn parse_datetime64(input: &str) -> Result<DataTypeNode, TypesError> {
@@ -687,29 +696,28 @@ fn parse_datetime64(input: &str) -> Result<DataTypeNode, TypesError> {
 }
 
 fn parse_time64(input: &str) -> Result<DataTypeNode, TypesError> {
-    if input.len() >= 8 {
-        let mut chars = input[7..input.len() - 1].chars();
-        let precision_char = chars.next().ok_or(TypesError::TypeParsingError(format!(
-            "Invalid Time64 precision, expected a positive number. Input: {input}"
-        )))?;
-        let precision = DateTimePrecision::new(precision_char)?;
+    let Some(args) = type_args(input, "Time64") else {
+        return Err(TypesError::TypeParsingError(format!(
+            "Invalid Time64 format, expected Time64(precision, 'timezone'), got {input}"
+        )));
+    };
+    let mut chars = args.chars();
+    let precision_char = chars.next().ok_or(TypesError::TypeParsingError(format!(
+        "Invalid Time64 precision, expected a positive number. Input: {input}"
+    )))?;
+    let precision = DateTimePrecision::new(precision_char)?;
 
-        return Ok(DataTypeNode::Time64(precision));
-    }
-    Err(TypesError::TypeParsingError(format!(
-        "Invalid Time64 format, expected Time64(precision, 'timezone'), got {input}"
-    )))
+    Ok(DataTypeNode::Time64(precision))
 }
 
 fn parse_low_cardinality(input: &str) -> Result<DataTypeNode, TypesError> {
-    if input.len() >= 16 {
-        let inner_type_str = &input[15..input.len() - 1];
-        let inner_type = DataTypeNode::new(inner_type_str)?;
-        return Ok(DataTypeNode::LowCardinality(Box::new(inner_type)));
-    }
-    Err(TypesError::TypeParsingError(format!(
-        "Invalid LowCardinality format, expected LowCardinality(InnerType), got {input}"
-    )))
+    let Some(inner_type_str) = type_args(input, "LowCardinality") else {
+        return Err(TypesError::TypeParsingError(format!(
+            "Invalid LowCardinality format, expected LowCardinality(InnerType), got {input}"
+        )));
+    };
+    let inner_type = DataTypeNode::new(inner_type_str)?;
+    Ok(DataTypeNode::LowCardinality(Box::new(inner_type)))
 }
 
 /// `SimpleAggregateFunction(func_name, InnerType)` is a transparent wrapper.
@@ -718,8 +726,11 @@ fn parse_low_cardinality(input: &str) -> Result<DataTypeNode, TypesError> {
 /// We preserve the full type so that it is correctly serialized back
 /// when sending column type headers during INSERT (RBWNAT format).
 fn parse_simple_aggregate_function(input: &str) -> Result<DataTypeNode, TypesError> {
-    let prefix = "SimpleAggregateFunction(";
-    let inner = &input[prefix.len()..input.len() - 1];
+    let Some(inner) = type_args(input, "SimpleAggregateFunction") else {
+        return Err(TypesError::TypeParsingError(format!(
+            "Invalid SimpleAggregateFunction format, expected SimpleAggregateFunction(func, InnerType), got {input}"
+        )));
+    };
     // Find the first top-level comma (not inside parentheses) to split
     // the function name from the inner type.
     let mut depth = 0u32;
@@ -748,33 +759,31 @@ fn parse_simple_aggregate_function(input: &str) -> Result<DataTypeNode, TypesErr
 }
 
 fn parse_nullable(input: &str) -> Result<DataTypeNode, TypesError> {
-    if input.len() >= 10 {
-        let inner_type_str = &input[9..input.len() - 1];
-        let inner_type = DataTypeNode::new(inner_type_str)?;
-        return Ok(DataTypeNode::Nullable(Box::new(inner_type)));
-    }
-    Err(TypesError::TypeParsingError(format!(
-        "Invalid Nullable format, expected Nullable(InnerType), got {input}"
-    )))
+    let Some(inner_type_str) = type_args(input, "Nullable") else {
+        return Err(TypesError::TypeParsingError(format!(
+            "Invalid Nullable format, expected Nullable(InnerType), got {input}"
+        )));
+    };
+    let inner_type = DataTypeNode::new(inner_type_str)?;
+    Ok(DataTypeNode::Nullable(Box::new(inner_type)))
 }
 
 fn parse_map(input: &str) -> Result<DataTypeNode, TypesError> {
-    if input.len() >= 5 {
-        let inner_types_str = &input[4..input.len() - 1];
-        let inner_types = parse_inner_types(inner_types_str)?;
-        if inner_types.len() != 2 {
-            return Err(TypesError::TypeParsingError(format!(
-                "Expected two inner elements in a Map from input {input}"
-            )));
-        }
-        return Ok(DataTypeNode::Map([
-            Box::new(inner_types[0].clone()),
-            Box::new(inner_types[1].clone()),
-        ]));
+    let Some(inner_types_str) = type_args(input, "Map") else {
+        return Err(TypesError::TypeParsingError(format!(
+            "Invalid Map format, expected Map(KeyType, ValueType), got {input}"
+        )));
+    };
+    let inner_types = parse_inner_types(inner_types_str)?;
+    if inner_types.len() != 2 {
+        return Err(TypesError::TypeParsingError(format!(
+            "Expected two inner elements in a Map from input {input}"
+        )));
     }
-    Err(TypesError::TypeParsingError(format!(
-        "Invalid Map format, expected Map(KeyType, ValueType), got {input}"
-    )))
+    Ok(DataTypeNode::Map([
+        Box::new(inner_types[0].clone()),
+        Box::new(inner_types[1].clone()),
+    ]))
 }
 
 fn parse_json(input: &str) -> Result<DataTypeNode, TypesError> {
@@ -866,30 +875,28 @@ fn remove_json_header(input: &str) -> Result<&str, TypesError> {
 }
 
 fn parse_tuple(input: &str) -> Result<DataTypeNode, TypesError> {
-    if input.len() > 7 {
-        let inner_types_str = &input[6..input.len() - 1];
-        let inner_types = parse_inner_types(inner_types_str)?;
-        if inner_types.is_empty() {
-            return Err(TypesError::TypeParsingError(format!(
-                "Expected at least one inner element in a Tuple from input {input}"
-            )));
-        }
-        return Ok(DataTypeNode::Tuple(inner_types));
+    let Some(inner_types_str) = type_args(input, "Tuple") else {
+        return Err(TypesError::TypeParsingError(format!(
+            "Invalid Tuple format, expected Tuple(Type1, Type2, ...), got {input}"
+        )));
+    };
+    let inner_types = parse_inner_types(inner_types_str)?;
+    if inner_types.is_empty() {
+        return Err(TypesError::TypeParsingError(format!(
+            "Expected at least one inner element in a Tuple from input {input}"
+        )));
     }
-    Err(TypesError::TypeParsingError(format!(
-        "Invalid Tuple format, expected Tuple(Type1, Type2, ...), got {input}"
-    )))
+    Ok(DataTypeNode::Tuple(inner_types))
 }
 
 fn parse_variant(input: &str) -> Result<DataTypeNode, TypesError> {
-    if input.len() >= 9 {
-        let inner_types_str = &input[8..input.len() - 1];
-        let inner_types = parse_inner_types(inner_types_str)?;
-        return Ok(DataTypeNode::Variant(inner_types));
-    }
-    Err(TypesError::TypeParsingError(format!(
-        "Invalid Variant format, expected Variant(Type1, Type2, ...), got {input}"
-    )))
+    let Some(inner_types_str) = type_args(input, "Variant") else {
+        return Err(TypesError::TypeParsingError(format!(
+            "Invalid Variant format, expected Variant(Type1, Type2, ...), got {input}"
+        )));
+    };
+    let inner_types = parse_inner_types(inner_types_str)?;
+    Ok(DataTypeNode::Variant(inner_types))
 }
 
 /// Considers the element type parsed once we reach a comma outside of parens AND after an unescaped tick.
@@ -965,8 +972,7 @@ fn parse_enum_index(input_bytes: &[u8], input: &str) -> Result<i16, TypesError> 
     String::from_utf8(input_bytes.to_vec())
         .map_err(|_| {
             TypesError::TypeParsingError(format!(
-                "Invalid UTF-8 sequence in input for the enum index: {}",
-                &input
+                "Invalid UTF-8 sequence in input for the enum index: {input}"
             ))
         })?
         .parse::<i16>()
@@ -1031,6 +1037,14 @@ fn unescape_enum_name(input: &[u8], source: &str) -> Result<String, TypesError> 
 }
 
 fn parse_enum_values_map(input: &str) -> Result<HashMap<i16, String>, TypesError> {
+    // Every entry starts with a quoted name, so an empty input (from
+    // `Enum8()`) or one starting with another character is invalid.
+    // Checking this first also keeps `start_index = 1` below in range.
+    if !input.starts_with('\'') {
+        return Err(TypesError::TypeParsingError(format!(
+            "Invalid Enum format - expected `'name' = value`, input: {input}",
+        )));
+    }
     let mut names: Vec<String> = Vec::new();
     let mut indices: Vec<i16> = Vec::new();
     let mut parsing_name = true; // false when parsing the index
@@ -1048,7 +1062,11 @@ fn parse_enum_values_map(input: &str) -> Result<HashMap<i16, String>, TypesError
             } else if input_bytes[i] == b'\'' {
                 // non-escaped closing tick - push the name
                 let name_bytes = &input_bytes[start_index..i];
-                let name = unescape_enum_name(name_bytes, &input[start_index..i])?;
+                // Do not slice `input` here: `start_index` can point inside
+                // a multi-byte character (for example `Enum8(é'' = 1)`),
+                // which would panic. The whole input is enough context
+                // for the error message.
+                let name = unescape_enum_name(name_bytes, input)?;
                 names.push(name);
 
                 // Skip ` = ` and the first digit, as it will always have at least one
@@ -1922,6 +1940,47 @@ mod tests {
         assert!(DataTypeNode::new("Enum32('A' = 1, 'B' =)").is_err());
         assert!(DataTypeNode::new("Enum32('A' = 1, 'B' = )").is_err());
         assert!(DataTypeNode::new("Enum32('A'= 1,'B' =)").is_err());
+    }
+
+    #[test]
+    fn test_malformed_type_names_return_errors() {
+        // See https://github.com/ClickHouse/clickhouse-rs/issues/578:
+        // these used to panic instead of returning an error.
+        for name in [
+            "Arrayé)",
+            "Nullableé)",
+            "LowCardinalityé)",
+            "FixedStringé1)",
+            "Mapé)",
+            "Tupleé)",
+            "Variantéé)",
+            "Decimalé)",
+            "Time64é)",
+            "Enum16é)",
+            "Enum8(é'' = 1)",
+            "SimpleAggregateFunction(",
+            "Array[Int32]",
+        ] {
+            assert!(
+                DataTypeNode::new(name).is_err(),
+                "{name} should be an error"
+            );
+        }
+
+        // Valid nested types still parse.
+        assert_eq!(
+            DataTypeNode::new("Array(Nullable(Int32))").unwrap(),
+            DataTypeNode::Array(Box::new(DataTypeNode::Nullable(Box::new(
+                DataTypeNode::Int32
+            ))))
+        );
+        assert_eq!(
+            DataTypeNode::new("SimpleAggregateFunction(sum, UInt64)").unwrap(),
+            DataTypeNode::SimpleAggregateFunction(
+                "sum".to_string(),
+                Box::new(DataTypeNode::UInt64)
+            )
+        );
     }
 
     #[test]
