@@ -18,7 +18,7 @@ pub(crate) struct OutputFormat {
     pub(crate) types: bool,
     /// Top-level strings are not escaped.
     pub(crate) raw: bool,
-    /// The `Null` format: the values are read, but not written.
+    /// The `Null` format: nothing is written.
     pub(crate) discard: bool,
     pub(crate) supported: bool,
 }

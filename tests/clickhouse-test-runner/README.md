@@ -276,8 +276,9 @@ tests read their own queries from `system.query_log`.
   `Client::query()`, which reads `?` as a bind placeholder). Statements that
   start with `SELECT`, `WITH`, `FROM`, `SHOW`, `DESC`, `DESCRIBE`, `EXISTS`,
   `EXPLAIN`, `CHECK`, `KILL`, `BACKUP` or `RESTORE` run with
-  `Query::fetch_native()`; all other
-  statements run with `Query::execute()`. An `INSERT` with inline data goes as
+  `Query::fetch_native()` (with `FORMAT Null`: `Query::fetch_bytes()`, see
+  "Output formats"); all other statements run with `Query::execute()`. An
+  `INSERT` with inline data goes as
   one statement through `execute()`: the HTTP request body has the query and
   the data. An `INSERT` with no data in its text (nothing after
   `FORMAT <name>` up to the end of the text, or nothing but a `;` after
@@ -367,10 +368,19 @@ tests read their own queries from `system.query_log`.
   expression alone (`SET implicit_select = 1`) has no `FORMAT` clause: the
   text goes to the server as it is (`SYNTAX_ERROR`, as in
   `clickhouse-client`). It keeps
-  `FORMAT Null` (the server sends no rows; for `EXPLAIN` the server still
-  sends the plan, and the program writes it), and it keeps the clause in
-  another language than SQL. The type line of `...WithNamesAndTypes` is the
-  `DataTypeNode` of the client. The `TSVRaw...` formats write top-level
+  `FORMAT Null`, so that the server gets the text of the test (a test can
+  read it back from `system.query_log`). The server then sends nothing, in
+  the `Null` format, which `fetch_native()` refuses, so the query runs with
+  `fetch_bytes("Native")`: it sends the same `default_format` as
+  `fetch_native()`, which is part of the key of the query result cache. For
+  `EXPLAIN`, `ignore_format_null_for_explain` (on by default) makes the
+  server ignore `FORMAT Null` and send the plan in `Native`: that query runs
+  with `fetch_native()`, and the program writes the plan. The program follows
+  a `SET` of `ignore_format_null_for_explain`, as `clickhouse-client` does,
+  but not the setting in a `SETTINGS` clause of the `EXPLAIN` or a
+  `compatibility` older than 26.2 (no upstream test uses them for it). The
+  program also keeps the clause in another language than SQL. The type line
+  of `...WithNamesAndTypes` is the `DataTypeNode` of the client. The `TSVRaw...` formats write top-level
   strings and `Enum` labels, and the header lines, without escapes.
 - **TLS.** `--secure` fails with an error: the program is built without a TLS
   feature of clickhouse-rs, so it connects over HTTP only.

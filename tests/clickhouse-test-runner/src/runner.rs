@@ -133,6 +133,9 @@ pub(crate) struct Runner<'a> {
     /// Set by `SET implicit_select = 1`, with which an expression alone
     /// (`1 + 2`) is a query.
     implicit: bool,
+    /// `ignore_format_null_for_explain` (on by default), from a `SET`: with
+    /// it, the server ignores `FORMAT Null` for EXPLAIN and sends the plan.
+    explain_ignores_null: bool,
     /// `throw_if_no_data_to_insert`, from the command line or a `SET`.
     throw_if_no_data: bool,
     /// `async_insert`, from the command line or a `SET`. clickhouse-client
@@ -181,6 +184,7 @@ impl<'a> Runner<'a> {
             set_params: BTreeMap::new(),
             dialect: String::new(),
             implicit: false,
+            explain_ignores_null: true,
             throw_if_no_data: opts.throw_if_no_data_to_insert,
             async_insert: opts.async_insert,
             compatibility: opts.compatibility,
@@ -461,20 +465,26 @@ impl<'a> Runner<'a> {
                 format.name
             )));
         }
-        let explain_null = format.discard && leading_keyword(sql) == "EXPLAIN";
+        let explain_null =
+            format.discard && self.explain_ignores_null && leading_keyword(sql) == "EXPLAIN";
         if explain_null {
-            // With ignore_format_null_for_explain (on by default), the server
-            // ignores `FORMAT Null` for EXPLAIN and sends the plan. The server
-            // decides, so write the rows that it sends.
+            // With ignore_format_null_for_explain, the server ignores
+            // `FORMAT Null` for EXPLAIN and sends the plan in the default
+            // format (Native). Write the rows that it sends.
             format = OutputFormat::tab_separated();
+        } else if format.discard {
+            // `FORMAT Null`: send the text as it is (a test can read it back
+            // from system.query_log). The server sends nothing, in the `Null`
+            // format, which `fetch_native()` refuses. `fetch_bytes("Native")`
+            // sends the same `default_format` as `fetch_native()`: the
+            // setting is part of the key of the query result cache.
+            let mut cursor = self.query(sql).fetch_bytes("Native")?;
+            while cursor.next().await?.is_some() {}
+            return Ok(());
         }
-        // With `FORMAT Null`, send the text as it is: the server sends no
-        // rows. Otherwise remove the clause, so that the server sends Native.
-        let query = if format.discard || explain_null {
-            sql.to_owned()
-        } else {
-            query
-        };
+        // Remove the clause, so that the server sends Native. For EXPLAIN,
+        // send `FORMAT Null` as it is.
+        let query = if explain_null { sql.to_owned() } else { query };
         let mut cursor = self.query(&query).fetch_native()?;
         let mut header = format.names || format.types;
         // As clickhouse-client, write each block when it arrives: when the
@@ -521,10 +531,6 @@ impl<'a> Runner<'a> {
                     )));
                 }
                 values.push(column);
-            }
-            if format.discard {
-                // `FORMAT Null`: the values are decoded, but not written.
-                continue;
             }
             for row in 0..block.num_rows() {
                 for (i, (c, column)) in columns.iter().zip(&values).enumerate() {
@@ -599,6 +605,9 @@ impl<'a> Runner<'a> {
                     match name.as_str() {
                         "dialect" => self.dialect = if default { String::new() } else { value },
                         "implicit_select" => self.implicit = !default && set_bool(&value),
+                        "ignore_format_null_for_explain" => {
+                            self.explain_ignores_null = default || set_bool(&value)
+                        }
                         "throw_if_no_data_to_insert" => {
                             self.throw_if_no_data = default || set_bool(&value)
                         }

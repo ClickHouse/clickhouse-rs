@@ -316,6 +316,78 @@ fn output_formats() {
     );
 }
 
+/// `FORMAT Null`: the statement goes to the server with its text, in the
+/// session, and the shim writes nothing; an error of the query is reported.
+/// For `EXPLAIN` the server ignores the clause and the shim writes the plan,
+/// unless a `SET` turned `ignore_format_null_for_explain` off. A query with
+/// `FORMAT Null` fills the query result cache for the next query. The values
+/// are the output and the `system.query_log` rows of clickhouse-client 26.10.
+#[test]
+fn format_null() {
+    if !live() {
+        return;
+    }
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let name = format!("shim_live_format_null_{}_{nanos}", std::process::id());
+    let cached = format!(
+        "SELECT count() FROM (SELECT number FROM numbers(3) SETTINGS use_query_cache = 1, \
+         query_cache_min_query_runs = 0, query_cache_tag = '{name}')"
+    );
+    let script = [
+        "CREATE TEMPORARY TABLE null_t (x UInt8);".to_owned(),
+        "INSERT INTO null_t VALUES (1), (2);".to_owned(),
+        "SELECT x FROM null_t FORMAT Null;".to_owned(),
+        "SELECT throwIf(x = 2) FROM null_t FORMAT Null; \
+         -- { serverError FUNCTION_THROW_IF_VALUE_IS_NON_ZERO }"
+            .to_owned(),
+        "EXPLAIN SELECT 1 FORMAT Null;".to_owned(),
+        "SET ignore_format_null_for_explain = 0;".to_owned(),
+        "EXPLAIN SELECT 2 FORMAT Null;".to_owned(),
+        "SET ignore_format_null_for_explain = 1;".to_owned(),
+        "EXPLAIN SELECT 3 FORMAT Null;".to_owned(),
+        format!("{cached} FORMAT Null;"),
+        format!("{cached};"),
+        format!("SELECT count() FROM system.query_cache WHERE tag = '{name}' AND is_subquery = 1;"),
+        format!("SYSTEM DROP QUERY CACHE TAG '{name}';"),
+        "SELECT 4;".to_owned(),
+    ]
+    .join("\n");
+    let (got, err, code) = shim_args(&[&format!("--log_comment={name}")], &script);
+    let plan = |q: &str| String::from_utf8(server_tsv(q)).unwrap();
+    let want = format!(
+        "{}{}3\n1\n4\n",
+        plan("EXPLAIN SELECT 1"),
+        plan("EXPLAIN SELECT 3")
+    );
+    assert_eq!((got, code), (want, 0), "{err}");
+
+    server_tsv("SYSTEM FLUSH LOGS");
+    let logged = server_tsv(&format!(
+        "SELECT type, query FROM system.query_log WHERE log_comment = '{name}' \
+         AND type != 'QueryStart' AND query ILIKE '%FORMAT Null%' \
+         ORDER BY event_time_microseconds"
+    ));
+    assert_eq!(
+        String::from_utf8(logged).unwrap(),
+        format!(
+            "QueryFinish\tSELECT x FROM null_t FORMAT Null;\n\
+             ExceptionWhileProcessing\tSELECT throwIf(x = 2) FROM null_t FORMAT Null;\n\
+             QueryFinish\tEXPLAIN SELECT 1 FORMAT Null;\n\
+             QueryFinish\tEXPLAIN SELECT 2 FORMAT Null;\n\
+             QueryFinish\tEXPLAIN SELECT 3 FORMAT Null;\n\
+             QueryFinish\t{} FORMAT Null;\n",
+            cached.replace('\'', "\\'")
+        )
+    );
+
+    let (got, err, code) = shim("SELECT throwIf(number = 3) FROM numbers(10) FORMAT Null");
+    assert_eq!((got.as_str(), code), ("", 395 % 256), "{err}");
+    assert!(err.contains("FUNCTION_THROW_IF_VALUE_IS_NON_ZERO"), "{err}");
+}
+
 /// The header lines (names, types): a Raw format writes them without
 /// escapes, as its rows. Contrast: TSVWithNames escapes the header.
 #[test]
