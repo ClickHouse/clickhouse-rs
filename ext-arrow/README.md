@@ -11,6 +11,7 @@ Use the following table to choose compatible versions of the `clickhouse`, `arro
 
 | `clickhouse` version    | `arrow` version | `clickhouse-ext-arrow` version |
 |-------------------------|-----------------|--------------------------------|
+| `clickhouse = "0.15.3"` | `arrow = "60"`  | `clickhouse-ext-arrow = "0.3"` |
 | `clickhouse = "0.15.3"` | `arrow = "59"`  | `clickhouse-ext-arrow = "0.2"` |
 | `clickhouse = "0.15.1"` | `arrow = "58"`  | `clickhouse-ext-arrow = "0.1"` |
 
@@ -19,8 +20,8 @@ Newer minor versions that are compatible with these specifications may be substi
 ```toml
 [dependencies]
 clickhouse = "0.15.3"
-arrow = "59.3.0"
-clickhouse-ext-arrow = "0.2.0"
+arrow = "60.2.0"
+clickhouse-ext-arrow = "0.3.0"
 ```
 
 [caret-versions]: https://doc.rust-lang.org/cargo/reference/specifying-dependencies.html#version-requirement-syntax
