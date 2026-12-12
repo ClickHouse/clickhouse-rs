@@ -371,8 +371,10 @@ tests read their own queries from `system.query_log`.
   (`FORMAT_IS_NOT_SUITABLE_FOR_OUTPUT`; `clickhouse-client` reports it only
   after the query runs, so an error of the query comes first there). A
   statement has one clause, and one more for each `EXPLAIN AST` (it keeps the
-  clause of the explained query); the program removes the last one. With
-  more clauses (`FORMAT Native FORMAT TSV`), or with other text than a
+  clause of the explained statement); in an `EXPLAIN` of an `INSERT`, the
+  `INSERT` keeps its `FORMAT`. The program removes the last clause, also when
+  an `EXPLAIN AST` has only one, which can belong to the explained statement
+  (known shim gap `[shim-explain-ast-format]`). With more clauses (`FORMAT Native FORMAT TSV`), or with other text than a
   `SETTINGS` list after the last one, it removes none: the server reports
   the syntax error, as for `clickhouse-client`. A first clause with a name
   that is not an output format does not count (`FORMAT xyz FORMAT TSV`): the

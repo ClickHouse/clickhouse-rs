@@ -1049,6 +1049,15 @@ fn lexer_and_insert_forms() {
             ("", 62),
         ),
         (
+            "SELECT 1 FORMAT TSV SETTINGS log_comment = x'41'",
+            ("1\n", 0),
+        ),
+        (
+            "SET param_n = 'abc'; \
+             SELECT 2 FORMAT TSV SETTINGS log_comment = {n:LowCardinality(String)}",
+            ("2\n", 0),
+        ),
+        (
             "CREATE TEMPORARY TABLE w (s String); \
              WITH 1 AS select INSERT INTO w FORMAT TSV\none\n\n\
              SELECT 77; SELECT groupArray(s) FROM w",
@@ -1064,6 +1073,14 @@ fn lexer_and_insert_forms() {
     let plan = String::from_utf8(server_tsv("EXPLAIN AST SELECT 1 FORMAT TSV")).unwrap();
     assert!(plan.contains("Identifier TSV"), "{plan}");
     let (got, err, code) = shim("EXPLAIN AST SELECT 1 FORMAT TSV FORMAT TSV");
+    assert_eq!((got.as_str(), code), (plan.as_str(), 0), "{err}");
+
+    // In an EXPLAIN of an INSERT, the INSERT keeps its FORMAT.
+    let explained =
+        format!("EXPLAIN SYNTAX INSERT INTO {w} SELECT * FROM input('s String') FORMAT TSV");
+    let plan = String::from_utf8(server_tsv(&explained)).unwrap();
+    assert!(plan.ends_with("FORMAT TSV\n"), "{plan}");
+    let (got, err, code) = shim(&format!("{explained} FORMAT TSV"));
     assert_eq!((got.as_str(), code), (plan.as_str(), 0), "{err}");
 }
 

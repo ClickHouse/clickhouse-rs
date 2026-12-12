@@ -125,9 +125,8 @@ const AFTER_NOT_KEYWORDS: &[&str] = &["IN", "LIKE", "ILIKE", "BETWEEN", "REGEXP"
 /// Returns the position of a top-level `FORMAT <name>` clause: the last
 /// `FORMAT` followed by the name of an output format.
 ///
-/// A statement has one clause, and one more for each level of `EXPLAIN AST`,
-/// which keeps the clause of the explained query (`EXPLAIN AST SELECT 1
-/// FORMAT TSV FORMAT TSV`). After the last clause, the server accepts only a
+/// A statement has one clause, and more only in an EXPLAIN (see
+/// `extra_format_clauses`). After the last clause, the server accepts only a
 /// SETTINGS clause. With more clauses (`SELECT 99 FORMAT Native FORMAT TSV`)
 /// or other text after the last one (`FORMAT TSV SETTINGS a = 1 UNION ALL
 /// SELECT 2`), the statement has none here: it goes to the server as it is,
@@ -148,40 +147,66 @@ fn find_format_clause(sql: &str) -> Option<(usize, usize, String)> {
         None::<()>
     });
     let (i, m, name) = last?;
-    (count <= 1 + explain_ast_levels(b) && ends_query(b, m)).then_some((i, m, name))
+    let allowed = extra_format_clauses(sql).is_none_or(|extra| count <= 1 + extra);
+    (allowed && ends_query(b, m)).then_some((i, m, name))
 }
 
-/// Returns how many `EXPLAIN AST` start the statement, one in the other
-/// (`EXPLAIN AST EXPLAIN AST SELECT 1`), with the settings of each
-/// (`EXPLAIN AST graph = 1, optimize = 0`).
-fn explain_ast_levels(b: &[u8]) -> usize {
+/// Returns how many more FORMAT clauses than one an EXPLAIN can have: one for
+/// each level of `EXPLAIN AST`, which keeps the clause of the explained
+/// statement (`EXPLAIN AST SELECT 1 FORMAT TSV FORMAT TSV`, `EXPLAIN AST
+/// EXPLAIN AST SELECT 1 FORMAT TSV FORMAT TSV FORMAT TSV`). `None` for an
+/// EXPLAIN of an INSERT (of any kind, `EXPLAIN SYNTAX INSERT INTO t FORMAT TSV
+/// FORMAT TSV`): the INSERT keeps its FORMAT, and the server can read the
+/// text after it as data, so the count is not checked.
+fn extra_format_clauses(sql: &str) -> Option<usize> {
+    let b = sql.as_bytes();
     let word = |i: usize| {
         let k = skip_whitespace_and_comments(b, i);
         (k, word_end(b, k))
     };
-    let mut levels = 0;
+    let is = |(k, j): (usize, usize), w: &str| b[k..j].eq_ignore_ascii_case(w.as_bytes());
+    let mut extra = 0;
     let mut i = 0;
     loop {
-        let (k, j) = word(i);
-        let (k2, j2) = word(j);
-        if !b[k..j].eq_ignore_ascii_case(b"EXPLAIN") || !b[k2..j2].eq_ignore_ascii_case(b"AST") {
-            return levels;
+        let explain = word(i);
+        if !is(explain, "EXPLAIN") {
+            let start = explain.0;
+            return if i > 0 && is_insert(&sql[start..]) {
+                None
+            } else {
+                Some(extra)
+            };
         }
-        levels += 1;
-        i = j2;
-        // `name = value`, separated by commas.
+        // The kind (none for PLAN).
+        i = explain.1;
+        let kind = word(i);
+        if is(kind, "AST") {
+            extra += 1;
+        }
+        let two_words = [
+            ("QUERY", "TREE"),
+            ("TABLE", "OVERRIDE"),
+            ("CURRENT", "TRANSACTION"),
+        ];
+        if ["AST", "SYNTAX", "PLAN", "PIPELINE", "ESTIMATE"]
+            .iter()
+            .any(|w| is(kind, w))
+        {
+            i = kind.1;
+        } else if let Some((_, second)) = two_words.iter().find(|(first, _)| is(kind, first))
+            && is(word(kind.1), second)
+        {
+            i = word(kind.1).1;
+        }
+        // The settings: `name = value`, separated by commas
+        // (`EXPLAIN AST optimize = 0, graph = 0`).
         loop {
-            let (k, j) = word(i);
-            let eq = skip_whitespace_and_comments(b, j);
-            if k == j || b.get(eq) != Some(&b'=') {
+            let name = word(i);
+            let eq = skip_whitespace_and_comments(b, name.1);
+            if name.0 == name.1 || b.get(eq) != Some(&b'=') {
                 break;
             }
-            let (v, w) = word(eq + 1);
-            i = if v < b.len() && b[v] == b'\'' {
-                skip_quoted(b, v)
-            } else {
-                w
-            };
+            i = word(eq + 1).1;
             let comma = skip_whitespace_and_comments(b, i);
             if b.get(comma) != Some(&b',') {
                 break;
@@ -502,10 +527,12 @@ fn ends_query(b: &[u8], i: usize) -> bool {
 }
 
 /// Tells if the SETTINGS list from `i` on ends the query. The values are not
-/// read (a literal, a map, an array, `DEFAULT`, ...): the list ends where a
-/// token comes just after a name or a value with no `=`, `,` or operator
-/// between them, as in `SETTINGS a = 1 UNION ALL SELECT 2` or `SETTINGS a =
-/// 1 SETTINGS b = 2`. The server refuses that text.
+/// read (a literal, a map, a query parameter, `DEFAULT`, ...): the list ends
+/// where a token comes just after a name or a value with no `=`, `,` or
+/// operator between them, as in `SETTINGS a = 1 UNION ALL SELECT 2` or
+/// `SETTINGS a = 1 SETTINGS b = 2`. The server refuses that text. A literal
+/// `x'41'` or `b'01'`, a map (`{'a': 'b'}`) and a query parameter
+/// (`{n:Nullable(String)}`) are one token each.
 fn settings_end_query(b: &[u8], mut i: usize) -> bool {
     let mut after_token = false;
     loop {
@@ -519,10 +546,19 @@ fn settings_end_query(b: &[u8], mut i: usize) -> bool {
             _ if starts_unicode_quote(b, i) => skip_unicode_quoted(b, i),
             b'$' => dollar_token_end(b, i),
             b'(' | b'[' => group_end(b, i),
-            _ if is_word_byte(c) => word_end(b, i),
+            b'{' => brace_end(b, i),
+            _ if is_word_byte(c) => {
+                let j = word_end(b, i);
+                if j == i + 1 && matches!(c, b'x' | b'X' | b'b' | b'B') && b.get(j) == Some(&b'\'')
+                {
+                    skip_quoted(b, j)
+                } else {
+                    j
+                }
+            }
             _ => {
-                // `=`, `,`, `.`, `{`, `:`, a sign, or a byte of a name that
-                // is not ASCII.
+                // `=`, `,`, `.`, a sign, or a byte of a name that is not
+                // ASCII.
                 i += 1;
                 after_token = false;
                 continue;
@@ -534,6 +570,30 @@ fn settings_end_query(b: &[u8], mut i: usize) -> bool {
         after_token = true;
         i = end;
     }
+}
+
+/// Returns the offset after the `}` that closes the `{` at `i`.
+fn brace_end(b: &[u8], i: usize) -> usize {
+    let mut depth = 0i32;
+    let mut k = i;
+    while k < b.len() {
+        match b[k] {
+            b'\'' | b'"' | b'`' => {
+                k = skip_quoted(b, k);
+                continue;
+            }
+            b'{' => depth += 1,
+            b'}' => {
+                depth -= 1;
+                if depth == 0 {
+                    return k + 1;
+                }
+            }
+            _ => {}
+        }
+        k += 1;
+    }
+    b.len()
 }
 
 #[cfg(test)]
@@ -1136,9 +1196,21 @@ mod tests {
             ),
             // The values of a SETTINGS list after the clause.
             (
-                "SELECT 1 FORMAT TSV SETTINGS a = -1.5e3, b = {'t': 'x = 1'}, c = $$a b$$, d = DEFAULT, e = [1, 2] -- c",
-                "SELECT 1  SETTINGS a = -1.5e3, b = {'t': 'x = 1'}, c = $$a b$$, d = DEFAULT, e = [1, 2] -- c",
+                "SELECT 1 FORMAT TSV SETTINGS a = -1.5e3, b = {'t': 'x = 1'}, c = $$a b$$, d = DEFAULT -- c",
+                "SELECT 1  SETTINGS a = -1.5e3, b = {'t': 'x = 1'}, c = $$a b$$, d = DEFAULT -- c",
                 "TSV",
+                true,
+            ),
+            (
+                "SELECT 1 FORMAT TSV SETTINGS a = x'41', b = B'01000001', c = ‘a’, d = {n:LowCardinality(String)};",
+                "SELECT 1  SETTINGS a = x'41', b = B'01000001', c = ‘a’, d = {n:LowCardinality(String)};",
+                "TSV",
+                true,
+            ),
+            (
+                "SELECT 1 FORMAT TSV SETTINGS log_comment = x'41' x'41'",
+                "SELECT 1 FORMAT TSV SETTINGS log_comment = x'41' x'41'",
+                "TabSeparated",
                 true,
             ),
             // `EXPLAIN AST` keeps the clause of the explained query: the last
@@ -1171,6 +1243,32 @@ mod tests {
                 "EXPLAIN SYNTAX SELECT 1 FORMAT TSV FORMAT TSV",
                 "EXPLAIN SYNTAX SELECT 1 FORMAT TSV FORMAT TSV",
                 "TabSeparated",
+                true,
+            ),
+            // An EXPLAIN of an INSERT, of any kind: the INSERT keeps its
+            // FORMAT, and the last clause is the one of the EXPLAIN.
+            (
+                "EXPLAIN SYNTAX INSERT INTO t SELECT * FROM input('s String') FORMAT TSV FORMAT TSV",
+                "EXPLAIN SYNTAX INSERT INTO t SELECT * FROM input('s String') FORMAT TSV ",
+                "TSV",
+                true,
+            ),
+            (
+                "EXPLAIN SYNTAX WITH 1 AS x INSERT INTO t FORMAT TSV FORMAT TSV",
+                "EXPLAIN SYNTAX WITH 1 AS x INSERT INTO t FORMAT TSV ",
+                "TSV",
+                true,
+            ),
+            (
+                "EXPLAIN AST EXPLAIN SYNTAX INSERT INTO t FORMAT TSV FORMAT TSV FORMAT TSV",
+                "EXPLAIN AST EXPLAIN SYNTAX INSERT INTO t FORMAT TSV FORMAT TSV ",
+                "TSV",
+                true,
+            ),
+            (
+                "EXPLAIN PLAN json = 1 INSERT INTO t SELECT 'a' FORMAT TSV FORMAT TSV",
+                "EXPLAIN PLAN json = 1 INSERT INTO t SELECT 'a' FORMAT TSV ",
+                "TSV",
                 true,
             ),
             // After the `.` of a name, also after whitespace or a comment,
