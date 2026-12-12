@@ -457,8 +457,8 @@ pub(crate) fn is_insert(sql: &str) -> bool {
 /// Returns the offset after the INSERT keyword of the INSERT statement `sql`.
 /// `ParserInsertQuery` reads a WITH clause before `INSERT INTO`: its elements
 /// are expressions with an alias and queries in parentheses, so the first
-/// top-level `INSERT INTO` ends it. A top-level SELECT first shows a query
-/// (`WITH 1 AS insert SELECT insert`).
+/// top-level `INSERT INTO` ends it. A top-level SELECT first, other than an
+/// alias, shows a query (`WITH 1 AS insert SELECT insert`).
 fn after_insert_keyword(sql: &str) -> Option<usize> {
     let mut t = Tokens { s: sql, i: 0 };
     let first = t.next()?.1;
@@ -468,11 +468,14 @@ fn after_insert_keyword(sql: &str) -> Option<usize> {
     if !first.is_word("WITH") {
         return None;
     }
+    let mut prev = first;
     loop {
         let tok = t.next()?.1;
-        if tok.is_word("SELECT") {
+        // A word after AS is an alias (`WITH 1 AS select INSERT INTO t`).
+        if tok.is_word("SELECT") && !prev.is_word("AS") {
             return None;
         }
+        prev = tok;
         let mut peek = t;
         if tok.is_word("INSERT") && peek.next().is_some_and(|(_, k)| k.is_word("INTO")) {
             return Some(t.i);
@@ -615,7 +618,7 @@ impl<'a> Tokens<'a> {
 }
 
 /// Returns the offset after the `)` or `]` that closes the bracket at `i`.
-fn group_end(b: &[u8], i: usize) -> usize {
+pub(crate) fn group_end(b: &[u8], i: usize) -> usize {
     let mut depth = 0i32;
     let mut k = i;
     while k < b.len() {
@@ -1794,6 +1797,7 @@ mod tests {
             ),
             ("WITH 1 AS insert SELECT insert FORMAT TSV", &[false]),
             ("WITH x AS (INSERT INTO t VALUES) SELECT 1", &[false]),
+            ("WITH 1 AS select INSERT INTO t FORMAT TSV", &[true]),
             // Data after the format name, or after VALUES.
             ("INSERT INTO t FORMAT CSV 1", &[false]),
             ("INSERT INTO t FORMAT CSV\n\n", &[false]),

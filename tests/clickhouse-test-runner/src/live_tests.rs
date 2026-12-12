@@ -1040,10 +1040,31 @@ fn lexer_and_insert_forms() {
         ),
         ("SELECT 2. format TSV", ("2\n", 0)),
         ("SELECT 2.format TSV", ("", 62)),
+        (
+            "SELECT 1 FORMAT TSV SETTINGS max_threads = 1 UNION ALL SELECT 2",
+            ("", 62),
+        ),
+        (
+            "EXPLAIN AST SELECT 1 FORMAT TSV FORMAT TSV FORMAT TSV",
+            ("", 62),
+        ),
+        (
+            "CREATE TEMPORARY TABLE w (s String); \
+             WITH 1 AS select INSERT INTO w FORMAT TSV\none\n\n\
+             SELECT 77; SELECT groupArray(s) FROM w",
+            ("77\n['one']\n", 0),
+        ),
     ] {
         let (got, err, code) = shim(query);
         assert_eq!((got.as_str(), code), want, "{query}: {err}");
     }
+
+    // `EXPLAIN AST` keeps the FORMAT clause of the explained query: the shim
+    // removes only the last clause, and writes the plan of the server.
+    let plan = String::from_utf8(server_tsv("EXPLAIN AST SELECT 1 FORMAT TSV")).unwrap();
+    assert!(plan.contains("Identifier TSV"), "{plan}");
+    let (got, err, code) = shim("EXPLAIN AST SELECT 1 FORMAT TSV FORMAT TSV");
+    assert_eq!((got.as_str(), code), (plan.as_str(), 0), "{err}");
 }
 
 /// A table of one test run, with a name that no other run uses. Dropped at the

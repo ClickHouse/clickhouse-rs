@@ -2,7 +2,7 @@
 //! query.
 
 use crate::split::{
-    dollar_token_end, is_dollar_word, is_insert, is_one_of, is_space, is_word_byte,
+    dollar_token_end, group_end, is_dollar_word, is_insert, is_one_of, is_space, is_word_byte,
     leading_keyword, read_identifier, skip_block_comment, skip_line_comment, skip_quoted,
     skip_unicode_quoted, skip_whitespace_and_comments, starts_line_comment, starts_unicode_quote,
     utf8_space_len, word_end,
@@ -122,31 +122,73 @@ const OPERAND_START_KEYWORDS: &[&str] = &["DISTINCT", "NOT", "CASE"];
 /// an operand starts (`a NOT IN (1)`, `a NOT LIKE 'b'`).
 const AFTER_NOT_KEYWORDS: &[&str] = &["IN", "LIKE", "ILIKE", "BETWEEN", "REGEXP"];
 
-/// Returns the position of a top-level `FORMAT <name>` clause.
+/// Returns the position of a top-level `FORMAT <name>` clause: the last
+/// `FORMAT` followed by the name of an output format.
 ///
-/// After the clause, the server accepts only a SETTINGS clause. With other
-/// text after it, or a second clause (`FORMAT Native FORMAT TSV`), the
-/// statement has none here: it goes to the server as it is, and the server
-/// gives SYNTAX_ERROR. To remove one of the clauses would make it valid.
+/// A statement has one clause, and one more for each level of `EXPLAIN AST`,
+/// which keeps the clause of the explained query (`EXPLAIN AST SELECT 1
+/// FORMAT TSV FORMAT TSV`). After the last clause, the server accepts only a
+/// SETTINGS clause. With more clauses (`SELECT 99 FORMAT Native FORMAT TSV`)
+/// or other text after the last one (`FORMAT TSV SETTINGS a = 1 UNION ALL
+/// SELECT 2`), the statement has none here: it goes to the server as it is,
+/// and the server gives SYNTAX_ERROR. To remove a clause would make it valid.
 fn find_format_clause(sql: &str) -> Option<(usize, usize, String)> {
     let b = sql.as_bytes();
-    let mut clause = None;
+    let mut count = 0;
+    let mut last = None;
     scan_format_keywords(sql, |i, j| {
         // `ORDER BY format DESC` and `FROM format t` end the query too: a
         // word after FORMAT that is not a format name shows an identifier
         // named `format`.
         let (name, m, _) = read_identifier(sql, j)?;
-        if !is_format_name(&name) {
-            return None;
+        if is_format_name(&name) {
+            count += 1;
+            last = Some((i, m, name));
         }
-        if clause.is_some() || !ends_query(b, m) {
-            clause = None;
-            return Some(());
-        }
-        clause = Some((i, m, name));
-        None
+        None::<()>
     });
-    clause
+    let (i, m, name) = last?;
+    (count <= 1 + explain_ast_levels(b) && ends_query(b, m)).then_some((i, m, name))
+}
+
+/// Returns how many `EXPLAIN AST` start the statement, one in the other
+/// (`EXPLAIN AST EXPLAIN AST SELECT 1`), with the settings of each
+/// (`EXPLAIN AST graph = 1, optimize = 0`).
+fn explain_ast_levels(b: &[u8]) -> usize {
+    let word = |i: usize| {
+        let k = skip_whitespace_and_comments(b, i);
+        (k, word_end(b, k))
+    };
+    let mut levels = 0;
+    let mut i = 0;
+    loop {
+        let (k, j) = word(i);
+        let (k2, j2) = word(j);
+        if !b[k..j].eq_ignore_ascii_case(b"EXPLAIN") || !b[k2..j2].eq_ignore_ascii_case(b"AST") {
+            return levels;
+        }
+        levels += 1;
+        i = j2;
+        // `name = value`, separated by commas.
+        loop {
+            let (k, j) = word(i);
+            let eq = skip_whitespace_and_comments(b, j);
+            if k == j || b.get(eq) != Some(&b'=') {
+                break;
+            }
+            let (v, w) = word(eq + 1);
+            i = if v < b.len() && b[v] == b'\'' {
+                skip_quoted(b, v)
+            } else {
+                w
+            };
+            let comma = skip_whitespace_and_comments(b, i);
+            if b.get(comma) != Some(&b',') {
+                break;
+            }
+            i = comma + 1;
+        }
+    }
 }
 
 /// Tells whether the word FORMAT at `at`, the last word of `head`, can start
@@ -455,7 +497,43 @@ fn ends_query(b: &[u8], i: usize) -> bool {
     if k >= b.len() || b[k] == b';' {
         return true;
     }
-    b[k..word_end(b, k)].eq_ignore_ascii_case(b"SETTINGS")
+    let j = word_end(b, k);
+    b[k..j].eq_ignore_ascii_case(b"SETTINGS") && settings_end_query(b, j)
+}
+
+/// Tells if the SETTINGS list from `i` on ends the query. The values are not
+/// read (a literal, a map, an array, `DEFAULT`, ...): the list ends where a
+/// token comes just after a name or a value with no `=`, `,` or operator
+/// between them, as in `SETTINGS a = 1 UNION ALL SELECT 2` or `SETTINGS a =
+/// 1 SETTINGS b = 2`. The server refuses that text.
+fn settings_end_query(b: &[u8], mut i: usize) -> bool {
+    let mut after_token = false;
+    loop {
+        i = skip_whitespace_and_comments(b, i);
+        if i >= b.len() || b[i] == b';' {
+            return true;
+        }
+        let c = b[i];
+        let end = match c {
+            b'\'' | b'"' | b'`' => skip_quoted(b, i),
+            _ if starts_unicode_quote(b, i) => skip_unicode_quoted(b, i),
+            b'$' => dollar_token_end(b, i),
+            b'(' | b'[' => group_end(b, i),
+            _ if is_word_byte(c) => word_end(b, i),
+            _ => {
+                // `=`, `,`, `.`, `{`, `:`, a sign, or a byte of a name that
+                // is not ASCII.
+                i += 1;
+                after_token = false;
+                continue;
+            }
+        };
+        if after_token {
+            return false;
+        }
+        after_token = true;
+        i = end;
+    }
 }
 
 #[cfg(test)]
@@ -1041,6 +1119,57 @@ mod tests {
             (
                 "SELECT 1 FORMAT Native FORMAT TSV SETTINGS max_threads = 1",
                 "SELECT 1 FORMAT Native FORMAT TSV SETTINGS max_threads = 1",
+                "TabSeparated",
+                true,
+            ),
+            (
+                "SELECT 1 FORMAT TSV SETTINGS max_threads = 1 UNION ALL SELECT 2",
+                "SELECT 1 FORMAT TSV SETTINGS max_threads = 1 UNION ALL SELECT 2",
+                "TabSeparated",
+                true,
+            ),
+            (
+                "SELECT 1 FORMAT TSV SETTINGS max_threads = 1 SETTINGS max_threads = 2",
+                "SELECT 1 FORMAT TSV SETTINGS max_threads = 1 SETTINGS max_threads = 2",
+                "TabSeparated",
+                true,
+            ),
+            // The values of a SETTINGS list after the clause.
+            (
+                "SELECT 1 FORMAT TSV SETTINGS a = -1.5e3, b = {'t': 'x = 1'}, c = $$a b$$, d = DEFAULT, e = [1, 2] -- c",
+                "SELECT 1  SETTINGS a = -1.5e3, b = {'t': 'x = 1'}, c = $$a b$$, d = DEFAULT, e = [1, 2] -- c",
+                "TSV",
+                true,
+            ),
+            // `EXPLAIN AST` keeps the clause of the explained query: the last
+            // clause is the one of the statement, one more for each level.
+            (
+                "EXPLAIN AST SELECT 1 FORMAT TSV FORMAT TSV",
+                "EXPLAIN AST SELECT 1 FORMAT TSV ",
+                "TSV",
+                true,
+            ),
+            (
+                "EXPLAIN AST SELECT 1 SETTINGS max_threads=1 FORMAT TSV SETTINGS max_threads=2 FORMAT TSVRaw SETTINGS max_threads=3",
+                "EXPLAIN AST SELECT 1 SETTINGS max_threads=1 FORMAT TSV SETTINGS max_threads=2  SETTINGS max_threads=3",
+                "TSVRaw",
+                true,
+            ),
+            (
+                "EXPLAIN AST optimize = 0 EXPLAIN AST SELECT 1 FORMAT TSV FORMAT TSV FORMAT TSV",
+                "EXPLAIN AST optimize = 0 EXPLAIN AST SELECT 1 FORMAT TSV FORMAT TSV ",
+                "TSV",
+                true,
+            ),
+            (
+                "EXPLAIN AST SELECT 1 FORMAT TSV FORMAT TSV FORMAT TSV",
+                "EXPLAIN AST SELECT 1 FORMAT TSV FORMAT TSV FORMAT TSV",
+                "TabSeparated",
+                true,
+            ),
+            (
+                "EXPLAIN SYNTAX SELECT 1 FORMAT TSV FORMAT TSV",
+                "EXPLAIN SYNTAX SELECT 1 FORMAT TSV FORMAT TSV",
                 "TabSeparated",
                 true,
             ),
