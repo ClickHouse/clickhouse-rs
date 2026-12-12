@@ -1,9 +1,10 @@
 //! `clickhouse-test-runner` imitates `clickhouse-client` well enough for the
 //! ClickHouse core test runner (`tests/clickhouse-test`) to drive it, and runs
 //! every statement through clickhouse-rs. It reads each result with
-//! `Query::fetch_native()` and the public `clickhouse::native` API, and
-//! writes the decoded values as `TabSeparated` text, so the upstream
-//! `.reference` files check the decoding of the client.
+//! `Query::fetch_native()` and the public `clickhouse::native` API (the empty
+//! result of a `FORMAT Null` query with `Query::fetch_bytes()`), and writes
+//! the decoded values as `TabSeparated` text, so the upstream `.reference`
+//! files check the decoding of the client.
 //!
 //! See README.md for how to run the upstream SQL tests with it.
 

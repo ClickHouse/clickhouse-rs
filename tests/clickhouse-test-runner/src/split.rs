@@ -1025,6 +1025,13 @@ pub(crate) fn leading_keyword(sql: &str) -> String {
     sql[i..j].to_ascii_uppercase()
 }
 
+/// Tells if a statement starts with `(` (after whitespace and comments), as
+/// `(SELECT 1) UNION ALL (SELECT 2)`.
+pub(crate) fn starts_with_paren(sql: &str) -> bool {
+    let b = sql.as_bytes();
+    b.get(skip_whitespace_and_comments(b, 0)) == Some(&b'(')
+}
+
 /// Tells if the first word of a statement is the name of a function call, as
 /// `replace` in `replace('a', 'a', 'b')`.
 pub(crate) fn leading_word_is_call(sql: &str) -> bool {

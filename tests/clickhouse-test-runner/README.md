@@ -375,12 +375,19 @@ tests read their own queries from `system.query_log`.
   `fetch_native()`, which is part of the key of the query result cache. For
   `EXPLAIN`, `ignore_format_null_for_explain` (on by default) makes the
   server ignore `FORMAT Null` and send the plan in `Native`: that query runs
-  with `fetch_native()`, and the program writes the plan. The program follows
-  a `SET` of `ignore_format_null_for_explain`, as `clickhouse-client` does,
-  but not the setting in a `SETTINGS` clause of the `EXPLAIN` or a
-  `compatibility` older than 26.2 (no upstream test uses them for it). The
-  program also keeps the clause in another language than SQL. The type line
-  of `...WithNamesAndTypes` is the `DataTypeNode` of the client. The `TSVRaw...` formats write top-level
+  with `fetch_native()`, and the program writes the plan. An `EXPLAIN` in
+  parentheses is a `SELECT` for the server, which keeps the clause there.
+  The program follows a `SET` of `ignore_format_null_for_explain`, as
+  `clickhouse-client` does, but not the setting on the command line (it does
+  not go to the server), in a `SETTINGS` clause of the `EXPLAIN`, or from a
+  `compatibility` older than 26.2; no upstream test uses them for it. When
+  the server sends a result where the program expects none (also for
+  `EXPLAIN AST`, whose `FORMAT` belongs to the explained query), the
+  statement fails with an error of the program; when the server keeps the
+  clause where the program expects a plan, it fails with the `Null` format
+  error of `fetch_native()`. The program also keeps the clause in
+  another language than SQL. The type line of `...WithNamesAndTypes` is the
+  `DataTypeNode` of the client. The `TSVRaw...` formats write top-level
   strings and `Enum` labels, and the header lines, without escapes.
 - **TLS.** `--secure` fails with an error: the program is built without a TLS
   feature of clickhouse-rs, so it connects over HTTP only.

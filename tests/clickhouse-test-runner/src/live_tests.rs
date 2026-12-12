@@ -319,7 +319,8 @@ fn output_formats() {
 /// `FORMAT Null`: the statement goes to the server with its text, in the
 /// session, and the shim writes nothing; an error of the query is reported.
 /// For `EXPLAIN` the server ignores the clause and the shim writes the plan,
-/// unless a `SET` turned `ignore_format_null_for_explain` off. A query with
+/// unless a `SET` turned `ignore_format_null_for_explain` off or the EXPLAIN
+/// is in parentheses. A query with
 /// `FORMAT Null` fills the query result cache for the next query. The values
 /// are the output and the `system.query_log` rows of clickhouse-client 26.10.
 #[test]
@@ -348,6 +349,9 @@ fn format_null() {
         "EXPLAIN SELECT 2 FORMAT Null;".to_owned(),
         "SET ignore_format_null_for_explain = 1;".to_owned(),
         "EXPLAIN SELECT 3 FORMAT Null;".to_owned(),
+        // In parentheses, EXPLAIN is a SELECT, for which the server does not
+        // ignore the clause.
+        "(EXPLAIN SELECT 11) FORMAT Null;".to_owned(),
         format!("{cached} FORMAT Null;"),
         format!("{cached};"),
         format!("SELECT count() FROM system.query_cache WHERE tag = '{name}' AND is_subquery = 1;"),
@@ -378,6 +382,7 @@ fn format_null() {
              QueryFinish\tEXPLAIN SELECT 1 FORMAT Null;\n\
              QueryFinish\tEXPLAIN SELECT 2 FORMAT Null;\n\
              QueryFinish\tEXPLAIN SELECT 3 FORMAT Null;\n\
+             QueryFinish\t(EXPLAIN SELECT 11) FORMAT Null;\n\
              QueryFinish\t{} FORMAT Null;\n",
             cached.replace('\'', "\\'")
         )
@@ -386,6 +391,19 @@ fn format_null() {
     let (got, err, code) = shim("SELECT throwIf(number = 3) FROM numbers(10) FORMAT Null");
     assert_eq!((got.as_str(), code), ("", 395 % 256), "{err}");
     assert!(err.contains("FUNCTION_THROW_IF_VALUE_IS_NON_ZERO"), "{err}");
+
+    // The setting in a SETTINGS clause is not followed (clickhouse-client
+    // writes the plan of `SELECT 12`): the program stops with an error, and
+    // does not drop the plan without a message.
+    let (got, err, code) = shim(
+        "SET ignore_format_null_for_explain = 0; \
+         EXPLAIN SELECT 12 SETTINGS ignore_format_null_for_explain = 1 FORMAT Null; SELECT 'b'",
+    );
+    assert_eq!((got.as_str(), code), ("", 1), "{err}");
+    assert!(
+        err.contains("the server sent a result for a FORMAT Null query"),
+        "{err}"
+    );
 }
 
 /// The header lines (names, types): a Raw format writes them without

@@ -14,8 +14,8 @@ use crate::render::{Context, render_cell, write_string};
 use crate::split::{
     Statement, dollar_token_end, has_word, heredoc_end, is_word_byte, leading_keyword,
     leading_word_is_call, skip_block_comment, skip_line_comment, skip_quoted, skip_unicode_quoted,
-    skip_whitespace_and_comments, starts_line_comment, starts_unicode_quote, unicode_unquoted,
-    unquote_identifier, word_end,
+    skip_whitespace_and_comments, starts_line_comment, starts_unicode_quote, starts_with_paren,
+    unicode_unquoted, unquote_identifier, word_end,
 };
 use crate::value::decode_column;
 use clickhouse::Client;
@@ -465,8 +465,12 @@ impl<'a> Runner<'a> {
                 format.name
             )));
         }
-        let explain_null =
-            format.discard && self.explain_ignores_null && leading_keyword(sql) == "EXPLAIN";
+        // A statement in parentheses, `(EXPLAIN ...) FORMAT Null`, is a
+        // SELECT for the server: it does not ignore the clause there.
+        let explain_null = format.discard
+            && self.explain_ignores_null
+            && leading_keyword(sql) == "EXPLAIN"
+            && !starts_with_paren(sql);
         if explain_null {
             // With ignore_format_null_for_explain, the server ignores
             // `FORMAT Null` for EXPLAIN and sends the plan in the default
@@ -479,7 +483,24 @@ impl<'a> Runner<'a> {
             // sends the same `default_format` as `fetch_native()`: the
             // setting is part of the key of the query result cache.
             let mut cursor = self.query(sql).fetch_bytes("Native")?;
-            while cursor.next().await?.is_some() {}
+            let mut sent = false;
+            while let Some(chunk) = cursor.next().await? {
+                sent |= !chunk.is_empty();
+            }
+            if sent {
+                // The server sent an EXPLAIN result that the program did not
+                // expect, as Native bytes, which only `fetch_native()`
+                // decodes: ignore_format_null_for_explain in a SETTINGS
+                // clause, or EXPLAIN AST, whose FORMAT clause belongs to the
+                // explained query.
+                return Err(Failure::Other(
+                    "clickhouse-test-runner: the server sent a result for a FORMAT Null query \
+                     (ignore_format_null_for_explain in a SETTINGS clause, or EXPLAIN AST, whose \
+                     FORMAT belongs to the explained query); the program follows \
+                     ignore_format_null_for_explain only from a SET"
+                        .to_owned(),
+                ));
+            }
             return Ok(());
         }
         // Remove the clause, so that the server sends Native. For EXPLAIN,
