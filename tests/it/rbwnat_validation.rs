@@ -345,6 +345,23 @@ async fn tuple_too_many_elements_in_the_schema() {
 }
 
 #[tokio::test]
+async fn tuple_with_parenthesis_in_json_path_name() {
+    #[derive(Debug, Row, Serialize, Deserialize, PartialEq)]
+    struct Data {
+        a: (i32,),
+    }
+    // the `(` in the back-quoted path name must not hide the JSON element
+    assert_err_on_fetch!(
+        &[
+            "Data.a",
+            "Tuple(Int32, JSON(`a(b` Int32))",
+            "missing elements"
+        ],
+        "SELECT CAST((1, '{}'), 'Tuple(Int32, JSON(`a(b` Int32))') AS a"
+    );
+}
+
+#[tokio::test]
 async fn tuple_too_many_elements_in_the_struct() {
     #[derive(Debug, Row, Serialize, Deserialize, PartialEq)]
     struct Data {
