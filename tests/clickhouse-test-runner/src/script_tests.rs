@@ -46,6 +46,8 @@ impl Fixture {
             "run-upstream-tests.sh",
             "run-with-real-client.sh",
             "selectors.sh",
+            "fetch-upstream.sh",
+            "gen-error-codes.sh",
         ] {
             fixture.write(&format!("runner/scripts/{name}"), "");
             std::fs::copy(
@@ -84,6 +86,17 @@ impl Fixture {
     /// Runs a script with these environment variables, and returns the exit
     /// code, the arguments of `tests/clickhouse-test` (stdout) and stderr.
     fn run(&self, script: &str, env: &[(&str, &str)]) -> (i32, Vec<String>, String) {
+        self.run_args(script, &[], env)
+    }
+
+    /// Runs a script with these arguments and environment variables, as
+    /// [`Fixture::run`].
+    fn run_args(
+        &self,
+        script: &str,
+        script_args: &[&str],
+        env: &[(&str, &str)],
+    ) -> (i32, Vec<String>, String) {
         let path = format!(
             "{}:{}",
             self.0.join("bin").display(),
@@ -91,6 +104,7 @@ impl Fixture {
         );
         let mut cmd = Command::new("bash");
         cmd.arg(self.0.join("runner/scripts").join(script))
+            .args(script_args)
             .env("PATH", path)
             .env("UPSTREAM_CLICKHOUSE_DIR", self.0.join("upstream"))
             .env("UPSTREAM_TEST_LIST", self.0.join("list"))
@@ -391,4 +405,135 @@ fn a_test_with_no_file_needs_no_result() {
         "{err}"
     );
     assert_eq!(selector, "^(00001_a)\\.(sql|sql\\.j2)$");
+}
+
+/// The run script takes the tests of the server's release tag: it ends with
+/// `-stable`, or with `-lts` for a release of an LTS branch. Any other ref
+/// stops it, unless `ALLOW_VERSION_MISMATCH` is 1.
+#[test]
+fn the_version_check_takes_a_stable_or_an_lts_tag() {
+    let fixture = Fixture::new();
+    let all = runner_args("00001_a|00002_b|00005_e");
+    for (upstream_ref, allow, code) in [
+        (format!("v{VERSION}-stable"), "0", 0),
+        (format!("v{VERSION}-lts"), "0", 0),
+        ("v26.10.4.208-lts".to_owned(), "0", 1),
+        ("v26.10.4.2-stable".to_owned(), "0", 1),
+        (format!("v{VERSION}-testing"), "0", 1),
+        (format!("v{VERSION}"), "0", 1),
+        ("master".to_owned(), "0", 1),
+        ("master".to_owned(), "1", 0),
+    ] {
+        fixture.write("upstream/.upstream-ref", &format!("{upstream_ref}\n"));
+        let (got, args, err) = fixture.run(
+            "run-upstream-tests.sh",
+            &[("ALLOW_VERSION_MISMATCH", allow)],
+        );
+        assert_eq!(got, code, "{upstream_ref}: {err}");
+        if code == 0 {
+            assert_eq!(args, all, "{upstream_ref}: {err}");
+        } else {
+            assert!(args.is_empty(), "{upstream_ref}: {args:?}");
+            assert!(
+                err.contains(&format!(
+                    "Error: the server is {VERSION}, but the upstream tests are {upstream_ref}."
+                )),
+                "{upstream_ref}: {err}"
+            );
+        }
+    }
+}
+
+/// `fetch-upstream.sh <version>` checks out the release tag of the version,
+/// `-stable` or `-lts`, and any other argument as a ref. The upstream
+/// repository is a local Git repository with three commits: the tags
+/// `v24.8.14.39-lts` and `v26.10.4.207-stable`, and the branch `master`.
+#[test]
+fn fetch_selects_the_release_tag_of_a_version() {
+    let fixture = Fixture::new();
+    let git = |dir: &Path, args: &[&str]| {
+        let out = Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(args)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_AUTHOR_NAME", "t")
+            .env("GIT_AUTHOR_EMAIL", "t@example.com")
+            .env("GIT_COMMITTER_NAME", "t")
+            .env("GIT_COMMITTER_EMAIL", "t@example.com")
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "git {args:?}: {out:?}");
+    };
+    let remote = fixture.0.join("remote");
+    std::fs::create_dir_all(&remote).unwrap();
+    git(&remote, &["init", "-q", "-b", "master"]);
+    for (n, tag) in [
+        (1, Some("v24.8.14.39-lts")),
+        (2, Some("v26.10.4.207-stable")),
+        (3, None),
+    ] {
+        fixture.write("remote/tests/clickhouse-test", &format!("commit {n}\n"));
+        fixture.write(
+            "remote/src/Common/ErrorCodes.cpp",
+            &format!("    M({n}, ERROR_{n}) \\\n"),
+        );
+        git(&remote, &["add", "-A"]);
+        git(&remote, &["commit", "-q", "-m", &format!("commit {n}")]);
+        if let Some(tag) = tag {
+            git(&remote, &["tag", "-a", "-m", tag, tag]);
+        }
+    }
+    let url = format!("file://{}", remote.display());
+    std::fs::create_dir_all(fixture.0.join("runner/src")).unwrap();
+    for (arg, upstream_ref, commit) in [
+        ("24.8.14.39", "v24.8.14.39-lts", 1),
+        ("26.10.4.207", "v26.10.4.207-stable", 2),
+        ("v24.8.14.39-lts", "v24.8.14.39-lts", 1),
+        ("master", "master", 3),
+    ] {
+        let checkout = fixture.0.join(format!("checkout-{arg}"));
+        let (code, _, err) = fixture.run_args(
+            "fetch-upstream.sh",
+            &[arg],
+            &[
+                ("UPSTREAM_REPO_URL", &url),
+                ("UPSTREAM_CLICKHOUSE_DIR", checkout.to_str().unwrap()),
+                ("GIT_CONFIG_GLOBAL", "/dev/null"),
+                ("GIT_CONFIG_NOSYSTEM", "1"),
+            ],
+        );
+        assert_eq!(code, 0, "{arg}: {err}");
+        let read = |path: &str| std::fs::read_to_string(checkout.join(path)).unwrap();
+        assert_eq!(read(".upstream-ref"), format!("{upstream_ref}\n"), "{arg}");
+        assert_eq!(
+            read("tests/clickhouse-test"),
+            format!("commit {commit}\n"),
+            "{arg}"
+        );
+        let codes = std::fs::read_to_string(fixture.0.join("runner/src/errorcodes.rs")).unwrap();
+        assert!(
+            codes.contains(&format!("from ClickHouse {upstream_ref};"))
+                && codes.contains(&format!("(\"ERROR_{commit}\", {commit}),")),
+            "{arg}: {codes}"
+        );
+    }
+    let checkout = fixture.0.join("checkout-none");
+    let (code, _, err) = fixture.run_args(
+        "fetch-upstream.sh",
+        &["24.8.14.40"],
+        &[
+            ("UPSTREAM_REPO_URL", &url),
+            ("UPSTREAM_CLICKHOUSE_DIR", checkout.to_str().unwrap()),
+            ("GIT_CONFIG_GLOBAL", "/dev/null"),
+            ("GIT_CONFIG_NOSYSTEM", "1"),
+        ],
+    );
+    assert_eq!(code, 1, "{err}");
+    assert!(
+        err.contains("Error: no release tag v24.8.14.40-stable or v24.8.14.40-lts in "),
+        "{err}"
+    );
+    assert!(!checkout.join(".upstream-ref").exists());
 }

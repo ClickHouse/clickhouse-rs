@@ -6,9 +6,10 @@
 #
 # Without an argument, the script reads the version from ../clickhouse-version
 # (for example 26.10.4.207) and checks out its release tag
-# (v26.10.4.207-stable). The `.reference` files of that tag were made by the
-# same server build. A version as the argument selects its release tag; any
-# other argument is used as a ref (for example `master`).
+# (v26.10.4.207-stable; a release of an LTS branch, for example 26.3, has the
+# tag v<version>-lts instead). The `.reference` files of that tag were made by
+# the same server build. A version as the argument selects its release tag;
+# any other argument is used as a ref (for example `master`).
 #
 # The checkout is sparse and shallow. It goes to UPSTREAM_CLICKHOUSE_DIR
 # (default: .upstream/ClickHouse), from UPSTREAM_REPO_URL (default: the
@@ -26,16 +27,28 @@ ref="${1:-}"
 if [[ -z "${ref}" ]]; then
   ref="$("${SCRIPT_DIR}/pinned-version.sh")"
 fi
-if [[ "${ref}" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-  ref="v${ref}-stable"
-fi
-echo "Upstream ref: ${ref}" >&2
 
 if [[ ! -d "${UPSTREAM_CLICKHOUSE_DIR}/.git" ]]; then
   mkdir -p "${UPSTREAM_CLICKHOUSE_DIR}"
   git -C "${UPSTREAM_CLICKHOUSE_DIR}" init -q
   git -C "${UPSTREAM_CLICKHOUSE_DIR}" remote add origin "${UPSTREAM_REPO_URL}"
 fi
+
+# A release has one tag: v<version>-stable, or v<version>-lts.
+if [[ "${ref}" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+  version="${ref}"
+  if ! tags="$(git -C "${UPSTREAM_CLICKHOUSE_DIR}" ls-remote --tags --refs origin \
+      "refs/tags/v${version}-stable" "refs/tags/v${version}-lts")"; then
+    echo "Error: cannot list the tags of $(git -C "${UPSTREAM_CLICKHOUSE_DIR}" remote get-url origin)." >&2
+    exit 1
+  fi
+  ref="$(sed -nE 's#^[0-9a-f]+[[:space:]]+refs/tags/##p' <<< "${tags}" | sort | tail -n 1)"
+  if [[ -z "${ref}" ]]; then
+    echo "Error: no release tag v${version}-stable or v${version}-lts in $(git -C "${UPSTREAM_CLICKHOUSE_DIR}" remote get-url origin)." >&2
+    exit 1
+  fi
+fi
+echo "Upstream ref: ${ref}" >&2
 # Not cone mode: the list has files, and cone mode takes only directories.
 git -C "${UPSTREAM_CLICKHOUSE_DIR}" sparse-checkout set --no-cone \
   /tests/clickhouse-test /tests/queries/ /tests/config/ /tests/ci/ /tests/performance/ \

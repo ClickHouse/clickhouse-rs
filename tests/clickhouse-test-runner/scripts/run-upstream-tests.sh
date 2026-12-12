@@ -34,7 +34,10 @@ if ! server_version="$(curl -fsS --data-binary 'SELECT version()' "${server_url}
   echo "Error: cannot get the server version from ${server_url}. Start the server first." >&2
   exit 1
 fi
-if [[ "${upstream_ref}" != "v${server_version}-stable" && "${ALLOW_VERSION_MISMATCH:-0}" != "1" ]]; then
+# The release tag of a version ends with -stable, or with -lts on an LTS
+# branch (fetch-upstream.sh).
+if [[ "${upstream_ref}" != "v${server_version}-stable" && "${upstream_ref}" != "v${server_version}-lts" &&
+      "${ALLOW_VERSION_MISMATCH:-0}" != "1" ]]; then
   echo "Error: the server is ${server_version}, but the upstream tests are ${upstream_ref}." >&2
   echo "Start the server of version $("${SCRIPT_DIR}/pinned-version.sh") (see \"Run the tests locally\" in ${RUNNER_DIR}/README.md) and run ${SCRIPT_DIR}/fetch-upstream.sh," >&2
   echo "or set ALLOW_VERSION_MISMATCH=1 to run anyway." >&2

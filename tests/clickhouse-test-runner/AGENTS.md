@@ -170,8 +170,8 @@ not fail because of a release. Bump the pin in a pull request of its own,
 and make that pull request pass before it merges:
 
 1. Select the version: a full version with a server image tag and a
-   `v<version>-stable` tag upstream, normally the version of the `latest`
-   image.
+   `v<version>-stable` tag upstream (`v<version>-lts` for a release of an
+   LTS branch), normally the version of the `latest` image.
 2. Try it: start a manual run with the `clickhouse_version` input, or run
    the allowlist locally on that version (`fetch-upstream.sh <version>`, and
    a fresh server of that version).

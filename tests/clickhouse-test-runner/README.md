@@ -71,7 +71,8 @@ You need Rust, Python 3 with `jinja2`, Docker, `git` and `curl`.
    ```
 
    The script checks out the release tag of the pinned version (for example
-   `v26.10.4.207-stable`) into `.upstream/ClickHouse`, sparse and shallow.
+   `v26.10.4.207-stable`, or `v<version>-lts` for a release of an LTS
+   branch) into `.upstream/ClickHouse`, sparse and shallow.
    The `.reference` files of that tag were made by the same server build. The
    script also generates `src/errorcodes.rs` from the same checkout. To try
    another version, give it as the argument (`fetch-upstream.sh 26.11.1.10`),
