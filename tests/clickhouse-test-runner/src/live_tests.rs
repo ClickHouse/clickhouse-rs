@@ -147,6 +147,8 @@ fn render_matches_server() {
         "true, false, CAST(NULL AS Nullable(String)), toNullable(1), CAST(NULL AS Nullable(Int32))",
         // Dates and times.
         "toDate('2020-01-02'), toDate32('1900-01-01'), toDate32('2299-12-31'), toDate('2149-06-06'), toDate('1970-01-01')",
+        // A Date32 outside 0000-01-01 .. 9999-12-31.
+        "toDate32('0000-01-01') - 1, toDate32('9999-12-31') + 1, [toDate32('0000-01-01') - 1000], toNullable(toDate32('9999-12-31') + 1000)",
         "toDateTime('2020-01-01 10:00:00', 'UTC'), toDateTime(0, 'UTC'), toDateTime(4294967295, 'UTC')",
         // A top-level `DateTime('tz')` comes as `DateTime` (see [native-datetime-timezone-lost] in
         // allowlist.txt); a nested one keeps its time zone.
@@ -156,6 +158,8 @@ fn render_matches_server() {
         "toDateTime64('1600-01-01 00:00:00', 3, 'UTC'), toDateTime64('2500-01-01 00:00:00', 3, 'UTC')",
         // Daylight saving time after 2099 (chrono-tz has no transitions there).
         "[toDateTime('2105-07-28 04:08:00', 'Europe/Amsterdam'), toDateTime('2101-03-01 04:08:00', 'Europe/Amsterdam')], toDateTime64('2200-07-28 04:08:00', 0, 'Europe/Amsterdam'), toNullable(toDateTime64('2299-07-28 04:08:00', 3, 'America/New_York'))",
+        // Zones with transitions for single years (up to 2086), before and after March 1.
+        "toDateTime64('2100-07-17 12:00:00', 0, 'Asia/Gaza'), [toDateTime64('2112-09-10 12:00:00', 0, 'Asia/Hebron')], toNullable(toDateTime64('2101-02-15 12:00:00', 3, 'Asia/Gaza')), tuple(toDateTime64('2104-02-29 12:00:00', 0, 'Europe/Amsterdam'))",
         // Fixed-offset time zones (`Fixed/UTC±HH:MM:SS`; `-` is west of UTC).
         "toDateTime64(0, 3, 'Fixed/UTC+14:00:00'), toDateTime64(0, 3, 'Fixed/UTC-14:00:00'), [toDateTime(0, 'Fixed/UTC+05:30:00')], tuple(toDateTime(1700000000, 'Fixed/UTC-08:00:00')), toNullable(toDateTime64(1700000000.5, 1, 'Fixed/UTC+05:45:00'))",
         // Values outside 0000-01-01 00:00:00 .. 9999-12-31 23:59:59 in the time zone of the
@@ -165,6 +169,8 @@ fn render_matches_server() {
         "[reinterpret(toInt64(9223372036854775806), 'DateTime64(6, \\'Asia/Kolkata\\')')], toNullable(reinterpret(toInt64(-9223372036854775807), 'DateTime64(2, \\'Europe/Moscow\\')'))",
         "toTime('12:34:56'), toTime('-1:02:03'), toTime64('12:00:00.5', 3), toTime64('-00:00:01.1234567', 7), toTime64('00:00:01.12345678', 8), toTime64('100:00:00.123456789', 9)",
         "toTime(3600000), toTime64(3600000.5, 2), toTime(-3600000)",
+        // Whole seconds above 999:59:59 with a fraction.
+        "toTime64('999:59:59.123', 3) + 1, toTime64('-999:59:59.123', 3) - 1, [toTime64('999:59:59.99', 2) + 10], toNullable(toTime64('999:59:59.123456', 6) + 3600)",
         // UUID and IP addresses.
         "toUUID('61f0c404-5cb3-11e7-907b-a6006ad3dba0'), toUUID('00000000-0000-0000-0000-000000000000')",
         "toIPv4('1.2.3.4'), toIPv4('255.255.255.255'), toIPv6('::ffff:1.2.3.4'), toIPv6('::1.2.3.4'), toIPv6('2001:db8::1'), toIPv6('::'), toIPv6('1:0:0:2:0:0:0:3')",

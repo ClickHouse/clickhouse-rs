@@ -414,8 +414,14 @@ fn civil_from_days(z: i64) -> (i64, u32, u32) {
     (if m <= 2 { y + 1 } else { y }, m, d)
 }
 
+/// The days since 1970-01-01 of 0000-01-01 and 9999-12-31.
+const MIN_DATE_DAYS: i64 = -719_528;
+const MAX_DATE_DAYS: i64 = 2_932_896;
+
+/// Writes a `Date` or `Date32`. The server writes a value outside
+/// 0000-01-01 .. 9999-12-31 as the nearest end of that range.
 fn format_date(days: i64) -> String {
-    let (y, m, d) = civil_from_days(days);
+    let (y, m, d) = civil_from_days(days.clamp(MIN_DATE_DAYS, MAX_DATE_DAYS));
     format!("{y:04}-{m:02}-{d:02}")
 }
 
@@ -469,21 +475,33 @@ fn format_datetime(
 /// `Europe/Amsterdam` in July 2105.
 const END_OF_TRANSITIONS: i64 = 4_102_444_800;
 
+/// The years (from March 1 to the end of February) in which every zone of
+/// chrono-tz follows its rule. The time-zone database has transitions for
+/// single years up to 2087 (the Ramadan exceptions of `Asia/Gaza` and
+/// `Africa/Casablanca`), and chrono-tz has transitions up to the end of
+/// 2099. The March 1 of these years falls on each weekday.
+const RULE_YEARS: std::ops::RangeInclusive<i32> = 2088..=2098;
+
 /// Returns the UTC offset in seconds of `zone` at `secs`. From 2100, it is
-/// the offset at the same time of a year in 2072..=2099 with the same
-/// calendar (leap year, and weekday of January 1): the rule of the zone gives
-/// the same transitions in both years.
+/// the offset at the same time of a year in [`RULE_YEARS`] whose March 1 is
+/// on the same weekday. From March 1 to the end of February, the calendar of
+/// a year depends only on that weekday (February 29 is at the end), so the
+/// rule of the zone gives the same transitions in both years.
 fn named_offset(zone: chrono_tz::Tz, secs: i64) -> Option<i32> {
     use chrono::{Datelike, Offset};
     let mut probe = secs;
     if secs >= END_OF_TRANSITIONS {
-        let is_leap = |y: i32| y % 4 == 0 && (y % 100 != 0 || y % 400 == 0);
-        let jan1 = |y: i32| chrono::NaiveDate::from_ymd_opt(y, 1, 1);
-        let year = chrono::DateTime::from_timestamp(secs, 0)?.year();
-        let target = jan1(year)?;
-        let same = (2072..=2099)
-            .filter_map(jan1)
-            .find(|d| is_leap(d.year()) == is_leap(year) && d.weekday() == target.weekday())?;
+        let march1 = |y: i32| chrono::NaiveDate::from_ymd_opt(y, 3, 1);
+        let date = chrono::DateTime::from_timestamp(secs, 0)?.date_naive();
+        let year = if date.month() >= 3 {
+            date.year()
+        } else {
+            date.year() - 1
+        };
+        let target = march1(year)?;
+        let same = RULE_YEARS
+            .filter_map(march1)
+            .find(|d| d.weekday() == target.weekday())?;
         probe -= (target - same).num_seconds();
     }
     let utc = chrono::DateTime::from_timestamp(probe, 0)?.naive_utc();
@@ -541,8 +559,9 @@ fn parse_fixed_offset(s: &str) -> Option<chrono::FixedOffset> {
 const MAX_TIME_SECONDS: i64 = 999 * 3600 + 59 * 60 + 59;
 
 /// Writes a `Time` / `Time64` value: `[-]HH:MM:SS[.fff]`. The hours can be
-/// more than 24. The server writes a value above 999:59:59 as 999:59:59, with
-/// a zero fraction; the stored value is not changed.
+/// more than 24. The server writes whole seconds above 999:59:59 as
+/// 999:59:59, with the fraction of the value; the stored value is not
+/// changed.
 pub(crate) fn format_time(ticks: i64, precision: u32) -> String {
     let scale = 10i128.pow(precision);
     let ticks = i128::from(ticks);
@@ -551,11 +570,8 @@ pub(crate) fn format_time(ticks: i64, precision: u32) -> String {
         s.push('-');
     }
     let abs = ticks.abs();
-    let (mut total, mut frac) = ((abs / scale) as i64, (abs % scale) as i64);
-    if total > MAX_TIME_SECONDS {
-        total = MAX_TIME_SECONDS;
-        frac = 0;
-    }
+    let total = ((abs / scale) as i64).min(MAX_TIME_SECONDS);
+    let frac = (abs % scale) as i64;
     let _ = write!(
         s,
         "{:02}:{:02}:{:02}",
@@ -843,6 +859,18 @@ mod tests {
         assert_eq!(render("Int128", Value::Int(-5)), "-5");
         assert_eq!(render("Date", Value::UInt(18263)), "2020-01-02");
         assert_eq!(render("Date32", Value::Int(-25567)), "1900-01-01");
+        // The server (26.10) writes a Date32 outside 0000-01-01 .. 9999-12-31
+        // as the nearest end of that range.
+        for (days, want) in [
+            (-719_528, "0000-01-01"),
+            (-719_529, "0000-01-01"),
+            (i128::from(i32::MIN), "0000-01-01"),
+            (2_932_896, "9999-12-31"),
+            (2_932_897, "9999-12-31"),
+            (i128::from(i32::MAX), "9999-12-31"),
+        ] {
+            assert_eq!(render("Date32", Value::Int(days)), want, "{days}");
+        }
         assert_eq!(
             render("Array(Date)", Value::Array(vec![Value::UInt(18263)])),
             "['2020-01-02']"
@@ -894,6 +922,16 @@ mod tests {
         // The server writes a value above 999:59:59 as 999:59:59.
         assert_eq!(render("Time64(2)", Value::Int(777_601_200)), "999:59:59.00");
         assert_eq!(render("Time", Value::Int(-7_200_000)), "-999:59:59");
+        // It keeps the fraction of the value (26.10).
+        for (name, ticks, want) in [
+            ("Time64(3)", 3_600_000_123, "999:59:59.123"),
+            ("Time64(3)", 3_600_001_999, "999:59:59.999"),
+            ("Time64(3)", -3_600_000_123, "-999:59:59.123"),
+            ("Time64(9)", i128::from(i64::MAX), "999:59:59.854775807"),
+            ("Time64(9)", i128::from(i64::MIN), "-999:59:59.854775808"),
+        ] {
+            assert_eq!(render(name, Value::Int(ticks)), want, "{name} {ticks}");
+        }
         assert_eq!(
             render(
                 "UUID",
@@ -1010,6 +1048,29 @@ mod tests {
                 "{v}"
             );
         }
+        // Zones with transitions for single years (up to 2086 for
+        // `Asia/Gaza` and `Asia/Hebron`; the years of the same calendar in
+        // 2072..=2099 include 2077 for 2100 and 2072 for 2112), a date before
+        // March 1, and February 29.
+        for (zone, v, want) in [
+            ("Asia/Gaza", 4_119_498_000, "2100-07-17 12:00:00"),
+            ("Asia/Hebron", 4_502_941_200, "2112-09-10 12:00:00"),
+            ("Asia/Gaza", 4_137_904_800, "2101-02-15 12:00:00"),
+            ("Asia/Gaza", 4_236_310_800, "2104-03-30 12:00:00"),
+            ("Asia/Gaza", 10_399_309_200, "2299-07-17 12:00:00"),
+            ("Europe/Amsterdam", 4_233_726_000, "2104-02-29 12:00:00"),
+            ("America/New_York", 4_137_930_000, "2101-02-15 12:00:00"),
+        ] {
+            assert_eq!(
+                render(&format!("DateTime64(0, '{zone}')"), Value::Int(v)),
+                want,
+                "{zone} {v}"
+            );
+        }
+        let weekdays: std::collections::HashSet<_> = RULE_YEARS
+            .map(|y| chrono::Datelike::weekday(&chrono::NaiveDate::from_ymd_opt(y, 3, 1).unwrap()))
+            .collect();
+        assert_eq!(weekdays.len(), 7);
     }
 
     #[test]
