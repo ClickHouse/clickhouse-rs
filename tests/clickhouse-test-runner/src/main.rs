@@ -323,14 +323,14 @@ mod tests {
     }
 
     /// The program is built without TLS, so `--secure` fails with a clear
-    /// error before any request. The last of `--secure` and `--no-secure`
-    /// counts (clickhouse-client uses TLS when `--secure` is given at all;
-    /// no upstream test gives both).
+    /// error before any request, also with `--no-secure` before or after it
+    /// (clickhouse-client then uses TLS too).
     #[test]
     fn secure_is_not_supported() {
         for argv in [
             &["--secure", "--query", "SELECT 17"][..],
             &["--no-secure", "-s", "--port", "9440", "-q", "SELECT 17"],
+            &["--secure", "--no-secure", "--query", "SELECT 17"],
         ] {
             let mut err = Vec::new();
             let code = run(

@@ -409,7 +409,9 @@ tests read their own queries from `system.query_log`.
   another language than SQL. The type line of `...WithNamesAndTypes` is the
   `DataTypeNode` of the client. The `TSVRaw...` formats write top-level
   strings and `Enum` labels, and the header lines, without escapes.
-- **TLS.** `--secure` fails with an error: the program is built without a TLS
+- **TLS.** `--secure` fails with an error, also with `--no-secure` (as in
+  `clickhouse-client`, `--secure` counts when it is given at all): the
+  program is built without a TLS
   feature of clickhouse-rs, so it connects over HTTP only.
 - **Settings.** Of the settings on the command line, only `log_comment`,
   `max_insert_threads`, `max_threads` and `send_logs_level` go to the server,

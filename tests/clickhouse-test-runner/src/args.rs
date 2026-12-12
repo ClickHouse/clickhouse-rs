@@ -164,7 +164,11 @@ fn set(opts: &mut Options, name: &str, value: String) -> Result<(), String> {
         "database" => opts.database = value,
         "query" => opts.query = Some(value),
         "secure" => opts.secure = true,
-        "no-secure" => opts.secure = false,
+        // clickhouse-client uses TLS when `--secure` is given at all, before
+        // or after `--no-secure` (`enableSecureConnection` reads `secure`
+        // first). `--no-secure` only turns off the TLS default for a
+        // ClickHouse Cloud host name, which the shim does not have.
+        "no-secure" => {}
         "help" => opts.help = true,
         _ => {}
     }
@@ -409,6 +413,21 @@ mod tests {
         assert_eq!(opts.database, "x");
         assert_eq!(opts.query.as_deref(), Some("SELECT 1"));
         assert!(opts.secure);
+    }
+
+    /// The real client 26.10.4.207 connects with TLS for each of these
+    /// command lines, and without TLS for `--no-secure` alone.
+    #[test]
+    fn secure_wins_over_no_secure() {
+        for argv in [
+            &["--secure", "--no-secure"][..],
+            &["--no-secure", "--secure"],
+            &["-s", "--no-secure"],
+        ] {
+            assert!(parse_args(&args(argv)).unwrap().secure, "{argv:?}");
+        }
+        assert!(!parse_args(&args(&["--no-secure"])).unwrap().secure);
+        assert!(!parse_args(&args(&[])).unwrap().secure);
     }
 
     #[test]
