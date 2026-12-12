@@ -96,11 +96,14 @@ fi
 # RETRY_FAILED=<n>: run the failed tests again, at most n times. A test that
 # passes on a retry is reported as a warning; a test that does not report OK
 # on a retry (it fails, is skipped, or has no result) stays failed, and fails
-# the run. Use it only for a known client bug that makes random tests fail; do
-# not use it to grow or check the allowlist.
+# the run. A retry replaces a failed result only: a run that stops early, or
+# that gives no result for a selected test, is not retried. Use it only for a
+# known client bug that makes random tests fail; do not use it to grow or
+# check the allowlist.
 
 # run_attempt <log> runs the runner on the current selectors and sets
-# attempt_status, attempt_failed and attempt_passed.
+# attempt_status, attempt_failed, attempt_passed and attempt_results (the
+# tests with a result of any status: OK, FAIL, SKIPPED, UNKNOWN, NOT_FAILED).
 run_attempt() {
   local log="$1" t
   shift
@@ -113,6 +116,20 @@ run_attempt() {
     attempt_failed+=("${t}")
   done < <(sed -nE 's/^\[[ 0-9]+\/[ 0-9]+\] ([^ :]+): +\[ FAIL \].*/\1/p' "${log}" | sort -u)
   attempt_passed="$(sed -nE 's/^\[[ 0-9]+\/[ 0-9]+\] ([^ :]+): +\[ OK \].*/\1/p' "${log}" | sort -u | tr '\n' ' ')"
+  attempt_results="$(sed -nE 's/^\[[ 0-9]+\/[ 0-9]+\] ([^ :]+): +\[ [A-Z_]+ \].*/\1/p' "${log}" | sort -u | tr '\n' ' ')"
+}
+
+# stop_if_stopped_early: tests/clickhouse-test exits with 1 when tests
+# failed. Each other code that is not 0 means that the run stopped before its
+# end (2: the server died, 3: the time limit, 4: the failure limit, 5: a
+# failed liveness check, 128 + N: signal N, for example 130 for SIGINT). The
+# tests that did not run have no result, and a retry runs only the failed
+# tests, so the script exits with that code.
+stop_if_stopped_early() {
+  if (( attempt_status != 0 && attempt_status != 1 )); then
+    echo "Error: the run stopped early (exit code ${attempt_status}). A retry runs only the failed tests, so there is no retry. See the output above." >&2
+    exit "${attempt_status}"
+  fi
 }
 
 log="$(mktemp)"
@@ -123,6 +140,23 @@ if (( attempt_status != 0 )) && [[ ${#attempt_failed[@]} -eq 0 ]]; then
   echo "Error: the run failed (exit code ${attempt_status}), but no test failed. See the output above." >&2
   exit "${attempt_status}"
 fi
+stop_if_stopped_early
+# Each selected test that has a test file must have a result in the first
+# run: a retry cannot give a result to a test that did not run. (The current
+# directory is the upstream checkout.)
+if (( attempt_status != 0 )); then
+  no_result=()
+  for t in "${tests[@]}"; do
+    if [[ ( -e "tests/queries/0_stateless/${t}.sql" || -e "tests/queries/0_stateless/${t}.sql.j2" ) &&
+          " ${attempt_results} " != *" ${t} "* ]]; then
+      no_result+=("${t}")
+    fi
+  done
+  if [[ ${#no_result[@]} -gt 0 ]]; then
+    echo "Error: the run failed (exit code ${attempt_status}) with no result for ${#no_result[@]} test(s): ${no_result[*]}. A retry runs only the failed tests, so there is no retry." >&2
+    exit "${attempt_status}"
+  fi
+fi
 # The failed tests that did not report OK on a retry yet.
 pending=("${attempt_failed[@]}")
 passed_on_retry=""
@@ -132,6 +166,7 @@ while (( ${#pending[@]} > 0 && attempt < retries )); do
   echo "Retry ${attempt}/${retries}: ${#pending[@]} failed test(s): ${pending[*]}" >&2
   build_selectors "${pending[@]}"
   run_attempt "${log}" "${runner_args[@]}"
+  stop_if_stopped_early
   still_failed=()
   for t in "${pending[@]}"; do
     if [[ " ${attempt_passed} " == *" ${t} "* ]]; then

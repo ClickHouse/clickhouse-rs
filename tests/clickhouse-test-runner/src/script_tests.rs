@@ -199,14 +199,10 @@ fn both_scripts_refuse_an_empty_selection() {
     }
 }
 
-/// `RETRY_FAILED`: a failed test passes only when a retry reports it OK. A
-/// retry that skips it or gives no result for it leaves it failed.
-#[test]
-fn a_retry_must_report_ok() {
-    // Each run of the fake `tests/clickhouse-test` prints the results of
-    // the file `run-<n>` (first line: the exit code; then `<test> <status>`
-    // lines), and writes its test selector to `args-<n>`.
-    const FAKE: &str = "\
+/// A fake `tests/clickhouse-test` for `RETRY_FAILED`. Each run prints the
+/// results of the file `run-<n>` (first line: the exit code; then
+/// `<test> <status>` lines), and writes its test selector to `args-<n>`.
+const FAKE_RUNNER: &str = "\
 import os, pathlib, sys
 d = pathlib.Path(os.environ['FAKE_RUNS'])
 n = len(list(d.glob('args-*')))
@@ -217,8 +213,51 @@ for i, line in enumerate(results):
     print(f'[ {i + 1}/ {len(results)}] {name}: [ {status} ] 0.01 sec.')
 sys.exit(int(code))
 ";
+
+/// Runs `run-upstream-tests.sh` with `RETRY_FAILED=retries` on
+/// [`FAKE_RUNNER`] with the results `runs`. Returns the exit code, stderr,
+/// the number of runs of the fake runner, and the selector of its last run.
+fn run_with_retries(
+    fixture: &Fixture,
+    retries: &str,
+    runs: &[&str],
+) -> (i32, String, usize, String) {
+    fixture.write("upstream/tests/clickhouse-test", FAKE_RUNNER);
+    for (n, run) in runs.iter().enumerate() {
+        fixture.write(&format!("runs/run-{n}"), run);
+    }
+    let dir = fixture.0.join("runs");
+    let (code, _, err) = fixture.run(
+        "run-upstream-tests.sh",
+        &[
+            ("RETRY_FAILED", retries),
+            ("FAKE_RUNS", dir.to_str().unwrap()),
+        ],
+    );
+    let done = std::fs::read_dir(&dir)
+        .unwrap()
+        .filter(|e| {
+            e.as_ref()
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .starts_with("args-")
+        })
+        .count();
+    let last =
+        std::fs::read_to_string(dir.join(format!("args-{}", done.max(1) - 1))).unwrap_or_default();
+    (code, err, done, last)
+}
+
+/// `RETRY_FAILED`: a failed test passes only when a retry reports it OK. A
+/// retry that skips it or gives no result for it leaves it failed. A run
+/// that stops early (an exit code other than 0 and 1), or that gives no
+/// result for a selected test, is not retried, and its exit code stays.
+#[test]
+fn a_retry_must_report_ok() {
     // (RETRY_FAILED, the runs, the exit code, a text in stderr, the
-    // selector of the last run).
+    // selector of the last run). The selected tests are 00001_a, 00002_b
+    // and 00005_e.
     let cases: &[(&str, &[&str], i32, &str, &str)] = &[
         (
             "1",
@@ -232,7 +271,7 @@ sys.exit(int(code))
         ),
         (
             "1",
-            &["1\n00001_a FAIL", "0"],
+            &["1\n00001_a FAIL\n00002_b OK\n00005_e OK", "0"],
             1,
             "Error: 1 test(s) did not pass on a retry: 00001_a",
             "00001_a",
@@ -240,7 +279,7 @@ sys.exit(int(code))
         (
             "2",
             &[
-                "1\n00001_a FAIL\n00002_b FAIL",
+                "1\n00001_a FAIL\n00002_b FAIL\n00005_e OK",
                 "1\n00001_a OK\n00002_b FAIL",
                 "0\n00002_b OK",
             ],
@@ -251,7 +290,7 @@ sys.exit(int(code))
         (
             "1",
             &[
-                "1\n00001_a FAIL\n00002_b FAIL",
+                "1\n00001_a FAIL\n00002_b FAIL\n00005_e OK",
                 "1\n00001_a OK\n00002_b FAIL",
             ],
             1,
@@ -260,9 +299,49 @@ sys.exit(int(code))
         ),
         (
             "1",
-            &["1\n00001_a FAIL", "0\n00001_a OK"],
+            &["1\n00001_a FAIL\n00002_b OK\n00005_e OK", "0\n00001_a OK"],
             0,
             "These tests failed and then passed on a retry: 00001_a",
+            "00001_a",
+        ),
+        // The first run has no result for 00002_b and 00005_e: a retry of
+        // 00001_a cannot make the run pass.
+        (
+            "1",
+            &["1\n00001_a FAIL"],
+            1,
+            "Error: the run failed (exit code 1) with no result for 2 test(s): 00002_b 00005_e.",
+            "00001_a|00002_b|00005_e",
+        ),
+        (
+            "1",
+            &["1\n00001_a FAIL\n00005_e SKIPPED"],
+            1,
+            "with no result for 1 test(s): 00002_b.",
+            "00001_a|00002_b|00005_e",
+        ),
+        // The run stopped early (130: SIGINT; 2: the server died), also
+        // with a result for each test.
+        (
+            "1",
+            &["130\n00001_a FAIL"],
+            130,
+            "Error: the run stopped early (exit code 130).",
+            "00001_a|00002_b|00005_e",
+        ),
+        (
+            "1",
+            &["2\n00001_a FAIL\n00002_b OK\n00005_e OK"],
+            2,
+            "Error: the run stopped early (exit code 2).",
+            "00001_a|00002_b|00005_e",
+        ),
+        // A retry that stops early.
+        (
+            "2",
+            &["1\n00001_a FAIL\n00002_b OK\n00005_e OK", "130\n00001_a OK"],
+            130,
+            "Error: the run stopped early (exit code 130).",
             "00001_a",
         ),
         (
@@ -282,33 +361,34 @@ sys.exit(int(code))
     ];
     for (retries, runs, code, text, last) in cases {
         let fixture = Fixture::new();
-        fixture.write("upstream/tests/clickhouse-test", FAKE);
-        for (n, run) in runs.iter().enumerate() {
-            fixture.write(&format!("runs/run-{n}"), run);
-        }
-        let dir = fixture.0.join("runs");
-        let (got, _, err) = fixture.run(
-            "run-upstream-tests.sh",
-            &[
-                ("RETRY_FAILED", retries),
-                ("FAKE_RUNS", dir.to_str().unwrap()),
-            ],
-        );
+        let (got, err, done, selector) = run_with_retries(&fixture, retries, runs);
         assert_eq!(got, *code, "{runs:?}: {err}");
         assert!(err.contains(text), "{runs:?}: {err}");
-        let done = std::fs::read_dir(&dir)
-            .unwrap()
-            .filter(|e| {
-                e.as_ref()
-                    .unwrap()
-                    .file_name()
-                    .to_string_lossy()
-                    .starts_with("args-")
-            })
-            .count();
         assert_eq!(done, runs.len(), "{runs:?}: {err}");
-        let selector =
-            std::fs::read_to_string(dir.join(format!("args-{}", runs.len() - 1))).unwrap();
         assert_eq!(selector, format!("^({last})\\.(sql|sql\\.j2)$"), "{runs:?}");
     }
+}
+
+/// An allowlisted test with no test file in the checkout runs nothing, so a
+/// run with no result for it can pass on a retry.
+#[test]
+fn a_test_with_no_file_needs_no_result() {
+    let fixture = Fixture::new();
+    std::fs::remove_file(
+        fixture
+            .0
+            .join("upstream/tests/queries/0_stateless/00005_e.sql"),
+    )
+    .unwrap();
+    let (code, err, done, selector) = run_with_retries(
+        &fixture,
+        "1",
+        &["1\n00001_a FAIL\n00002_b OK", "0\n00001_a OK"],
+    );
+    assert_eq!((code, done), (0, 2), "{err}");
+    assert!(
+        err.contains("These tests failed and then passed on a retry: 00001_a"),
+        "{err}"
+    );
+    assert_eq!(selector, "^(00001_a)\\.(sql|sql\\.j2)$");
 }
