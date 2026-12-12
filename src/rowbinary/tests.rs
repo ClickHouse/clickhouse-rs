@@ -697,3 +697,102 @@ mod time_vec_option {
         assert_eq!(actual, sample());
     }
 }
+
+mod validation {
+    use crate::Row;
+    use crate::error::Error;
+    use crate::row_metadata::{AccessType, RowMetadata};
+    use clickhouse_types::{Column, DataTypeNode};
+    use serde::Serialize;
+
+    fn metadata(columns: &[(&str, &str)]) -> RowMetadata {
+        RowMetadata {
+            columns: columns
+                .iter()
+                .map(|(name, data_type)| {
+                    Column::new(name.to_string(), DataTypeNode::new(data_type).unwrap())
+                })
+                .collect(),
+            access_type: AccessType::WithSeqAccess,
+        }
+    }
+
+    fn serialize<R: Row + Serialize>(
+        row: &R,
+        columns: &[(&str, &str)],
+    ) -> crate::error::Result<Vec<u8>> {
+        let mut buffer = Vec::new();
+        super::super::serialize_with_validation(&mut buffer, row, &metadata(columns))?;
+        Ok(buffer)
+    }
+
+    fn schema_mismatch(result: crate::error::Result<Vec<u8>>) -> String {
+        match result {
+            Err(Error::SchemaMismatch(message)) => message,
+            other => panic!("expected SchemaMismatch, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn enum_value_not_in_schema_names_the_enum_type() {
+        #[derive(Row, Serialize)]
+        #[clickhouse(crate = "crate")]
+        struct R8 {
+            v: i8,
+        }
+
+        #[derive(Row, Serialize)]
+        #[clickhouse(crate = "crate")]
+        struct R16 {
+            v: i16,
+        }
+
+        #[derive(Row, Serialize)]
+        #[clickhouse(crate = "crate")]
+        struct R16Nullable {
+            v: Option<i16>,
+        }
+
+        #[derive(Row, Serialize)]
+        #[clickhouse(crate = "crate")]
+        struct R16Array {
+            v: Vec<i16>,
+        }
+
+        let message = schema_mismatch(serialize(&R8 { v: 7 }, &[("v", "Enum8('a' = 1, 'b' = 2)")]));
+        assert_eq!(
+            message,
+            "While processing column R8.v defined as Enum8('a' = 1, 'b' = 2): \
+             Enum8 value 7 is not present in the database schema"
+        );
+
+        let enum16 = "Enum16('a' = 1, 'b' = 300)";
+        let message = schema_mismatch(serialize(&R16 { v: 1000 }, &[("v", enum16)]));
+        assert_eq!(
+            message,
+            "While processing column R16.v defined as Enum16('a' = 1, 'b' = 300): \
+             Enum16 value 1000 is not present in the database schema"
+        );
+
+        let message = schema_mismatch(serialize(
+            &R16Nullable { v: Some(1000) },
+            &[("v", &format!("Nullable({enum16})"))],
+        ));
+        assert!(
+            message.ends_with("Enum16 value 1000 is not present in the database schema"),
+            "{message}"
+        );
+
+        let message = schema_mismatch(serialize(
+            &R16Array { v: vec![1, 1000] },
+            &[("v", &format!("Array({enum16})"))],
+        ));
+        assert!(
+            message.ends_with("Enum16 value 1000 is not present in the database schema"),
+            "{message}"
+        );
+
+        // Values that are in the schema are still accepted.
+        assert!(serialize(&R16 { v: 300 }, &[("v", enum16)]).is_ok());
+    }
+}
