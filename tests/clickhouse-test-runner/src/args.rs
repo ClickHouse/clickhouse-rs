@@ -166,8 +166,8 @@ fn set(opts: &mut Options, name: &str, value: String) -> Result<(), String> {
         "secure" => opts.secure = true,
         // clickhouse-client uses TLS when `--secure` is given at all, before
         // or after `--no-secure` (`enableSecureConnection` reads `secure`
-        // first). `--no-secure` only turns off the TLS default for a
-        // ClickHouse Cloud host name, which the shim does not have.
+        // first). `--no-secure` only turns off its TLS defaults (a ClickHouse
+        // Cloud host name, the port 9440); the shim has no TLS default.
         "no-secure" => {}
         "help" => opts.help = true,
         _ => {}

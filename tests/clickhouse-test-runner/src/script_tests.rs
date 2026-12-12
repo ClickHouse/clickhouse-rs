@@ -215,14 +215,18 @@ fn both_scripts_refuse_an_empty_selection() {
 
 /// A fake `tests/clickhouse-test` for `RETRY_FAILED`. Each run prints the
 /// results of the file `run-<n>` (first line: the exit code; then
-/// `<test> <status>` lines), and writes its test selector to `args-<n>`.
+/// `<test> <status>` lines, or `SIGINT` or `SIGTERM` to send that signal to
+/// the script only), and writes its test selector to `args-<n>`.
 const FAKE_RUNNER: &str = "\
-import os, pathlib, sys
+import os, pathlib, signal, sys
 d = pathlib.Path(os.environ['FAKE_RUNS'])
 n = len(list(d.glob('args-*')))
 (d / f'args-{n}').write_text(sys.argv[-1])
 code, *results = (d / f'run-{n}').read_text().splitlines()
 for i, line in enumerate(results):
+    if line in ('SIGINT', 'SIGTERM'):
+        os.kill(os.getppid(), getattr(signal, line))
+        continue
     name, status = line.split()
     print(f'[ {i + 1}/ {len(results)}] {name}: [ {status} ] 0.01 sec.')
 sys.exit(int(code))
@@ -265,8 +269,9 @@ fn run_with_retries(
 
 /// `RETRY_FAILED`: a failed test passes only when a retry reports it OK. A
 /// retry that skips it or gives no result for it leaves it failed. A run
-/// that stops early (an exit code other than 0 and 1), or that gives no
-/// result for a selected test, is not retried, and its exit code stays.
+/// that stops early (an exit code other than 0 and 1), that gives no result
+/// for a selected test, or during which the script gets SIGINT or SIGTERM,
+/// is not retried, and the script exits with its code (128 + the signal).
 #[test]
 fn a_retry_must_report_ok() {
     // (RETRY_FAILED, the runs, the exit code, a text in stderr, the
@@ -358,6 +363,25 @@ fn a_retry_must_report_ok() {
             "Error: the run stopped early (exit code 130).",
             "00001_a",
         ),
+        // A signal to the script only does not reach the real runner (a
+        // process group of its own): the run ends, and there is no retry.
+        (
+            "1",
+            &["1\n00001_a FAIL\nSIGINT\n00002_b OK\n00005_e OK"],
+            130,
+            "Error: the script was interrupted (exit code 130), so there is no retry.",
+            "00001_a|00002_b|00005_e",
+        ),
+        (
+            "2",
+            &[
+                "1\n00001_a FAIL\n00002_b OK\n00005_e OK",
+                "0\nSIGTERM\n00001_a OK",
+            ],
+            143,
+            "Error: the script was interrupted (exit code 143), so there is no retry.",
+            "00001_a",
+        ),
         (
             "1",
             &["0\n00001_a OK\n00002_b OK\n00005_e OK"],
@@ -384,7 +408,8 @@ fn a_retry_must_report_ok() {
 }
 
 /// An allowlisted test with no test file in the checkout runs nothing, so a
-/// run with no result for it can pass on a retry.
+/// run with no result for it can pass on a retry. A `.sql.j2` file is a test
+/// file.
 #[test]
 fn a_test_with_no_file_needs_no_result() {
     let fixture = Fixture::new();
@@ -405,6 +430,23 @@ fn a_test_with_no_file_needs_no_result() {
         "{err}"
     );
     assert_eq!(selector, "^(00001_a)\\.(sql|sql\\.j2)$");
+
+    let fixture = Fixture::new();
+    std::fs::rename(
+        fixture
+            .0
+            .join("upstream/tests/queries/0_stateless/00005_e.sql"),
+        fixture
+            .0
+            .join("upstream/tests/queries/0_stateless/00005_e.sql.j2"),
+    )
+    .unwrap();
+    let (code, err, done, _) = run_with_retries(&fixture, "1", &["1\n00001_a FAIL\n00002_b OK"]);
+    assert_eq!((code, done), (1, 1), "{err}");
+    assert!(
+        err.contains("with no result for 1 test(s): 00005_e."),
+        "{err}"
+    );
 }
 
 /// The run script takes the tests of the server's release tag: it ends with
@@ -533,6 +575,25 @@ fn fetch_selects_the_release_tag_of_a_version() {
     assert_eq!(code, 1, "{err}");
     assert!(
         err.contains("Error: no release tag v24.8.14.40-stable or v24.8.14.40-lts in "),
+        "{err}"
+    );
+    assert!(!checkout.join(".upstream-ref").exists());
+
+    let checkout = fixture.0.join("checkout-no-remote");
+    let no_remote = format!("file://{}", fixture.0.join("no-such-remote").display());
+    let (code, _, err) = fixture.run_args(
+        "fetch-upstream.sh",
+        &["24.8.14.39"],
+        &[
+            ("UPSTREAM_REPO_URL", &no_remote),
+            ("UPSTREAM_CLICKHOUSE_DIR", checkout.to_str().unwrap()),
+            ("GIT_CONFIG_GLOBAL", "/dev/null"),
+            ("GIT_CONFIG_NOSYSTEM", "1"),
+        ],
+    );
+    assert_eq!(code, 1, "{err}");
+    assert!(
+        err.contains(&format!("Error: cannot list the tags of {no_remote}.")),
         "{err}"
     );
     assert!(!checkout.join(".upstream-ref").exists());

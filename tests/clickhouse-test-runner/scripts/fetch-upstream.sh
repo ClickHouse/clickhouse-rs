@@ -14,7 +14,7 @@
 # The checkout is sparse and shallow. It goes to UPSTREAM_CLICKHOUSE_DIR
 # (default: .upstream/ClickHouse), from UPSTREAM_REPO_URL (default: the
 # ClickHouse/ClickHouse repository on GitHub). The script needs only bash,
-# git, sed and grep.
+# git, sed, grep, sort and tail.
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
