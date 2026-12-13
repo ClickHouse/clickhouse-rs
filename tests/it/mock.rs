@@ -144,6 +144,7 @@ async fn client_with_url() {
 async fn write_after_failed_write_returns_an_error() {
     use clickhouse::error::{Error, Result};
     use serde::ser::{Error as _, Serializer};
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
     #[derive(clickhouse::Row, serde::Serialize)]
     struct Row {
@@ -167,8 +168,33 @@ async fn write_after_failed_write_returns_an_error() {
         }
     }
 
-    let mock = test::Mock::new();
-    let client = Client::default().with_mock(&mock).with_validation(false);
+    // Answers only complete requests. An aborted `INSERT` may or may not reach
+    // the server, and `test::Mock` treats an unfinished request as fatal.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let (requests_tx, mut requests) = tokio::sync::mpsc::unbounded_channel();
+    tokio::spawn(async move {
+        loop {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let requests_tx = requests_tx.clone();
+            tokio::spawn(async move {
+                let mut request = Vec::new();
+                while !request.ends_with(b"\r\n0\r\n\r\n") {
+                    if stream.read_buf(&mut request).await.unwrap_or(0) == 0 {
+                        return; // aborted
+                    }
+                }
+                requests_tx.send(request).unwrap();
+                let response = b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\n\r\n";
+                stream.write_all(response).await.unwrap();
+            });
+        }
+    });
+
+    let client = Client::default()
+        .with_url(url)
+        .with_compression(clickhouse::Compression::None)
+        .with_validation(false);
 
     let mut insert = client.insert::<Row>("test").await.unwrap();
     insert.write(&Row { id: 1 }).await.unwrap();
@@ -184,9 +210,10 @@ async fn write_after_failed_write_returns_an_error() {
     assert_eq!(inserter.pending().rows, 0);
     inserter.commit().await.unwrap_err();
 
-    // The next `INSERT` works.
-    let recording = mock.add(test::handlers::record::<u32>());
+    // The next `INSERT` works, and it's the only one that completes.
     inserter.write(&Row { id: 4 }).await.unwrap();
     assert_eq!(inserter.force_commit().await.unwrap().rows, 1);
-    assert_eq!(recording.collect::<Vec<_>>().await, [4]);
+    let request = requests.recv().await.unwrap();
+    assert!(request.ends_with(b"\r\n\r\n4\r\n\x04\0\0\0\r\n0\r\n\r\n"));
+    assert!(requests.try_recv().is_err());
 }
