@@ -44,6 +44,21 @@ const TCP_KEEPALIVE: Duration = Duration::from_secs(60);
 const POOL_IDLE_TIMEOUT: Duration = Duration::from_secs(2);
 
 pub(crate) fn default() -> impl HttpClient {
+    let connector = default_http_connector();
+
+    #[cfg(feature = "native-tls")]
+    let connector = hyper_tls::HttpsConnector::new_with_connector(connector);
+
+    #[cfg(not(feature = "native-tls"))]
+    #[cfg(any(feature = "rustls-tls-aws-lc", feature = "rustls-tls-ring"))]
+    let connector = default_rustls_connector(connector);
+
+    HyperClient::builder(TokioExecutor::new())
+        .pool_idle_timeout(POOL_IDLE_TIMEOUT)
+        .build(connector)
+}
+
+fn default_http_connector() -> HttpConnector {
     let mut connector = HttpConnector::new();
 
     // TODO: make configurable in `Client::builder()`.
@@ -55,25 +70,22 @@ pub(crate) fn default() -> impl HttpClient {
         feature = "rustls-tls-ring",
     )));
 
-    #[cfg(feature = "native-tls")]
-    let connector = hyper_tls::HttpsConnector::new_with_connector(connector);
+    connector
+}
 
-    #[cfg(all(feature = "rustls-tls-aws-lc", not(feature = "native-tls")))]
-    let connector =
-        prepare_hyper_rustls_connector(connector, rustls::crypto::aws_lc_rs::default_provider());
+#[cfg(not(feature = "native-tls"))]
+#[cfg(any(feature = "rustls-tls-aws-lc", feature = "rustls-tls-ring"))]
+fn default_rustls_connector(
+    connector: HttpConnector,
+) -> hyper_rustls::HttpsConnector<HttpConnector> {
+    #[cfg(feature = "rustls-tls-aws-lc")]
+    let provider = rustls::crypto::aws_lc_rs::default_provider();
 
     #[allow(deprecated)]
-    #[cfg(all(
-        feature = "rustls-tls-ring",
-        not(feature = "rustls-tls-aws-lc"),
-        not(feature = "native-tls"),
-    ))]
-    let connector =
-        prepare_hyper_rustls_connector(connector, rustls::crypto::ring::default_provider());
+    #[cfg(not(feature = "rustls-tls-aws-lc"))]
+    let provider = rustls::crypto::ring::default_provider();
 
-    HyperClient::builder(TokioExecutor::new())
-        .pool_idle_timeout(POOL_IDLE_TIMEOUT)
-        .build(connector)
+    prepare_hyper_rustls_connector(connector, provider)
 }
 
 #[cfg(not(feature = "native-tls"))]
@@ -112,186 +124,273 @@ mod sealed {
     pub trait Sealed {}
 }
 
-/// A Cloud test of the TLS handshake of the rustls connector. It runs only with
-/// `CLICKHOUSE_TEST_ENVIRONMENT=cloud`.
-///
-/// The test sends a query through the connector of `default()` and records the
-/// TLS version and the key exchange group of each connection. It requires TLS
-/// 1.3. It accepts the hybrid post-quantum group `X25519MLKEM768` and a
-/// classical group such as `X25519`, because the server selects the group.
-/// With `CH_EXPECT_HYBRID_KEX=1`, it requires `X25519MLKEM768` if the crypto
-/// provider has that group (the `ring` provider does not have it).
 #[cfg(test)]
-#[cfg(not(feature = "native-tls"))]
-#[cfg(any(feature = "rustls-tls-aws-lc", feature = "rustls-tls-ring"))]
 mod tests {
-    use super::*;
-    use hyper::Uri;
-    use hyper_rustls::{HttpsConnector, MaybeHttpsStream};
-    use rustls::{NamedGroup, ProtocolVersion, crypto::CryptoProvider};
-    use std::{
-        error::Error as StdError,
-        future::Future,
-        pin::Pin,
-        sync::{Arc, Mutex},
-        task::{Context, Poll},
-    };
-    use tower_service::Service;
-
-    type Handshake = (Option<ProtocolVersion>, Option<NamedGroup>);
-
-    /// Wraps the connector and records the TLS parameters of each connection.
-    #[derive(Clone)]
-    struct RecordHandshakes {
-        inner: HttpsConnector<HttpConnector>,
-        handshakes: Arc<Mutex<Vec<Handshake>>>,
-    }
-
-    impl Service<Uri> for RecordHandshakes {
-        type Response = <HttpsConnector<HttpConnector> as Service<Uri>>::Response;
-        type Error = <HttpsConnector<HttpConnector> as Service<Uri>>::Error;
-        type Future = Pin<Box<dyn Future<Output = Result<Self::Response, Self::Error>> + Send>>;
-
-        fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
-            self.inner.poll_ready(cx)
-        }
-
-        fn call(&mut self, uri: Uri) -> Self::Future {
-            let connecting = self.inner.call(uri);
-            let handshakes = Arc::clone(&self.handshakes);
-            Box::pin(async move {
-                let stream = connecting.await?;
-                let handshake = match &stream {
-                    MaybeHttpsStream::Https(tls) => {
-                        let (_, conn) = tls.inner().get_ref();
-                        let group = conn.negotiated_key_exchange_group().map(|g| g.name());
-                        (conn.protocol_version(), group)
-                    }
-                    MaybeHttpsStream::Http(_) => (None, None),
-                };
-                handshakes.lock().unwrap().push(handshake);
-                Ok(stream)
-            })
-        }
-    }
-
-    // The crypto provider that `default()` gives to `prepare_hyper_rustls_connector()`.
-    #[cfg(feature = "rustls-tls-aws-lc")]
-    fn client_provider() -> (CryptoProvider, &'static str) {
-        (rustls::crypto::aws_lc_rs::default_provider(), "aws-lc-rs")
-    }
-
-    #[allow(deprecated)]
-    #[cfg(not(feature = "rustls-tls-aws-lc"))]
-    fn client_provider() -> (CryptoProvider, &'static str) {
-        (rustls::crypto::ring::default_provider(), "ring")
-    }
-
-    /// `<provider>/<region>` of a host name `<id>.<region>.<provider>.clickhouse.cloud`.
+    /// `<provider>/<region>` of a host name `<id>.<region>.<provider>.clickhouse.cloud`,
+    /// else `unknown`.
     fn cloud_location(host: &str) -> String {
+        let host = host.trim_end_matches('.').to_ascii_lowercase();
         let labels: Vec<&str> = host.split('.').collect();
         match labels.as_slice() {
-            [_, .., region, provider, "clickhouse", "cloud"] => format!("{provider}/{region}"),
+            [id, region, provider, "clickhouse", "cloud"]
+                if !id.is_empty() && !region.is_empty() && !provider.is_empty() =>
+            {
+                format!("{provider}/{region}")
+            }
             _ => "unknown".to_owned(),
         }
     }
 
-    /// The error and its sources, with the host name removed.
-    fn redacted(err: &(dyn StdError + 'static), host: &str) -> String {
-        let mut text = err.to_string();
-        let mut source = err.source();
-        while let Some(cause) = source {
-            text.push_str(": ");
-            text.push_str(&cause.to_string());
-            source = cause.source();
+    /// The text with each secret replaced, without regard to ASCII case.
+    fn redacted(text: &str, secrets: &[&str]) -> String {
+        let mut text = text.to_owned();
+        for secret in secrets {
+            let secret = secret.trim_end_matches('.').to_ascii_lowercase();
+            if secret.is_empty() {
+                continue;
+            }
+            // ASCII lowercase keeps the byte offsets of `text`.
+            let lowercase = text.to_ascii_lowercase();
+            let mut result = String::with_capacity(text.len());
+            let mut end = 0;
+            for (start, _) in lowercase.match_indices(secret.as_str()) {
+                result.push_str(&text[end..start]);
+                result.push_str("<redacted>");
+                end = start + secret.len();
+            }
+            result.push_str(&text[end..]);
+            text = result;
         }
-        text.replace(host, "<host>")
+        text
     }
 
-    fn version_name(version: Option<ProtocolVersion>) -> String {
-        match version {
-            Some(ProtocolVersion::TLSv1_3) => "TLSv1.3".to_owned(),
-            Some(ProtocolVersion::TLSv1_2) => "TLSv1.2".to_owned(),
-            Some(other) => format!("{other:?}"),
-            None => "none".to_owned(),
+    #[test]
+    fn location_of_host_names() {
+        for (host, expected) in [
+            ("abc123.us-east-1.aws.clickhouse.cloud", "aws/us-east-1"),
+            (
+                "abc123.europe-west4.gcp.clickhouse.cloud",
+                "gcp/europe-west4",
+            ),
+            ("abc123.eastus2.azure.clickhouse.cloud", "azure/eastus2"),
+            ("ABC123.US-EAST-1.AWS.ClickHouse.Cloud.", "aws/us-east-1"),
+            ("abc123.us-east-1.vpce.aws.clickhouse.cloud", "unknown"),
+            ("abc123..aws.clickhouse.cloud", "unknown"),
+            ("abc123.clickhouse.cloud", "unknown"),
+            (
+                "abc123.us-east-1.aws.clickhouse.cloud.example.com",
+                "unknown",
+            ),
+            ("localhost", "unknown"),
+        ] {
+            assert_eq!(cloud_location(host), expected, "{host}");
         }
     }
 
-    #[tokio::test]
-    async fn cloud_tls13_key_exchange_group() {
-        if std::env::var("CLICKHOUSE_TEST_ENVIRONMENT").as_deref() != Ok("cloud") {
-            eprintln!("Skipping test as it is not Cloud only");
-            return;
+    #[test]
+    fn redaction_ignores_case() {
+        let text =
+            r#"not valid for name "abc123.us-east-1.aws.clickhouse.cloud"; Secret1, SECRET1"#;
+        assert_eq!(
+            redacted(
+                text,
+                &["ABC123.us-east-1.AWS.clickhouse.cloud.", "secret1", ""]
+            ),
+            r#"not valid for name "<redacted>"; <redacted>, <redacted>"#,
+        );
+    }
+
+    /// A Cloud test of the TLS handshake of the rustls connector. It runs only
+    /// with `CLICKHOUSE_TEST_ENVIRONMENT=cloud`.
+    ///
+    /// The test sends a query through the TLS connector of `default()` and
+    /// records the TLS version and the key exchange group of each connection.
+    /// It requires TLS 1.3. It accepts the hybrid post-quantum group
+    /// `X25519MLKEM768` and a classical group such as `X25519`, because the
+    /// server selects the group. With `CH_EXPECT_HYBRID_KEX=1`, it requires
+    /// `X25519MLKEM768` if the crypto provider of the build can do it (`ring`
+    /// cannot).
+    ///
+    /// There is no such test for `native-tls`: `hyper-tls` does not give the
+    /// negotiated group. The `test-cloud` CI job uses `rustls-tls`.
+    #[cfg(not(feature = "native-tls"))]
+    #[cfg(any(feature = "rustls-tls-aws-lc", feature = "rustls-tls-ring"))]
+    mod handshake {
+        use super::{cloud_location, redacted};
+        use crate::{
+            http_client::{POOL_IDLE_TIMEOUT, default_http_connector, default_rustls_connector},
+            request_body::RequestBody,
+        };
+        use hyper::Uri;
+        use hyper_rustls::{HttpsConnector, MaybeHttpsStream};
+        use hyper_util::{
+            client::legacy::{Client as HyperClient, connect::HttpConnector},
+            rt::TokioExecutor,
+        };
+        use rustls::{NamedGroup, ProtocolVersion, crypto::SupportedKxGroup};
+        use std::{
+            env::VarError,
+            error::Error as StdError,
+            future::Future,
+            pin::Pin,
+            sync::{Arc, Mutex},
+            task::{Context, Poll},
+        };
+        use tower_service::Service;
+
+        type Handshake = (Option<ProtocolVersion>, Option<NamedGroup>);
+
+        /// Wraps the connector and records the TLS parameters of each connection.
+        #[derive(Clone)]
+        struct RecordHandshakes {
+            inner: HttpsConnector<HttpConnector>,
+            handshakes: Arc<Mutex<Vec<Handshake>>>,
         }
-        let env = |name: &str| {
-            std::env::var(name).unwrap_or_else(|_| panic!("{name} environment variable is not set"))
-        };
-        let host = env("CLICKHOUSE_CLOUD_HOST");
-        let password = env("CLICKHOUSE_CLOUD_PASSWORD");
-        let strict = std::env::var("CH_EXPECT_HYBRID_KEX").as_deref() == Ok("1");
 
-        let (provider, provider_name) = client_provider();
-        let hybrid = provider
-            .kx_groups
-            .iter()
-            .any(|group| group.name() == NamedGroup::X25519MLKEM768);
-        let hybrid_support = if hybrid {
-            "yes".to_owned()
-        } else {
-            format!("no:{provider_name}-provider-without-X25519MLKEM768")
-        };
+        impl Service<Uri> for RecordHandshakes {
+            type Response = <HttpsConnector<HttpConnector> as Service<Uri>>::Response;
+            type Error = <HttpsConnector<HttpConnector> as Service<Uri>>::Error;
+            type Future = Pin<Box<dyn Future<Output = Result<Self::Response, Self::Error>> + Send>>;
 
-        // The same connector as in `default()`.
-        let mut connector = HttpConnector::new();
-        connector.set_keepalive(Some(TCP_KEEPALIVE));
-        connector.enforce_http(false);
-        let handshakes = Arc::new(Mutex::new(Vec::new()));
-        let connector = RecordHandshakes {
-            inner: prepare_hyper_rustls_connector(connector, provider),
-            handshakes: Arc::clone(&handshakes),
-        };
-        let http_client = HyperClient::builder(TokioExecutor::new())
-            .pool_idle_timeout(POOL_IDLE_TIMEOUT)
-            .build::<_, RequestBody>(connector);
+            fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+                self.inner.poll_ready(cx)
+            }
 
-        let client = crate::Client::with_http_client(http_client)
-            .with_url(format!("https://{host}:8443"))
-            .with_user("default")
-            .with_password(password);
-        let value = client
-            .query("SELECT 1")
-            .fetch_one::<u8>()
-            .await
-            .unwrap_or_else(|err| panic!("the query failed: {}", redacted(&err, &host)));
-        assert_eq!(value, 1);
+            fn call(&mut self, uri: Uri) -> Self::Future {
+                let connecting = self.inner.call(uri);
+                let handshakes = Arc::clone(&self.handshakes);
+                Box::pin(async move {
+                    let stream = connecting.await?;
+                    let handshake = match &stream {
+                        MaybeHttpsStream::Https(tls) => {
+                            let (_, conn) = tls.inner().get_ref();
+                            let group = conn.negotiated_key_exchange_group().map(|g| g.name());
+                            (conn.protocol_version(), group)
+                        }
+                        MaybeHttpsStream::Http(_) => (None, None),
+                    };
+                    handshakes.lock().unwrap().push(handshake);
+                    Ok(stream)
+                })
+            }
+        }
 
-        let handshakes = handshakes.lock().unwrap().clone();
-        assert!(!handshakes.is_empty(), "the query used no new connection");
+        /// The name and the key exchange groups of the crypto provider of the build.
+        #[cfg(feature = "rustls-tls-aws-lc")]
+        fn backend() -> (&'static str, &'static [&'static dyn SupportedKxGroup]) {
+            ("aws-lc-rs", rustls::crypto::aws_lc_rs::ALL_KX_GROUPS)
+        }
 
-        let cloud = cloud_location(&host);
-        for (version, group) in handshakes {
-            let tls = version_name(version);
-            let group_name = group.map_or_else(|| "unknown".to_owned(), |g| format!("{g:?}"));
-            println!(
-                "PQ-TLS protocol=https tls={tls} group={group_name} \
-                 hybrid_support={hybrid_support} stack=rustls 0.23 {provider_name} \
-                 cloud={cloud} strict={}",
-                u8::from(strict),
-            );
+        #[allow(deprecated)]
+        #[cfg(not(feature = "rustls-tls-aws-lc"))]
+        fn backend() -> (&'static str, &'static [&'static dyn SupportedKxGroup]) {
+            ("ring", rustls::crypto::ring::ALL_KX_GROUPS)
+        }
 
-            assert_eq!(
-                version,
-                Some(ProtocolVersion::TLSv1_3),
-                "TLS 1.3 is required, the handshake used {tls}"
-            );
-            if strict && hybrid {
-                assert_eq!(
-                    group,
-                    Some(NamedGroup::X25519MLKEM768),
-                    "CH_EXPECT_HYBRID_KEX=1: the handshake used {group_name}, not X25519MLKEM768"
+        fn error_chain(err: &(dyn StdError + 'static)) -> String {
+            let mut text = err.to_string();
+            let mut source = err.source();
+            while let Some(cause) = source {
+                text.push_str(": ");
+                text.push_str(&cause.to_string());
+                source = cause.source();
+            }
+            text
+        }
+
+        fn version_name(version: Option<ProtocolVersion>) -> String {
+            match version {
+                Some(ProtocolVersion::TLSv1_3) => "TLSv1.3".to_owned(),
+                Some(ProtocolVersion::TLSv1_2) => "TLSv1.2".to_owned(),
+                Some(other) => format!("{other:?}"),
+                None => "none".to_owned(),
+            }
+        }
+
+        #[tokio::test]
+        async fn cloud_tls13_key_exchange_group() {
+            if std::env::var("CLICKHOUSE_TEST_ENVIRONMENT").as_deref() != Ok("cloud") {
+                eprintln!("Skipping test as it is not Cloud only");
+                return;
+            }
+            let env = |name: &str| {
+                std::env::var(name)
+                    .unwrap_or_else(|_| panic!("{name} environment variable is not set"))
+            };
+            let host = env("CLICKHOUSE_CLOUD_HOST");
+            let password = env("CLICKHOUSE_CLOUD_PASSWORD");
+            let strict = match std::env::var("CH_EXPECT_HYBRID_KEX").as_deref() {
+                Ok("1") => true,
+                Ok("") | Err(VarError::NotPresent) => false,
+                Ok(_) | Err(_) => panic!("CH_EXPECT_HYBRID_KEX must be empty or 1"),
+            };
+
+            let (provider_name, backend_groups) = backend();
+            let hybrid = backend_groups
+                .iter()
+                .any(|group| group.name() == NamedGroup::X25519MLKEM768);
+            let hybrid_support = if hybrid {
+                "yes".to_owned()
+            } else {
+                format!("no:{provider_name}-provider-without-X25519MLKEM768")
+            };
+
+            let handshakes = Arc::new(Mutex::new(Vec::new()));
+            let connector = RecordHandshakes {
+                inner: default_rustls_connector(default_http_connector()),
+                handshakes: Arc::clone(&handshakes),
+            };
+            let http_client = HyperClient::builder(TokioExecutor::new())
+                .pool_idle_timeout(POOL_IDLE_TIMEOUT)
+                .build::<_, RequestBody>(connector);
+            let client = crate::Client::with_http_client(http_client)
+                .with_url(format!("https://{host}:8443"))
+                .with_user("default")
+                .with_password(password.as_str());
+            let result = client.query("SELECT 1").fetch_one::<u8>().await;
+
+            // Log the handshakes before the query result: a query can fail
+            // after a complete handshake.
+            let handshakes = handshakes.lock().unwrap().clone();
+            let cloud = cloud_location(&host);
+            for (version, group) in &handshakes {
+                let group = group.map_or_else(|| "unknown".to_owned(), |g| format!("{g:?}"));
+                println!(
+                    "PQ-TLS protocol=https tls={} group={group} \
+                     hybrid_support={hybrid_support} stack=rustls 0.23 {provider_name} \
+                     cloud={cloud} strict={}",
+                    version_name(*version),
+                    u8::from(strict),
                 );
-            } else if strict {
-                println!("PQ-TLS strict check skipped: hybrid_support={hybrid_support}");
+            }
+
+            match result {
+                Ok(value) => assert_eq!(value, 1),
+                Err(err) => panic!(
+                    "the query failed: {}",
+                    redacted(&error_chain(&err), &[&host, &password])
+                ),
+            }
+            assert!(!handshakes.is_empty(), "the query used no new connection");
+
+            for (version, group) in handshakes {
+                assert_eq!(
+                    version,
+                    Some(ProtocolVersion::TLSv1_3),
+                    "TLS 1.3 is required, the handshake used {}",
+                    version_name(version),
+                );
+                let group = group.expect("the TLS 1.3 handshake gave no key exchange group");
+                if strict && hybrid {
+                    assert_eq!(
+                        group,
+                        NamedGroup::X25519MLKEM768,
+                        "CH_EXPECT_HYBRID_KEX=1: the handshake used {group:?}, not X25519MLKEM768",
+                    );
+                }
+            }
+            if strict && !hybrid {
+                eprintln!("Skipping the strict check: hybrid_support={hybrid_support}");
             }
         }
     }
