@@ -141,27 +141,29 @@ mod tests {
         }
     }
 
-    /// The text with each secret replaced, without regard to ASCII case.
-    fn redacted(text: &str, secrets: &[&str]) -> String {
-        let mut text = text.to_owned();
-        for secret in secrets {
-            let secret = secret.trim_end_matches('.').to_ascii_lowercase();
-            if secret.is_empty() {
-                continue;
-            }
+    /// The text with the host name (without regard to ASCII case and to a
+    /// final dot) and the password replaced.
+    fn redacted(text: &str, host: &str, password: &str) -> String {
+        let host = host.trim_end_matches('.').to_ascii_lowercase();
+        let mut result = String::with_capacity(text.len());
+        if host.is_empty() {
+            result.push_str(text);
+        } else {
             // ASCII lowercase keeps the byte offsets of `text`.
             let lowercase = text.to_ascii_lowercase();
-            let mut result = String::with_capacity(text.len());
             let mut end = 0;
-            for (start, _) in lowercase.match_indices(secret.as_str()) {
+            for (start, _) in lowercase.match_indices(host.as_str()) {
                 result.push_str(&text[end..start]);
-                result.push_str("<redacted>");
-                end = start + secret.len();
+                result.push_str("<host>");
+                end = start + host.len();
             }
             result.push_str(&text[end..]);
-            text = result;
         }
-        text
+        if password.is_empty() {
+            result
+        } else {
+            result.replace(password, "<password>")
+        }
     }
 
     #[test]
@@ -188,16 +190,14 @@ mod tests {
     }
 
     #[test]
-    fn redaction_ignores_case() {
-        let text =
-            r#"not valid for name "abc123.us-east-1.aws.clickhouse.cloud"; Secret1, SECRET1"#;
+    fn redaction() {
+        let text = r#"name "abc123.us-east-1.aws.clickhouse.cloud"; Secret1., SECRET1."#;
         assert_eq!(
-            redacted(
-                text,
-                &["ABC123.us-east-1.AWS.clickhouse.cloud.", "secret1", ""]
-            ),
-            r#"not valid for name "<redacted>"; <redacted>, <redacted>"#,
+            redacted(text, "ABC123.us-east-1.AWS.clickhouse.cloud.", "Secret1."),
+            r#"name "<host>"; <password>, SECRET1."#,
         );
+        assert_eq!(redacted("...", "", "..."), "<password>");
+        assert_eq!(redacted("abc", "", ""), "abc");
     }
 
     /// A Cloud test of the TLS handshake of the rustls connector. It runs only
@@ -237,10 +237,14 @@ mod tests {
             pin::Pin,
             sync::{Arc, Mutex},
             task::{Context, Poll},
+            time::Duration,
         };
         use tower_service::Service;
 
         type Handshake = (Option<ProtocolVersion>, Option<NamedGroup>);
+
+        /// A Cloud service can need some time to wake up.
+        const QUERY_TIMEOUT: Duration = Duration::from_secs(120);
 
         /// Wraps the connector and records the TLS parameters of each connection.
         #[derive(Clone)]
@@ -311,9 +315,16 @@ mod tests {
 
         #[tokio::test]
         async fn cloud_tls13_key_exchange_group() {
-            if std::env::var("CLICKHOUSE_TEST_ENVIRONMENT").as_deref() != Ok("cloud") {
-                eprintln!("Skipping test as it is not Cloud only");
-                return;
+            match std::env::var("CLICKHOUSE_TEST_ENVIRONMENT").as_deref() {
+                Ok("cloud") => {}
+                Ok("local") | Err(VarError::NotPresent) => {
+                    eprintln!("Skipping test as it is not Cloud only");
+                    return;
+                }
+                Ok(env) => panic!("Unknown CLICKHOUSE_TEST_ENVIRONMENT: {env}"),
+                Err(VarError::NotUnicode(_)) => {
+                    panic!("CLICKHOUSE_TEST_ENVIRONMENT must be a valid UTF-8 string")
+                }
             }
             let env = |name: &str| {
                 std::env::var(name)
@@ -349,7 +360,9 @@ mod tests {
                 .with_url(format!("https://{host}:8443"))
                 .with_user("default")
                 .with_password(password.as_str());
-            let result = client.query("SELECT 1").fetch_one::<u8>().await;
+            let result =
+                tokio::time::timeout(QUERY_TIMEOUT, client.query("SELECT 1").fetch_one::<u8>())
+                    .await;
 
             // Log the handshakes before the query result: a query can fail
             // after a complete handshake.
@@ -366,6 +379,9 @@ mod tests {
                 );
             }
 
+            let Ok(result) = result else {
+                panic!("no response to SELECT 1 in {QUERY_TIMEOUT:?}");
+            };
             match result {
                 Ok(value) => assert_eq!(value, 1),
                 // The server sent the response over the TLS connection, so the
@@ -380,7 +396,7 @@ mod tests {
                 }
                 Err(err) => panic!(
                     "the query failed: {}",
-                    redacted(&error_chain(&err), &[&host, &password])
+                    redacted(&error_chain(&err), &host, &password)
                 ),
             }
             assert!(!handshakes.is_empty(), "the query used no new connection");
