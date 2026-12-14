@@ -205,7 +205,9 @@ mod tests {
     ///
     /// The test sends a query through the TLS connector of `default()` and
     /// records the TLS version and the key exchange group of each connection.
-    /// It requires TLS 1.3. It accepts the hybrid post-quantum group
+    /// An error response of the server to the query (for example, an
+    /// authentication error) does not fail the test: the server sends it after
+    /// a complete handshake. It requires TLS 1.3. It accepts the hybrid post-quantum group
     /// `X25519MLKEM768` and a classical group such as `X25519`, because the
     /// server selects the group. With `CH_EXPECT_HYBRID_KEX=1`, it requires
     /// `X25519MLKEM768` if the crypto provider of the build can do it (`ring`
@@ -366,6 +368,16 @@ mod tests {
 
             match result {
                 Ok(value) => assert_eq!(value, 1),
+                // The server sent the response over the TLS connection, so the
+                // handshake is complete. This test does not check the credentials.
+                Err(crate::error::Error::BadResponse(response)) => {
+                    let code = response
+                        .split_once("Code: ")
+                        .and_then(|(_, rest)| rest.split(|c: char| !c.is_ascii_digit()).next())
+                        .filter(|code| !code.is_empty())
+                        .unwrap_or("unknown");
+                    eprintln!("The server answered SELECT 1 with error code {code}");
+                }
                 Err(err) => panic!(
                     "the query failed: {}",
                     redacted(&error_chain(&err), &[&host, &password])
