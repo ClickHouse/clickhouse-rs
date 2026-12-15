@@ -148,21 +148,35 @@ jobs:
           CLICKHOUSE_CLOUD_PASSWORD: ${{ secrets.INTEGRATIONS_TEAM_TESTS_CLOUD_PASSWORD_SMT }}
           CLICKHOUSE_CLOUD_JWT_ACCESS_TOKEN: ${{ secrets.INTEGRATIONS_TEAM_TESTS_CLOUD_JWT_DESERT_VM_43 }}
         run: |
+          cargo llvm-cov test cloud_ --no-report --features rustls-tls -- --nocapture --skip handshake::
+          cargo llvm-cov test https_errors --no-report -- --nocapture
+
+      # The TLS handshake with the Cloud service must use a hybrid post-quantum key exchange
+      # group. This step is red while the service selects a classical group.
+      - name: TLS handshake
+        if: ${{ !cancelled() }}
+        env:
+          CLICKHOUSE_TEST_ENVIRONMENT: cloud
+          CLICKHOUSE_CLOUD_HOST: ${{ secrets.INTEGRATIONS_TEAM_TESTS_CLOUD_HOST_SMT }}
+          CLICKHOUSE_CLOUD_PASSWORD: ${{ secrets.INTEGRATIONS_TEAM_TESTS_CLOUD_PASSWORD_SMT }}
+        run: |
           set -o pipefail
-          cargo llvm-cov test cloud_ --no-report --features rustls-tls -- --nocapture 2>&1 | tee "$RUNNER_TEMP/cloud-tests.log"
-          # The TLS handshake test (http_client::tests::handshake) prints a PQ-TLS line for each
-          # handshake. No line: the test did not run (renamed, ignored, not built). Each line must
-          # show TLS 1.3 and a hybrid post-quantum (ML-KEM) group.
-          lines=$(grep -o 'PQ-TLS protocol=.*' "$RUNNER_TEMP/cloud-tests.log" || true)
+          cargo llvm-cov test --lib handshake:: --no-report --features rustls-tls -- --nocapture 2>&1 | tee "$RUNNER_TEMP/handshake.log"
+          # The tests of http_client::tests::handshake print a PQ-TLS line for each handshake with
+          # the service. No line: the test did not run. Each line must show TLS 1.3 and a hybrid
+          # post-quantum (ML-KEM) group.
+          lines=$(grep -o 'PQ-TLS protocol=.*' "$RUNNER_TEMP/handshake.log" || true)
           if [ -z "$lines" ]; then
             echo "::error::No PQ-TLS line: the TLS handshake test did not run"
             exit 1
           fi
-          if printf '%s\n' "$lines" | grep -v ' tls=TLSv1\.3 group=[A-Za-z0-9]*MLKEM[0-9]* '; then
+          if printf '%s\n' "$lines" | grep -vE ' tls=TLSv1\.3 group=(X25519|secp256r1|secp384r1)MLKEM[0-9]+ '; then
             echo "::error::A TLS handshake did not use TLS 1.3 with a hybrid post-quantum group"
             exit 1
           fi
-          cargo llvm-cov test https_errors --no-report -- --nocapture
+          # The tests that need no server, with ring (no hybrid support).
+          env -u CLICKHOUSE_TEST_ENVIRONMENT cargo llvm-cov test --lib handshake:: --no-report \
+            --features rustls-tls-ring,rustls-tls-webpki-roots
 
       - run: cargo llvm-cov report --codecov --output-path codecov.json
       - uses: codecov/codecov-action@v5

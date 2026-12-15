@@ -377,37 +377,37 @@ mod tests {
         }
     }
 
-    /// A Cloud test of the TLS handshake of the rustls connector. It runs only
-    /// with `CLICKHOUSE_TEST_ENVIRONMENT=cloud`.
+    /// Tests of the TLS handshake of the rustls connector. The `test-cloud` CI
+    /// job runs the tests of this module (filter `handshake::`), also with
+    /// `ring`.
     ///
-    /// The test sends a query through the TLS connector of `default()` and
-    /// records the TLS version, the key exchange group and the kind of
-    /// handshake of each connection. The query must use exactly one connection.
-    /// An error response of the server to the query (for example, an
-    /// authentication error) does not fail the test: the server sends it after
-    /// a complete handshake.
+    /// `cloud_tls13_key_exchange_group` runs only with
+    /// `CLICKHOUSE_TEST_ENVIRONMENT=cloud`. It sends a query through the TLS
+    /// connector of `default()` and records the TLS version, the key exchange
+    /// group and the kind of handshake of each connection. The query must use
+    /// exactly one connection. An error response of the server to the query
+    /// (for example, an authentication error) does not fail the test: the
+    /// server sends it after a complete handshake. The test requires TLS 1.3
+    /// and, with a crypto provider that offers a hybrid post-quantum group by
+    /// default (aws-lc-rs), a hybrid group of the default offer, such as
+    /// `X25519MLKEM768`: a Cloud endpoint that selects a classical group fails
+    /// the test (`strict=1` in its log line). With a provider without hybrid
+    /// support (`ring`, `strict=0`), the handshake must use a classical group
+    /// that a server can select from the default offer: a group of a key
+    /// share, or, after a `HelloRetryRequest`, a supported group.
     ///
-    /// It requires TLS 1.3 and, with a crypto provider that has hybrid
-    /// post-quantum key exchange by default (aws-lc-rs), a hybrid group of the
-    /// default offer, such as `X25519MLKEM768`: a Cloud endpoint that selects a
-    /// classical group fails the test. A fixed table (`backend()`) gives the
-    /// expected support of each provider, and the test fails when the default
-    /// offer of the provider does not agree with it. With a provider without
-    /// hybrid support (`ring`), the handshake must use a classical group that a
-    /// server can select from the default offer: a group of a key share, or,
-    /// after a `HelloRetryRequest`, a supported group.
+    /// The group of one handshake cannot show the offer of the client, so
+    /// `client_hello_of_client_default` (no server) checks the fixed table of
+    /// `backend()` against the default offer of the provider, and compares the
+    /// TLS versions, the supported groups and the key share groups of the first
+    /// `ClientHello` of `Client::default()` (sent to a local listener) with the
+    /// ones of a rustls client with the default settings of the provider. It
+    /// requires `X25519` (the classical fallback) in the offer, and a key share
+    /// for `X25519MLKEM768` when the provider has hybrid support. The client of
+    /// the Cloud test must send the same `ClientHello` as `Client::default()`,
+    /// random values aside.
     ///
-    /// The group of one handshake cannot show the offer of the client, so the
-    /// test also compares the TLS versions, the supported groups and the key
-    /// share groups of the first `ClientHello` of `Client::default()` (sent to
-    /// a local listener) with the ones of a rustls client with the default
-    /// settings of the same crypto provider. It requires `X25519` (the
-    /// classical fallback) in the offer, and a key share for `X25519MLKEM768`
-    /// when the provider has hybrid support. The client of the Cloud
-    /// query must send the same `ClientHello` as `Client::default()`, random
-    /// values aside.
-    ///
-    /// There is no such test for `native-tls`: `hyper-tls` does not give the
+    /// There are no such tests for `native-tls`: `hyper-tls` does not give the
     /// negotiated group. The `test-cloud` CI job uses `rustls-tls`.
     #[cfg(not(feature = "native-tls"))]
     #[cfg(any(feature = "rustls-tls-aws-lc", feature = "rustls-tls-ring"))]
@@ -493,8 +493,10 @@ mod tests {
         }
 
         /// The crypto provider that `default_connector()` selects: its name,
-        /// whether it offers `X25519MLKEM768` by default (a fixed table, which
-        /// the test checks), and the provider with its default settings.
+        /// whether it offers a hybrid post-quantum group such as
+        /// `X25519MLKEM768` by default (a fixed table, which
+        /// `client_hello_of_client_default` checks), and the provider with its
+        /// default settings.
         #[cfg(feature = "rustls-tls-aws-lc")]
         fn backend() -> (&'static str, bool, CryptoProvider) {
             (
@@ -734,10 +736,90 @@ mod tests {
             hello
         }
 
-        // The name starts with `cloud_`, so that the `test-cloud` CI job, the
-        // only job that builds the tests with rustls, runs it. It needs no Cloud.
+        /// The offer of a rustls client with the default settings of the provider.
+        fn default_offer(provider: CryptoProvider) -> Offer {
+            let offer = default_config(provider)
+                .and_then(|config| first_flight(config, "localhost"))
+                .and_then(|records| client_hello(&records))
+                .and_then(|hello| offer(&hello))
+                .expect("cannot read the ClientHello of a default rustls client");
+            assert!(
+                !offer.key_shares.is_empty()
+                    && offer
+                        .key_shares
+                        .iter()
+                        .all(|group| offer.groups.contains(group)),
+                "a default rustls client offers {offer:?}"
+            );
+            offer
+        }
+
+        /// The part of the Cloud test that needs no server: the table of
+        /// `backend()`, and the `ClientHello` of `Client::default()` and of the
+        /// client of the Cloud test, sent to a local listener.
+        #[tokio::test]
+        async fn client_hello_of_client_default() {
+            let (provider_name, hybrid, provider) = backend();
+            let default_offer = default_offer(provider);
+            let offers_hybrid = default_offer
+                .groups
+                .iter()
+                .any(|group| HYBRID_GROUPS.contains(group));
+            assert_eq!(
+                offers_hybrid, hybrid,
+                "a default rustls client of the {provider_name} provider offers {:?}: \
+                 update the table of backend() in this test",
+                default_offer.groups,
+            );
+            // The `rustls-tls` feature selects aws-lc-rs, which has X25519MLKEM768.
+            assert!(
+                hybrid || !cfg!(feature = "rustls-tls"),
+                "the rustls-tls feature selects the {provider_name} provider, \
+                 which has no X25519MLKEM768"
+            );
+
+            let client_hello = local_client_hello(crate::Client::default())
+                .await
+                .expect("Client::default() sent no ClientHello to a local listener");
+            let client_offer =
+                offer(&client_hello).expect("cannot read the ClientHello of Client::default()");
+            assert_eq!(
+                client_offer, default_offer,
+                "Client::default() offers other TLS versions or key exchange groups than a \
+                 default rustls client of the {provider_name} provider"
+            );
+            // The groups that a server selects: the classical fallback, and the
+            // hybrid group where the provider has it by default.
+            assert!(
+                client_offer.groups.contains(&NamedGroup::X25519),
+                "Client::default() does not offer X25519"
+            );
+            assert!(
+                !hybrid
+                    || client_offer.groups.contains(&NamedGroup::X25519MLKEM768)
+                        && client_offer
+                            .key_shares
+                            .contains(&NamedGroup::X25519MLKEM768),
+                "Client::default() sends no key share for X25519MLKEM768, which the \
+                 {provider_name} provider has"
+            );
+
+            // The Cloud test uses the client of `recording_client()`, so it must
+            // send the same `ClientHello` as `Client::default()`.
+            let attempts = Arc::new(AtomicUsize::new(0));
+            let handshakes = Arc::new(Mutex::new(Vec::new()));
+            let recording_hello = local_client_hello(recording_client(&attempts, &handshakes))
+                .await
+                .expect("the client of this test sent no ClientHello to a local listener");
+            let shape_of_default = shape(&client_hello);
+            assert!(
+                shape_of_default.is_some() && shape_of_default == shape(&recording_hello),
+                "the client of the Cloud test sends another ClientHello than Client::default()"
+            );
+        }
+
         #[test]
-        fn cloud_client_hello_over_records() {
+        fn client_hello_over_records() {
             let config = || default_config(backend().2).unwrap();
             let records = first_flight(config(), "localhost").unwrap();
             let hello = client_hello(&records).unwrap();
@@ -815,16 +897,7 @@ mod tests {
             } else {
                 format!("no:{provider_name}-provider-without-X25519MLKEM768")
             };
-            let default_offer = default_config(provider)
-                .and_then(|config| first_flight(config, "localhost"))
-                .and_then(|records| client_hello(&records))
-                .and_then(|hello| offer(&hello));
-            let client_hello = local_client_hello(crate::Client::default()).await;
-            let recording_hello = {
-                let attempts = Arc::new(AtomicUsize::new(0));
-                let handshakes = Arc::new(Mutex::new(Vec::new()));
-                local_client_hello(recording_client(&attempts, &handshakes)).await
-            };
+            let default_offer = default_offer(provider);
 
             let attempts = Arc::new(AtomicUsize::new(0));
             let handshakes = Arc::new(Mutex::new(Vec::new()));
@@ -879,26 +952,6 @@ mod tests {
                 handshakes.len()
             );
 
-            let default_offer =
-                default_offer.expect("cannot read the ClientHello of a default rustls client");
-            assert!(
-                !default_offer.key_shares.is_empty()
-                    && default_offer
-                        .key_shares
-                        .iter()
-                        .all(|group| default_offer.groups.contains(group)),
-                "a default rustls client offers {default_offer:?}"
-            );
-            let offers_hybrid = default_offer
-                .groups
-                .iter()
-                .any(|group| HYBRID_GROUPS.contains(group));
-            assert_eq!(
-                offers_hybrid, hybrid,
-                "a default rustls client of the {provider_name} provider offers {:?}: \
-                 update the table of backend() in this test",
-                default_offer.groups,
-            );
             for (version, group, kind) in handshakes {
                 assert_eq!(
                     version,
@@ -911,8 +964,8 @@ mod tests {
                     assert!(
                         HYBRID_GROUPS.contains(&group) && default_offer.groups.contains(&group),
                         "the handshake used {group:?}, not a hybrid post-quantum group \
-                         (cloud={cloud}): the Cloud endpoint is classical, or the client \
-                         stopped the hybrid key exchange"
+                         (cloud={cloud}); the test client_hello_of_client_default checks \
+                         what the client offers"
                     );
                     continue;
                 }
@@ -937,47 +990,6 @@ mod tests {
                     default_offer.groups,
                 );
             }
-
-            // The `rustls-tls` feature selects aws-lc-rs, which has X25519MLKEM768.
-            assert!(
-                hybrid || !cfg!(feature = "rustls-tls"),
-                "the rustls-tls feature selects the {provider_name} provider, \
-                 which has no X25519MLKEM768"
-            );
-
-            let client_hello =
-                client_hello.expect("Client::default() sent no ClientHello to a local listener");
-            let client_offer =
-                offer(&client_hello).expect("cannot read the ClientHello of Client::default()");
-            assert_eq!(
-                client_offer, default_offer,
-                "Client::default() offers other TLS versions or key exchange groups than a \
-                 default rustls client of the {provider_name} provider"
-            );
-            // The groups that a server selects: the classical fallback, and the
-            // hybrid group where the provider has it by default.
-            assert!(
-                client_offer.groups.contains(&NamedGroup::X25519),
-                "Client::default() does not offer X25519"
-            );
-            assert!(
-                !hybrid
-                    || client_offer.groups.contains(&NamedGroup::X25519MLKEM768)
-                        && client_offer
-                            .key_shares
-                            .contains(&NamedGroup::X25519MLKEM768),
-                "Client::default() sends no key share for X25519MLKEM768, which the \
-                 {provider_name} provider has"
-            );
-            // The Cloud query above used the client of this test, so it must
-            // send the same `ClientHello` as `Client::default()`.
-            let recording_hello = recording_hello
-                .expect("the client of this test sent no ClientHello to a local listener");
-            let shape_of_default = shape(&client_hello);
-            assert!(
-                shape_of_default.is_some() && shape_of_default == shape(&recording_hello),
-                "the client of this test sends another ClientHello than Client::default()"
-            );
         }
     }
 }
