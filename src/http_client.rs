@@ -136,6 +136,9 @@ mod sealed {
 
 #[cfg(test)]
 mod tests {
+    use crate::error::Error;
+    use std::error::Error as StdError;
+
     /// `<provider>/<region>` of a host name `<id>.<region>.<provider>.clickhouse.cloud`,
     /// else `unknown`.
     fn cloud_location(host: &str) -> String {
@@ -200,6 +203,38 @@ mod tests {
         result
     }
 
+    fn error_chain(err: &(dyn StdError + 'static)) -> String {
+        let mut text = err.to_string();
+        let mut source = err.source();
+        while let Some(cause) = source {
+            text.push_str(": ");
+            text.push_str(&cause.to_string());
+            source = cause.source();
+        }
+        text
+    }
+
+    /// What a failure message shows of an error of a query. The text of an
+    /// error of the connection or of the URL (`hyper`, `rustls`, I/O, `url`)
+    /// is shown with `redacted()`. The text of the other errors can come from
+    /// the server (an exception, a header, a type name, data), so only their
+    /// kind is shown.
+    fn error_text(err: &Error, host: &str, password: &str) -> String {
+        match err {
+            Error::Network(_) | Error::TimedOut | Error::InvalidParams(_) => {
+                redacted(&error_chain(err), host, password)
+            }
+            _ => {
+                let debug = format!("{err:?}");
+                let kind = debug
+                    .split(|c: char| !c.is_ascii_alphanumeric())
+                    .next()
+                    .unwrap_or_default();
+                format!("a `{kind}` error (its text is not shown)")
+            }
+        }
+    }
+
     #[test]
     fn location_of_host_names() {
         for (host, expected) in [
@@ -250,6 +285,48 @@ mod tests {
         );
     }
 
+    #[test]
+    fn text_of_query_errors() {
+        let host = "abc123.us-east-1.aws.clickhouse.cloud";
+        let network = Error::Network(Box::new(std::io::Error::other(
+            r#"invalid peer certificate: certificate not valid for name "abc123.us-east-1.aws.clickhouse.cloud"; certificate is only valid for DnsName("*.example.net")"#,
+        )));
+        assert_eq!(
+            error_text(&network, host, "Secret1"),
+            r#"network error: invalid peer certificate: certificate not valid for name "<host>"; certificate is only valid for DnsName("<name>"): invalid peer certificate: certificate not valid for name "<host>"; certificate is only valid for DnsName("<name>")"#,
+        );
+        assert_eq!(
+            error_text(&Error::TimedOut, host, "Secret1"),
+            "timeout expired"
+        );
+
+        // Text that the server sent: an exception, a header, a type name, row data.
+        for (err, kind) in [
+            (
+                Error::BadResponse(
+                    "Code: 516. DB::Exception: alice: Authentication failed".to_owned(),
+                ),
+                "BadResponse",
+            ),
+            (
+                Error::Other("the server sent the result in the `alice` format".into()),
+                "Other",
+            ),
+            (
+                Error::SchemaMismatch("column alice: type String".to_owned()),
+                "SchemaMismatch",
+            ),
+            (Error::Custom("invalid value: alice".to_owned()), "Custom"),
+            (
+                Error::DataFormat(Box::new(std::io::Error::other("alice"))),
+                "DataFormat",
+            ),
+        ] {
+            let text = error_text(&err, host, "Secret1");
+            assert_eq!(text, format!("a `{kind}` error (its text is not shown)"));
+        }
+    }
+
     /// A Cloud test of the TLS handshake of the rustls connector. It runs only
     /// with `CLICKHOUSE_TEST_ENVIRONMENT=cloud`.
     ///
@@ -280,7 +357,7 @@ mod tests {
     #[cfg(not(feature = "native-tls"))]
     #[cfg(any(feature = "rustls-tls-aws-lc", feature = "rustls-tls-ring"))]
     mod handshake {
-        use super::{cloud_location, redacted};
+        use super::{cloud_location, error_text};
         use crate::http_client::{build_http_client, default_connector};
         use hyper::Uri;
         use hyper_rustls::{HttpsConnector, MaybeHttpsStream};
@@ -293,7 +370,6 @@ mod tests {
         };
         use std::{
             env::VarError,
-            error::Error as StdError,
             future::Future,
             pin::Pin,
             sync::{
@@ -514,17 +590,6 @@ mod tests {
             offer(&record?)
         }
 
-        fn error_chain(err: &(dyn StdError + 'static)) -> String {
-            let mut text = err.to_string();
-            let mut source = err.source();
-            while let Some(cause) = source {
-                text.push_str(": ");
-                text.push_str(&cause.to_string());
-                source = cause.source();
-            }
-            text
-        }
-
         fn version_name(version: Option<ProtocolVersion>) -> String {
             match version {
                 Some(ProtocolVersion::TLSv1_3) => "TLSv1.3".to_owned(),
@@ -610,8 +675,9 @@ mod tests {
             };
             match result {
                 Ok(value) => assert_eq!(value, 1),
-                // The server sent the response over the TLS connection, so the
-                // handshake is complete. This test does not check the credentials.
+                // The server sent the response over the connection, so its
+                // handshake is complete (the checks below require TLS 1.3).
+                // This test does not check the credentials.
                 Err(crate::error::Error::BadResponse(response)) => {
                     let code = response
                         .split_once("Code: ")
@@ -622,7 +688,7 @@ mod tests {
                 }
                 Err(err) => panic!(
                     "the query failed (cloud={cloud}): {}",
-                    redacted(&error_chain(&err), &host, &password)
+                    error_text(&err, &host, &password)
                 ),
             }
             let attempts = attempts.load(Ordering::SeqCst);
