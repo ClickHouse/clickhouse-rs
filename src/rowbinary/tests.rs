@@ -181,6 +181,61 @@ fn it_deserializes() {
 }
 
 #[test]
+fn it_validates_nested_simple_aggregate_function() {
+    use crate::row_metadata::{AccessType, RowMetadata};
+    use clickhouse_types::{Column, DataTypeNode};
+
+    #[derive(Debug, PartialEq, Row, Serialize, Deserialize)]
+    #[clickhouse(crate = "crate")]
+    struct Saf {
+        i2: i64,
+        s2: String,
+        i3: i64,
+    }
+
+    // A `-SimpleState` combinator over a `SimpleAggregateFunction` column
+    // adds one more `SimpleAggregateFunction` level to the type.
+    let metadata = RowMetadata {
+        columns: [
+            ("i2", "SimpleAggregateFunction(max, SimpleAggregateFunction(max, Int64))"),
+            (
+                "s2",
+                "SimpleAggregateFunction(anyLast, SimpleAggregateFunction(anyLast, String))",
+            ),
+            (
+                "i3",
+                "SimpleAggregateFunction(max, SimpleAggregateFunction(max, SimpleAggregateFunction(max, Int64)))",
+            ),
+        ]
+        .into_iter()
+        .map(|(name, data_type)| {
+            Column::new(name.to_string(), DataTypeNode::new(data_type).unwrap())
+        })
+        .collect(),
+        access_type: AccessType::WithSeqAccess,
+    };
+
+    let row = Saf {
+        i2: 42,
+        s2: "ab".to_string(),
+        i3: -7,
+    };
+
+    // insert(): encoded identically to the underlying types
+    let mut encoded = Vec::new();
+    super::serialize_with_validation(&mut encoded, &row, &metadata).unwrap();
+    let mut expected = Vec::new();
+    expected.extend_from_slice(&42_i64.to_le_bytes());
+    expected.extend_from_slice(&[2, b'a', b'b']);
+    expected.extend_from_slice(&(-7_i64).to_le_bytes());
+    assert_eq!(encoded, expected);
+
+    // fetch*()
+    let decoded: Saf = super::deserialize_row(&mut encoded.as_slice(), Some(&metadata)).unwrap();
+    assert_eq!(decoded, row);
+}
+
+#[test]
 fn it_serializes_time64() {
     let value = 42_000_000_000;
     let time64 = Time64(value);
