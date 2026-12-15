@@ -123,6 +123,74 @@ async fn insert_compressed_zstd() {
 }
 
 #[tokio::test]
+async fn insert_byte_counts() {
+    let client = prepare_database!()
+        // Separate test for compression
+        .with_compression(Compression::None);
+
+    create_table(&client).await;
+
+    let (first, second) = TAXI_DATA_TSV.split_at(TAXI_DATA_TSV.len() / 2);
+
+    let mut insert =
+        client.insert_formatted_with("INSERT INTO nyc_taxi_trips_small FORMAT TabSeparated");
+
+    assert_eq!(insert.sent_bytes(), 0);
+    assert_eq!(insert.encoded_bytes(), 0);
+
+    insert.send(Bytes::from_static(first)).await.unwrap();
+
+    assert_eq!(insert.sent_bytes(), first.len() as u64);
+    assert_eq!(insert.encoded_bytes(), first.len() as u64);
+
+    insert.send(Bytes::from_static(second)).await.unwrap();
+
+    assert_eq!(insert.sent_bytes(), TAXI_DATA_TSV.len() as u64);
+    assert_eq!(insert.encoded_bytes(), TAXI_DATA_TSV.len() as u64);
+
+    insert.end().await.unwrap();
+
+    verify_insert(&client).await;
+}
+
+#[tokio::test]
+#[cfg(feature = "lz4")]
+async fn insert_byte_counts_compressed_lz4() {
+    use clickhouse::insert_formatted::CompressedData;
+
+    let client = prepare_database!()
+        // `test-util` turns compression off
+        .with_compression(Compression::Lz4);
+
+    create_table(&client).await;
+
+    let (first, second) = TAXI_DATA_TSV.split_at(TAXI_DATA_TSV.len() / 2);
+
+    let mut insert =
+        client.insert_formatted_with("INSERT INTO nyc_taxi_trips_small FORMAT TabSeparated");
+
+    // `send()` compresses the data.
+    insert.send(Bytes::from_static(first)).await.unwrap();
+
+    let first_sent = insert.sent_bytes();
+    assert!(first_sent > 0);
+    assert!(first_sent < first.len() as u64);
+    assert_eq!(insert.encoded_bytes(), first.len() as u64);
+
+    // `send_compressed()` counts the size before compression as encoded bytes.
+    let data = CompressedData::new(second, Compression::Lz4).unwrap();
+    insert.send_compressed(data).await.unwrap();
+
+    assert!(insert.sent_bytes() > first_sent);
+    assert!(insert.sent_bytes() < TAXI_DATA_TSV.len() as u64);
+    assert_eq!(insert.encoded_bytes(), TAXI_DATA_TSV.len() as u64);
+
+    insert.end().await.unwrap();
+
+    verify_insert(&client).await;
+}
+
+#[tokio::test]
 async fn insert_send_timeout() {
     // Simulate a timeout by attempting to send a request to a server
     // that's listening but not answering.
@@ -327,6 +395,60 @@ async fn insert_buffered_async_write() {
 
     AsyncWriteExt::flush(&mut insert).await.unwrap();
     AsyncWriteExt::shutdown(&mut insert).await.unwrap();
+
+    verify_insert(&client).await;
+}
+
+#[tokio::test]
+async fn insert_buffered_byte_counts() {
+    let client = prepare_database!()
+        // Without compression, the sent and encoded byte counts are equal.
+        .with_compression(Compression::None);
+
+    create_table(&client).await;
+
+    let capacity = 8192;
+    let total_len = TAXI_DATA_TSV.len() as u64;
+
+    let mut insert = client
+        .insert_formatted_with("INSERT INTO nyc_taxi_trips_small FORMAT TabSeparated")
+        .buffered_with_capacity(capacity);
+
+    assert_eq!(insert.sent_bytes(), 0);
+    assert_eq!(insert.encoded_bytes(), 0);
+
+    let (head, mut data) = TAXI_DATA_TSV.split_at(100);
+
+    // Bytes in the buffer are not counted.
+    insert.write_buffered(head);
+
+    assert_eq!(insert.buf_len(), head.len());
+    assert_eq!(insert.sent_bytes(), 0);
+    assert_eq!(insert.encoded_bytes(), 0);
+
+    insert.flush().await.unwrap();
+
+    assert_eq!(insert.buf_len(), 0);
+    assert_eq!(insert.sent_bytes(), head.len() as u64);
+    assert_eq!(insert.encoded_bytes(), head.len() as u64);
+
+    while !data.is_empty() {
+        let written = insert.write(data).await.unwrap();
+        data = &data[written..];
+
+        // Each byte written so far is either sent or in the buffer.
+        assert_eq!(
+            insert.sent_bytes() + insert.buf_len() as u64,
+            total_len - data.len() as u64
+        );
+    }
+
+    insert.end().await.unwrap();
+
+    // `end()` flushes the buffer, and the counts stay available after it.
+    assert_eq!(insert.buf_len(), 0);
+    assert_eq!(insert.sent_bytes(), total_len);
+    assert_eq!(insert.encoded_bytes(), total_len);
 
     verify_insert(&client).await;
 }

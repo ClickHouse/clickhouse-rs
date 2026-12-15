@@ -3,6 +3,7 @@ use arrow::array::types::Int32Type;
 use arrow::array::{PrimitiveArray, RecordBatch, StringArray, create_array, record_batch};
 use arrow::datatypes::{DataType, Field, Schema};
 use arrow_schema::ArrowError;
+use clickhouse::Compression;
 use clickhouse::error::Error;
 use clickhouse_ext_arrow::_priv::CARGO_PKG_VERSION as ARROW_EXT_VER;
 use clickhouse_ext_arrow::{ArrowClientExt, ArrowQueryExt};
@@ -234,6 +235,70 @@ async fn insert_custom() {
     .unwrap();
 
     assert_eq!(result, expected);
+}
+
+#[tokio::test]
+async fn insert_counts() {
+    let client = prepare_database!()
+        // Without compression, the sent and encoded byte counts are equal.
+        .with_compression(Compression::None);
+
+    client
+        .query(
+            "CREATE TABLE arrow_insert_counts(bar Int32, baz String) ENGINE = MergeTree ORDER BY bar",
+        )
+        .execute()
+        .await
+        .unwrap();
+
+    let batch = RecordBatch::try_new(
+        Schema::new(vec![
+            Field::new("bar", DataType::Int32, false),
+            Field::new("baz", DataType::Utf8, false),
+        ])
+        .into(),
+        vec![
+            create_array!(Int32, [1, 2, 3]),
+            create_array!(Utf8, ["one", "two", "three"]),
+        ],
+    )
+    .unwrap();
+
+    let mut insert = client.insert_arrow("arrow_insert_counts").unwrap();
+
+    assert_eq!(insert.sent_rows(), 0);
+    assert_eq!(insert.sent_bytes(), 0);
+    assert_eq!(insert.encoded_bytes(), 0);
+
+    insert.write(&batch).await.unwrap();
+
+    // The encoded batch stays in the buffer until it is flushed.
+    assert_eq!(insert.sent_rows(), 3);
+    assert_eq!(insert.sent_bytes(), 0);
+    assert_eq!(insert.encoded_bytes(), 0);
+
+    insert.flush().await.unwrap();
+
+    let first_flush = insert.sent_bytes();
+    assert!(first_flush > 0);
+    assert_eq!(insert.encoded_bytes(), first_flush);
+
+    insert.write(&batch).await.unwrap();
+    insert.flush().await.unwrap();
+
+    assert_eq!(insert.sent_rows(), 6);
+    assert!(insert.sent_bytes() > first_flush);
+    assert_eq!(insert.encoded_bytes(), insert.sent_bytes());
+
+    insert.end().await.unwrap();
+
+    let count = client
+        .query("SELECT count() FROM arrow_insert_counts")
+        .fetch_one::<u64>()
+        .await
+        .unwrap();
+
+    assert_eq!(count, 6);
 }
 
 #[tokio::test]
