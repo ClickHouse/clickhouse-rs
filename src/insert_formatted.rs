@@ -359,16 +359,16 @@ impl InsertFormatted {
             self.init_request()?;
         }
 
+        // Each send gets the full send timeout. A previous send can keep its deadline:
+        // it can succeed after a wait without `poll_ready()` returning `Ready`,
+        // or the caller can drop it while it waits.
+        Timeout::reset_opt(self.send_timeout.as_mut());
+
         std::future::poll_fn(move |cx| {
             loop {
                 // Potentially cheaper than cloning `data` which touches the refcount
                 match self.try_send(mem::take(&mut data), original_size) {
-                    ControlFlow::Break(Ok(())) => {
-                        // The send can succeed after a wait without `poll_ready()` returning
-                        // `Ready`, so reset the timeout here too.
-                        Timeout::reset_opt(self.send_timeout.as_mut());
-                        return Poll::Ready(Ok(()));
-                    }
+                    ControlFlow::Break(Ok(())) => return Poll::Ready(Ok(())),
                     ControlFlow::Break(Err(_)) => {
                         // If the channel is closed, we should return the actual error
                         return self.poll_wait_handle(cx);
@@ -988,5 +988,33 @@ mod tests {
             matches!(res, Err(Error::TimedOut)),
             "expected `Err(TimedOut)`, got {res:?}"
         );
+    }
+
+    /// A send that the caller drops while it waits must not keep the deadline for the next send.
+    #[tokio::test(start_paused = true)]
+    async fn send_timeout_is_reset_after_cancelled_send() {
+        const SEND_TIMEOUT: Duration = Duration::from_secs(1);
+        const STALL: Duration = Duration::from_millis(100);
+
+        let (mut insert, mut body) = active_insert(SEND_TIMEOUT);
+
+        // The channel has one slot, so the first send does not wait.
+        insert.send(Bytes::from_static(b"1")).await.unwrap();
+
+        // This send waits for the server, and the caller drops it, as `tokio::select!` can do.
+        tokio::select! {
+            res = insert.send(Bytes::from_static(b"2")) => panic!("expected a wait, got {res:?}"),
+            () = tokio::time::sleep(STALL) => {}
+        }
+
+        // No send is in progress here, so this time must not count.
+        tokio::time::sleep(SEND_TIMEOUT * 2).await;
+
+        // The next send waits for less than the send timeout, so it succeeds.
+        let (res, ()) = tokio::join!(insert.send(Bytes::from_static(b"3")), async {
+            tokio::time::sleep(STALL).await;
+            take_chunk(&mut body).await;
+        });
+        res.unwrap();
     }
 }
