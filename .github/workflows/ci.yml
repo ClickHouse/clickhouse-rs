@@ -142,6 +142,7 @@ jobs:
       - uses: taiki-e/install-action@cargo-llvm-cov
 
       - name: Run Cloud tests
+        id: cloud
         env:
           CLICKHOUSE_TEST_ENVIRONMENT: cloud
           CLICKHOUSE_CLOUD_HOST: ${{ secrets.INTEGRATIONS_TEAM_TESTS_CLOUD_HOST_SMT }}
@@ -154,7 +155,7 @@ jobs:
       # The TLS handshake with the Cloud service must use a hybrid post-quantum key exchange
       # group. This step is red while the service selects a classical group.
       - name: TLS handshake
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && steps.cloud.conclusion != 'skipped' }}
         env:
           CLICKHOUSE_TEST_ENVIRONMENT: cloud
           CLICKHOUSE_CLOUD_HOST: ${{ secrets.INTEGRATIONS_TEAM_TESTS_CLOUD_HOST_SMT }}
@@ -174,9 +175,18 @@ jobs:
             echo "::error::A TLS handshake did not use TLS 1.3 with a hybrid post-quantum group"
             exit 1
           fi
-          # The tests that need no server, with ring (no hybrid support).
-          env -u CLICKHOUSE_TEST_ENVIRONMENT cargo llvm-cov test --lib handshake:: --no-report \
-            --features rustls-tls-ring,rustls-tls-webpki-roots
+
+      # The tests of the same module that need no server, with ring (no hybrid support): the
+      # table of backend() in src/http_client.rs. The Cloud test skips here (no Cloud environment).
+      - name: TLS handshake (ring)
+        if: ${{ !cancelled() && steps.cloud.conclusion != 'skipped' }}
+        run: |
+          set -o pipefail
+          cargo llvm-cov test --lib handshake:: --no-report --features rustls-tls-ring,rustls-tls-webpki-roots 2>&1 | tee "$RUNNER_TEMP/handshake-ring.log"
+          if ! grep -q 'client_hello_of_client_default \.\.\. .*ok' "$RUNNER_TEMP/handshake-ring.log"; then
+            echo "::error::client_hello_of_client_default did not run with ring"
+            exit 1
+          fi
 
       - run: cargo llvm-cov report --codecov --output-path codecov.json
       - uses: codecov/codecov-action@v5
