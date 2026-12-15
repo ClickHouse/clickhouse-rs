@@ -150,15 +150,12 @@ jobs:
           CH_EXPECT_HYBRID_KEX: ${{ vars.CH_EXPECT_HYBRID_KEX }}
         run: |
           set -o pipefail
-          cargo llvm-cov test cloud_ --no-report --features rustls-tls -- --nocapture | tee "$RUNNER_TEMP/cloud-tests.log"
+          cargo llvm-cov test cloud_ --no-report --features rustls-tls -- --nocapture 2>&1 | tee "$RUNNER_TEMP/cloud-tests.log"
           # The TLS handshake test (http_client::tests::handshake) prints a PQ-TLS line for each
           # handshake. No line: the test did not run (renamed, ignored, not built).
           if ! grep -q 'PQ-TLS protocol=' "$RUNNER_TEMP/cloud-tests.log"; then
-            if [ "$CH_EXPECT_HYBRID_KEX" = 1 ]; then
-              echo "::error::No PQ-TLS line: the TLS handshake test did not run, and CH_EXPECT_HYBRID_KEX=1"
-              exit 1
-            fi
-            echo "::warning::No PQ-TLS line: the TLS handshake test did not run"
+            echo "::error::No PQ-TLS line: the TLS handshake test did not run"
+            exit 1
           fi
           cargo llvm-cov test https_errors --no-report -- --nocapture
 
