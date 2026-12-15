@@ -192,9 +192,9 @@ jobs:
           fi
 
       # The tests of the same module that need no server, with the other TLS features: ring (no
-      # hybrid support: the table of backend() in src/http_client.rs) and the native root
-      # certificates. The Cloud test skips here (no Cloud environment). Each run must check the
-      # row of the table of its provider.
+      # hybrid support: the table of backend() in src/http_client.rs), the native root
+      # certificates, and both providers (aws-lc-rs has priority). The Cloud test skips here (no
+      # Cloud environment). Each run must check the row of the table of its provider.
       - name: TLS handshake (other TLS features)
         if: ${{ !cancelled() && steps.cloud.conclusion != 'skipped' }}
         run: |
@@ -211,6 +211,7 @@ jobs:
           check rustls-tls-ring,rustls-tls-webpki-roots ring no
           check rustls-tls-ring,rustls-tls-native-roots ring no
           check rustls-tls-aws-lc,rustls-tls-native-roots aws-lc-rs yes
+          check rustls-tls,rustls-tls-ring aws-lc-rs yes
 
       - run: cargo llvm-cov report --codecov --output-path codecov.json
       - uses: codecov/codecov-action@v5
