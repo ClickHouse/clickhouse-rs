@@ -166,10 +166,11 @@ jobs:
           # The test cloud_tls13_key_exchange_group prints a PQ-TLS record for each handshake with
           # the service (the query must use one), and a PQ-TLS-RESULT line after all its checks.
           # The record must have its fixed form, with TLS 1.3 and a hybrid post-quantum (ML-KEM)
-          # group. A record in another form, or a second record, fails the step.
+          # group. Each `PQ-TLS ` marker counts as a record: a record in another form, or a second
+          # record, fails the step.
           log="$RUNNER_TEMP/handshake.log"
-          records=$(grep -a -o 'PQ-TLS protocol=' "$log" | wc -l || true)
-          hybrid=$(grep -a -c -E 'PQ-TLS protocol=https tls=TLSv1\.3 group=(X25519|secp256r1|secp384r1)MLKEM[0-9]+ hybrid_support=yes stack=rustls 0\.23 aws-lc-rs cloud=[a-z0-9/-]+ strict=1$' "$log" || true)
+          records=$(grep -a -o 'PQ-TLS ' "$log" | wc -l || true)
+          hybrid=$(grep -a -c -E '(^|[^[:alnum:]_-])PQ-TLS protocol=https tls=TLSv1\.3 group=(X25519|secp256r1|secp384r1)MLKEM[0-9]+ hybrid_support=yes stack=rustls 0\.23 aws-lc-rs cloud=[a-z0-9/-]+ strict=1$' "$log" || true)
           results=$(grep -a -c 'PQ-TLS-RESULT cloud_tls13_key_exchange_group passed' "$log" || true)
           if [ "$records" -eq 0 ]; then
             echo "::error::No PQ-TLS record: the TLS handshake test did not run"
@@ -194,7 +195,9 @@ jobs:
       # The tests of the same module that need no server, with the other TLS features: ring (no
       # hybrid support: the table of backend() in src/http_client.rs), the native root
       # certificates, and both providers (aws-lc-rs has priority). The Cloud test skips here (no
-      # Cloud environment). Each run must check the row of the table of its provider.
+      # Cloud environment). Each run must check the row of the table of its provider. With the
+      # native root certificates, client_default_completes_each_handshake must also run: it makes
+      # full handshakes with local servers, which only these builds can trust.
       - name: TLS handshake (other TLS features)
         if: ${{ !cancelled() && steps.cloud.conclusion != 'skipped' }}
         run: |
@@ -206,6 +209,13 @@ jobs:
             if [ "$rows" != "PQ-TLS-TABLE provider=$2 hybrid_support=$3 checked" ]; then
               echo "::error::client_hello_of_client_default did not check the $2 row of the table with the features $1"
               exit 1
+            fi
+            if [[ "$1" == *native-roots* ]]; then
+              handshakes=$(grep -a -o 'PQ-TLS-HANDSHAKES provider=[^ ]* checked' "$log" || true)
+              if [ "$handshakes" != "PQ-TLS-HANDSHAKES provider=$2 checked" ]; then
+                echo "::error::client_default_completes_each_handshake did not run with the features $1"
+                exit 1
+              fi
             fi
           }
           check rustls-tls-ring,rustls-tls-webpki-roots ring no

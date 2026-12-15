@@ -426,18 +426,19 @@ mod tests {
     #[cfg(not(feature = "native-tls"))]
     #[cfg(any(feature = "rustls-tls-aws-lc", feature = "rustls-tls-ring"))]
     mod handshake {
-        use super::{cloud_location, error_text, response_code};
+        use super::{StdError, cloud_location, error_text, response_code};
         use crate::http_client::{build_http_client, default_connector};
         use hyper::Uri;
         use hyper_rustls::{HttpsConnector, MaybeHttpsStream};
         use hyper_util::client::legacy::connect::HttpConnector;
         use rustls::{
-            CipherSuite, ClientConfig, ClientConnection, DigitallySignedStruct, HandshakeKind,
-            NamedGroup, ProtocolVersion, RootCertStore, ServerConfig, ServerConnection,
-            SignatureAlgorithm, SignatureScheme, SupportedProtocolVersion,
+            AlertDescription, CertificateError, CipherSuite, ClientConfig, ClientConnection,
+            DigitallySignedStruct, HandshakeKind, NamedGroup, ProtocolVersion, RootCertStore,
+            ServerConfig, ServerConnection, SignatureAlgorithm, SignatureScheme,
+            SupportedProtocolVersion,
             client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier},
             crypto::{ActiveKeyExchange, CryptoProvider, SupportedKxGroup},
-            pki_types::{CertificateDer, ServerName, UnixTime},
+            pki_types::{CertificateDer, PrivateKeyDer, ServerName, UnixTime, pem::PemObject},
             sign::{CertifiedKey, Signer, SigningKey, SingleCertAndKey},
         };
         use std::{
@@ -579,7 +580,7 @@ mod tests {
         }
 
         /// What a `ClientHello` offers.
-        #[derive(Debug, PartialEq)]
+        #[derive(Clone, Debug, PartialEq)]
         struct Offer {
             versions: Vec<ProtocolVersion>,
             groups: Vec<NamedGroup>,
@@ -796,15 +797,48 @@ mod tests {
         enum Stop {
             /// It closes the connection.
             Close,
-            /// It sends a fatal `handshake_failure` alert, then closes the
+            /// It sends this fatal alert, then closes the connection.
+            Alert(AlertDescription),
+            /// It resets the connection (a TCP reset).
+            Reset,
+            /// It sends nothing, and keeps the connection open until the end.
+            Stall,
+            /// It answers with an HTTP response (not TLS), then closes the
             /// connection.
-            Alert,
+            Http,
         }
+
+        /// Each way in which the local listener ends a connection, as a server
+        /// or a middlebox can end a handshake. A client that tries again after
+        /// one of them makes more than one connection.
+        const STOPS: [Stop; 8] = [
+            Stop::Close,
+            Stop::Alert(AlertDescription::HandshakeFailure),
+            Stop::Alert(AlertDescription::InternalError),
+            Stop::Alert(AlertDescription::ProtocolVersion),
+            Stop::Alert(AlertDescription::IllegalParameter),
+            Stop::Reset,
+            Stop::Stall,
+            Stop::Http,
+        ];
+
+        /// The answer of the local listener with `Stop::Http`.
+        const HTTP_ANSWER: &[u8] =
+            b"HTTP/1.1 400 Bad Request\r\ncontent-length: 0\r\nconnection: close\r\n\r\n";
+
+        /// The time that a query to the local listener can take. With
+        /// `Stop::Stall`, the listener never answers, and the client has no
+        /// timeout for a TLS handshake: the test ends the query.
+        const STALLED_QUERY: Duration = Duration::from_secs(2);
 
         /// The `ClientHello` message at the start of a connection, or `None`
         /// if the connection sends no `ClientHello` (a connection with no TLS,
-        /// or one that ends before). Then the connection ends as `stop` says.
-        async fn read_client_hello(mut tcp: TcpStream, stop: Stop) -> Option<Vec<u8>> {
+        /// or one that ends before). Then the connection ends as `stop` says:
+        /// with `Stop::Stall`, the connection is the second value.
+        async fn read_client_hello(
+            mut tcp: TcpStream,
+            stop: Stop,
+        ) -> (Option<Vec<u8>>, Option<TcpStream>) {
             let mut records = Vec::new();
             let mut buffer = [0; 4096];
             let hello = loop {
@@ -820,12 +854,24 @@ mod tests {
                     _ => break None,
                 }
             };
-            if let Stop::Alert = stop {
-                // An alert record (21) of TLS 1.2 (3, 3): fatal (2), handshake_failure (40).
-                let _ = tcp.write_all(&[21, 3, 3, 0, 2, 2, 40]).await;
-                let _ = tcp.shutdown().await;
+            match stop {
+                Stop::Close => {}
+                Stop::Alert(description) => {
+                    // An alert record (21) of TLS 1.2 (3, 3), fatal (2).
+                    let alert = [21, 3, 3, 0, 2, 2, u8::from(description)];
+                    let _ = tcp.write_all(&alert).await;
+                    let _ = tcp.shutdown().await;
+                }
+                Stop::Reset => {
+                    let _ = tcp.set_zero_linger();
+                }
+                Stop::Stall => return (hello, Some(tcp)),
+                Stop::Http => {
+                    let _ = tcp.write_all(HTTP_ANSWER).await;
+                    let _ = tcp.shutdown().await;
+                }
             }
-            hello
+            (hello, None)
         }
 
         /// The connections that a client makes for one query to a local
@@ -836,7 +882,8 @@ mod tests {
         async fn local_client_hellos(client: crate::Client, stop: Stop) -> Vec<Option<Vec<u8>>> {
             local_connections(stop, |address| async move {
                 let client = client.with_url(format!("https://localhost:{}", address.port()));
-                let _ = client.query("SELECT 1").fetch_one::<u8>().await;
+                let query = client.query("SELECT 1").fetch_one::<u8>();
+                let _ = tokio::time::timeout(STALLED_QUERY, query).await;
                 // The client stays alive until the late connections are counted.
                 client
             })
@@ -894,9 +941,15 @@ mod tests {
                 // A connection that sends nothing, and stays open, counts too.
                 let deadline = tokio::time::Instant::now() + HELLO_DEADLINE;
                 let mut hellos = Vec::new();
+                // The connections of `Stop::Stall` stay open until the end.
+                let mut stalled = Vec::new();
                 for mut reader in readers {
                     match tokio::time::timeout_at(deadline, &mut reader).await {
-                        Ok(hello) => hellos.push(hello.unwrap()),
+                        Ok(read) => {
+                            let (hello, tcp) = read.unwrap();
+                            hellos.push(hello);
+                            stalled.extend(tcp);
+                        }
                         Err(_) => {
                             reader.abort();
                             hellos.push(None);
@@ -904,6 +957,7 @@ mod tests {
                     }
                 }
                 drop(kept);
+                drop(stalled);
                 hellos
             };
             tokio::time::timeout(LOCAL_TIMEOUT, connections)
@@ -953,6 +1007,34 @@ mod tests {
             offer
         }
 
+        /// What a `ClientHello` message offers, with no key shares.
+        fn offer_without_key_shares(hello: &[u8]) -> Option<Offer> {
+            offer(hello).map(|offer| Offer {
+                key_shares: Vec::new(),
+                ..offer
+            })
+        }
+
+        /// The shape of the `ClientHello` of a rustls client with the default
+        /// settings of the provider of `backend()`, to the server name
+        /// `localhost`.
+        fn bare_shape(provider_name: &str) -> Option<Shape> {
+            let hello = default_config(backend().2)
+                .and_then(|config| first_flight(config, "localhost"))
+                .and_then(|records| client_hello(&records))
+                .unwrap_or_else(|| {
+                    panic!(
+                        "cannot read the ClientHello of a default rustls client of {provider_name}"
+                    )
+                });
+            let shape = shape(&hello);
+            assert!(
+                shape.is_some(),
+                "cannot read the extensions of the ClientHello of a default rustls client"
+            );
+            shape
+        }
+
         /// The part of the Cloud test that needs no server: the table of
         /// `backend()`, and the `ClientHello` of `Client::default()` and of the
         /// client of the Cloud test, sent to a local listener.
@@ -981,14 +1063,16 @@ mod tests {
                 local_client_hello(crate::Client::default(), "Client::default()").await;
             // A client that tries again after a TLS error (with other
             // settings, or with no TLS) makes more than one connection.
-            let alerted = local_client_hellos(crate::Client::default(), Stop::Alert).await;
-            assert_eq!(
-                alerted.len(),
-                1,
-                "Client::default() made {} connections for one query to a local listener that \
-                 answers with a handshake_failure alert, not 1",
-                alerted.len()
-            );
+            for stop in STOPS {
+                let hellos = local_client_hellos(crate::Client::default(), stop).await;
+                let sent = hellos.iter().filter(|hello| hello.is_some()).count();
+                assert!(
+                    hellos.len() == 1 && sent == 1,
+                    "Client::default() made {} connections ({sent} with a ClientHello) for one \
+                     query to a local listener that ends the handshake with {stop:?}, not 1",
+                    hellos.len()
+                );
+            }
             let client_offer =
                 offer(&client_hello).expect("cannot read the ClientHello of Client::default()");
             assert_eq!(
@@ -1012,6 +1096,15 @@ mod tests {
                 "Client::default() sends no key share for X25519MLKEM768, which the \
                  {provider_name} provider has"
             );
+            // The whole `ClientHello`, also the server name, ALPN (none for
+            // HTTP/1.1 only) and the other extensions, is the one of a default
+            // rustls client.
+            let shape_of_default = shape(&client_hello);
+            assert!(
+                shape_of_default.is_some() && shape_of_default == bare_shape(provider_name),
+                "Client::default() sends another ClientHello (the server name, ALPN or another \
+                 extension) than a default rustls client of the {provider_name} provider"
+            );
 
             // The Cloud test uses the client of `recording_client()`, so it must
             // send the same `ClientHello` as `Client::default()`.
@@ -1022,9 +1115,8 @@ mod tests {
                 "the client of the Cloud test",
             )
             .await;
-            let shape_of_default = shape(&client_hello);
             assert!(
-                shape_of_default.is_some() && shape_of_default == shape(&recording_hello),
+                shape_of_default == shape(&recording_hello),
                 "the client of the Cloud test sends another ClientHello than Client::default()"
             );
 
@@ -1304,7 +1396,9 @@ mod tests {
         /// `ClientHello` comes after the late connections are counted (from a
         /// task of the value of `connect`); a `ClientHello` with the default
         /// settings; and one more connection, from a task of the value of
-        /// `connect`, after `connect` ends.
+        /// `connect`, after `connect` ends. Then, for each stop mode of `STOPS`,
+        /// the listener records the `ClientHello`, sends nothing before it, and
+        /// ends the connection as the mode says.
         #[tokio::test]
         async fn local_listener_records_each_connection() {
             let (provider_name, hybrid, provider) = backend();
@@ -1506,8 +1600,8 @@ mod tests {
                  {shares:?}, with no key share for a classical group"
             );
 
-            // With `Stop::Alert`, the listener answers a `ClientHello` with a
-            // fatal `handshake_failure` alert.
+            // Each stop mode: the listener records the `ClientHello`, sends
+            // nothing before it, and then ends the connection as its mode says.
             let mut client = ClientConnection::new(
                 Arc::new(default_config(provider.clone()).unwrap()),
                 ServerName::try_from("localhost").unwrap(),
@@ -1517,56 +1611,90 @@ mod tests {
             while client.wants_write() {
                 client.write_tls(&mut flight).unwrap();
             }
-            let answer = Arc::new(Mutex::new(Vec::new()));
-            let alerted = local_connections(Stop::Alert, |address| {
-                let answer = Arc::clone(&answer);
-                let flight = flight.clone();
-                async move {
-                    let mut tcp = TcpStream::connect(address)
-                        .await
-                        .expect("cannot connect to the local listener");
-                    // The alert comes after the `ClientHello`.
-                    let early =
-                        tokio::time::timeout(Duration::from_millis(100), tcp.read(&mut [0; 1]))
-                            .await;
-                    assert!(
-                        early.is_err(),
-                        "the local listener with Stop::Alert answered before the ClientHello"
-                    );
-                    tcp.write_all(&flight)
-                        .await
-                        .expect("cannot send to the local listener");
-                    let mut bytes = Vec::new();
-                    let _ = tcp.read_to_end(&mut bytes).await;
-                    *answer.lock().unwrap() = bytes;
-                }
-            })
-            .await;
             // The first flight of a rustls client is one TLS record.
             assert_eq!(
                 usize::from(u16::from_be_bytes([flight[3], flight[4]])) + 5,
                 flight.len()
             );
-            assert!(
-                alerted == [Some(flight[5..].to_vec())],
-                "the local listener with Stop::Alert recorded {:?} (true: a ClientHello), not \
-                 the ClientHello of its one connection",
-                alerted.iter().map(Option::is_some).collect::<Vec<_>>()
-            );
-            let answer = answer.lock().unwrap().clone();
-            client
-                .read_tls(&mut &answer[..])
-                .expect("cannot read the answer of the local listener");
-            assert!(
-                matches!(
-                    client.process_new_packets(),
-                    Err(rustls::Error::AlertReceived(
-                        rustls::AlertDescription::HandshakeFailure
-                    ))
-                ),
-                "the local listener with Stop::Alert answered {answer:?}, not with a \
-                 handshake_failure alert"
-            );
+            for stop in STOPS {
+                let answer = Arc::new(Mutex::new(None));
+                let recorded = local_connections(stop, |address| {
+                    let answer = Arc::clone(&answer);
+                    let flight = flight.clone();
+                    async move {
+                        let mut tcp = TcpStream::connect(address)
+                            .await
+                            .expect("cannot connect to the local listener");
+                        let early =
+                            tokio::time::timeout(Duration::from_millis(100), tcp.read(&mut [0; 1]))
+                                .await;
+                        assert!(
+                            early.is_err(),
+                            "the local listener with {stop:?} answered before the ClientHello"
+                        );
+                        tcp.write_all(&flight)
+                            .await
+                            .expect("cannot send to the local listener");
+                        let mut bytes = Vec::new();
+                        let read = tokio::time::timeout(
+                            Duration::from_millis(300),
+                            tcp.read_to_end(&mut bytes),
+                        )
+                        .await;
+                        *answer.lock().unwrap() = Some(match read {
+                            Ok(Ok(_)) => Answer::Closed(bytes),
+                            Ok(Err(err)) => Answer::Error(err.kind()),
+                            Err(_) => Answer::Open(bytes),
+                        });
+                    }
+                })
+                .await;
+                assert!(
+                    recorded == [Some(flight[5..].to_vec())],
+                    "the local listener with {stop:?} recorded {:?} (true: a ClientHello), not \
+                     the ClientHello of its one connection",
+                    recorded.iter().map(Option::is_some).collect::<Vec<_>>()
+                );
+                let answer = answer.lock().unwrap().take().unwrap();
+                let expected = match (stop, &answer) {
+                    (Stop::Close, Answer::Closed(bytes)) => bytes.is_empty(),
+                    (Stop::Alert(description), Answer::Closed(bytes)) => {
+                        let mut client = ClientConnection::new(
+                            Arc::new(default_config(provider.clone()).unwrap()),
+                            ServerName::try_from("localhost").unwrap(),
+                        )
+                        .unwrap();
+                        client
+                            .read_tls(&mut &bytes[..])
+                            .expect("cannot read the answer of the local listener");
+                        matches!(
+                            client.process_new_packets(),
+                            Err(rustls::Error::AlertReceived(received)) if received == description
+                        )
+                    }
+                    (Stop::Reset, Answer::Error(kind)) => {
+                        *kind == std::io::ErrorKind::ConnectionReset
+                    }
+                    (Stop::Stall, Answer::Open(bytes)) => bytes.is_empty(),
+                    (Stop::Http, Answer::Closed(bytes)) => bytes == HTTP_ANSWER,
+                    _ => false,
+                };
+                assert!(
+                    expected,
+                    "the local listener with {stop:?} answered a ClientHello with {answer:?}"
+                );
+            }
+        }
+
+        /// What a connection to the local listener gets after its `ClientHello`.
+        #[derive(Debug)]
+        enum Answer {
+            /// These bytes, and then the end of the connection.
+            Closed(Vec<u8>),
+            /// An error.
+            Error(std::io::ErrorKind),
+            /// These bytes, and the connection stays open.
+            Open(Vec<u8>),
         }
 
         /// A certificate check that accepts every server, for the local TLS
@@ -1770,6 +1898,353 @@ mod tests {
             }
         }
 
+        /// A test certificate authority, and a certificate for `localhost` that
+        /// it issued, with the key of that certificate (ECDSA P-256, valid until
+        /// 2126). Only the tests of this module use them. The key of the
+        /// authority was not kept, so no other certificate has it as issuer.
+        const TEST_CA: &str = "\
+-----BEGIN CERTIFICATE-----
+MIIBrzCCAVWgAwIBAgIUIWF/VjJYcxJ45dnZF27f34cHYQ0wCgYIKoZIzj0EAwIw
+JDEiMCAGA1UEAwwZY2xpY2tob3VzZS1ycyBUTFMgdGVzdCBDQTAgFw0yNjEyMTUx
+NjE1MThaGA8yMTI2MTEyMTE2MTUxOFowJDEiMCAGA1UEAwwZY2xpY2tob3VzZS1y
+cyBUTFMgdGVzdCBDQTBZMBMGByqGSM49AgEGCCqGSM49AwEHA0IABIKQEvO0CBCd
+oeACgBIximckRM0jgEnGdAwlv1TiCaEQkcnFyMsRP5CVgISc9SjY+SUZWLqEgYFk
+NdpZMdFycv+jYzBhMB0GA1UdDgQWBBQir4Ng5OQQbTqyn3qk6jACVNekajAfBgNV
+HSMEGDAWgBQir4Ng5OQQbTqyn3qk6jACVNekajAPBgNVHRMBAf8EBTADAQH/MA4G
+A1UdDwEB/wQEAwICBDAKBggqhkjOPQQDAgNIADBFAiEA/Gj/NpgzJes7lyhqSoMZ
+/l/pPqnujx/MMAiuYScZYBICIDA9QqtAvFPwkiNXiiZaKky1pHm7e0cCdLL+ttQa
+u4ay
+-----END CERTIFICATE-----
+";
+        const TEST_CERT: &str = "\
+-----BEGIN CERTIFICATE-----
+MIIByjCCAW+gAwIBAgIUfgS/9IG8Njs/5MFo5wsj5Md7P9wwCgYIKoZIzj0EAwIw
+JDEiMCAGA1UEAwwZY2xpY2tob3VzZS1ycyBUTFMgdGVzdCBDQTAgFw0yNjEyMTUx
+NjE1MThaGA8yMTI2MTEyMTE2MTUxOFowFDESMBAGA1UEAwwJbG9jYWxob3N0MFkw
+EwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEPopLHTzXLF3k45xYB3d8kWA4Y26XR65/
+z27yQKTa9sX0JE9doKwrr29lqGBPvS5OqXxvfZ+IRQIju2YVuYV62KOBjDCBiTAM
+BgNVHRMBAf8EAjAAMA4GA1UdDwEB/wQEAwIHgDATBgNVHSUEDDAKBggrBgEFBQcD
+ATAUBgNVHREEDTALgglsb2NhbGhvc3QwHQYDVR0OBBYEFEh0pS6/BJJ4T72GQ1Wm
+UimHwFX/MB8GA1UdIwQYMBaAFCKvg2Dk5BBtOrKfeqTqMAJU16RqMAoGCCqGSM49
+BAMCA0kAMEYCIQC3vX/S1XfsluSy7tVqAPZQ0NIKpiwnbXUKHLVfphL0KQIhAMt0
+8W7tv8JraIHF0vT1P5pvQloieBcy2KpehV+OdFRZ
+-----END CERTIFICATE-----
+";
+        const TEST_KEY: &str = "\
+-----BEGIN PRIVATE KEY-----
+MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgp4CAwdP3JZdPzuRu
+JDEfFGEPWpgl049PHxb3MfGgkLmhRANCAAQ+iksdPNcsXeTjnFgHd3yRYDhjbpdH
+rn/PbvJApNr2xfQkT12grCuvb2WoYE+9Lk6pfG99n4hFAiO7ZhW5hXrY
+-----END PRIVATE KEY-----
+";
+
+        /// What a local HTTPS server saw: the handshake, the number of
+        /// requests with the query `SELECT 1`, and the number of connections.
+        #[derive(Debug, PartialEq)]
+        struct ServerView {
+            handshake: Handshake,
+            queries: usize,
+            connections: usize,
+        }
+
+        /// A local HTTPS server with the certificate of `TEST_CERT`, which
+        /// allows only `group` and `version` and makes full handshakes only (no
+        /// session tickets). It answers a request with the query `SELECT 1`
+        /// with an empty `200 OK`, closes the connection, counts the
+        /// connections that come in `LATE_CONNECTIONS` after that, and then
+        /// sends what it saw.
+        fn local_https_server(
+            group: NamedGroup,
+            version: &'static SupportedProtocolVersion,
+        ) -> (SocketAddr, std::sync::mpsc::Receiver<ServerView>) {
+            let mut provider = backend().2;
+            provider.kx_groups.retain(|kx| kx.name() == group);
+            let cert = CertificateDer::from_pem_slice(TEST_CERT.as_bytes())
+                .expect("cannot read the test certificate");
+            let key = PrivateKeyDer::from_pem_slice(TEST_KEY.as_bytes())
+                .expect("cannot read the key of the test certificate");
+            let mut config = ServerConfig::builder_with_provider(Arc::new(provider))
+                .with_protocol_versions(&[version])
+                .expect("cannot make the configuration of the local HTTPS server")
+                .with_no_client_auth()
+                .with_single_cert(vec![cert], key)
+                .expect("cannot use the test certificate");
+            config.send_tls13_tickets = 0;
+            config.session_storage = Arc::new(rustls::server::NoServerSessionStorage {});
+            let config = Arc::new(config);
+            let listener =
+                std::net::TcpListener::bind("127.0.0.1:0").expect("cannot listen on a local port");
+            listener.set_nonblocking(true).unwrap();
+            let address = listener.local_addr().unwrap();
+            let (server, view) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                let accept = |until: std::time::Instant| loop {
+                    match listener.accept() {
+                        Ok((tcp, _)) => break Some(tcp),
+                        Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                            if std::time::Instant::now() >= until {
+                                break None;
+                            }
+                            std::thread::sleep(Duration::from_millis(10));
+                        }
+                        Err(err) => panic!("the local HTTPS server failed: {err}"),
+                    }
+                };
+                // No connection: the test gets no view.
+                let Some(tcp) = accept(std::time::Instant::now() + LOCAL_TIMEOUT) else {
+                    return;
+                };
+                tcp.set_nonblocking(false).unwrap();
+                tcp.set_read_timeout(Some(LOCAL_TIMEOUT)).unwrap();
+                tcp.set_write_timeout(Some(LOCAL_TIMEOUT)).unwrap();
+                let conn = ServerConnection::new(config).unwrap();
+                let mut tls = rustls::StreamOwned::new(conn, tcp);
+                let queries = usize::from(read_query(&mut tls));
+                if queries == 1 {
+                    let ok = b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\n\r\n";
+                    let _ = std::io::Write::write_all(&mut tls, ok);
+                    tls.conn.send_close_notify();
+                    let _ = std::io::Write::flush(&mut tls);
+                }
+                let conn = &tls.conn;
+                let group = conn.negotiated_key_exchange_group().map(|g| g.name());
+                let handshake = (conn.protocol_version(), group, conn.handshake_kind());
+                drop(tls);
+                let until = std::time::Instant::now() + LATE_CONNECTIONS;
+                let connections = 1 + std::iter::from_fn(|| accept(until)).count();
+                let _ = server.send(ServerView {
+                    handshake,
+                    queries,
+                    connections,
+                });
+            });
+            (address, view)
+        }
+
+        /// Reads an HTTP request: whether it is a POST request with the query
+        /// `SELECT 1` as its body.
+        fn read_query(tls: &mut impl std::io::Read) -> bool {
+            let mut request = Vec::new();
+            let mut buffer = [0; 4096];
+            let head = loop {
+                if let Some(at) = request.windows(4).position(|w| w == b"\r\n\r\n") {
+                    break at + 4;
+                }
+                match tls.read(&mut buffer) {
+                    Ok(len) if len > 0 => request.extend_from_slice(&buffer[..len]),
+                    _ => return false,
+                }
+            };
+            let text = String::from_utf8_lossy(&request[..head]).to_ascii_lowercase();
+            let Some(len) = text.lines().find_map(|line| {
+                line.strip_prefix("content-length:")
+                    .and_then(|len| len.trim().parse::<usize>().ok())
+            }) else {
+                return false;
+            };
+            while request.len() < head + len {
+                match tls.read(&mut buffer) {
+                    Ok(read) if read > 0 => request.extend_from_slice(&buffer[..read]),
+                    _ => return false,
+                }
+            }
+            text.starts_with("post ") && &request[head..] == b"SELECT 1"
+        }
+
+        /// The rustls error in the chain of `err`. An `std::io::Error` holds it
+        /// as its inner error, which `source()` skips.
+        fn tls_error<'a>(err: &'a (dyn StdError + 'static)) -> Option<&'a rustls::Error> {
+            if let Some(tls) = err.downcast_ref::<rustls::Error>() {
+                return Some(tls);
+            }
+            let inner = err
+                .downcast_ref::<std::io::Error>()
+                .and_then(|io| io.get_ref())
+                .and_then(|inner| tls_error(inner));
+            inner.or_else(|| err.source().and_then(tls_error))
+        }
+
+        /// The environment variable that turns on `handshakes_in_new_process`.
+        const HANDSHAKES_CHILD: &str = "CLICKHOUSE_TEST_TLS_HANDSHAKES_CHILD";
+
+        /// `Client::default()` completes a TLS handshake with each group of its
+        /// offer and with TLS 1.2 and each classical group, and then sends its
+        /// query. Only with the native root certificates: a new process of this
+        /// test binary gets the test certificate authority in `SSL_CERT_FILE`,
+        /// so that `Client::default()` trusts the local HTTPS server. The
+        /// WebPKI root certificates are fixed: no local server can have a
+        /// certificate that they trust.
+        #[cfg(feature = "rustls-tls-native-roots")]
+        #[tokio::test]
+        async fn client_default_completes_each_handshake() {
+            let (provider_name, _, _) = backend();
+            let ca_file = std::env::temp_dir().join(format!(
+                "clickhouse-rs-tls-test-ca-{}.pem",
+                std::process::id()
+            ));
+            std::fs::write(&ca_file, TEST_CA)
+                .expect("cannot write the test certificate authority to a file");
+            let path = module_path!().split_once("::").unwrap().1;
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .arg(format!("{path}::handshakes_in_new_process"))
+                .args(["--exact", "--ignored", "--nocapture", "--test-threads=1"])
+                .env(HANDSHAKES_CHILD, "1")
+                .env("SSL_CERT_FILE", &ca_file)
+                .env_remove("SSL_CERT_DIR")
+                .output()
+                .expect("cannot start this test binary again");
+            let _ = std::fs::remove_file(&ca_file);
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success() && stdout.contains("PQ-TLS-HANDSHAKES checked"),
+                "handshakes_in_new_process failed in a new process:\n{stdout}\n{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            // The CI step of the native root certificates requires this line.
+            println!("PQ-TLS-HANDSHAKES provider={provider_name} checked");
+        }
+
+        #[tokio::test]
+        #[ignore = "client_default_completes_each_handshake runs it in a new process"]
+        async fn handshakes_in_new_process() {
+            if std::env::var_os(HANDSHAKES_CHILD).is_none() {
+                eprintln!("Skipping test: client_default_completes_each_handshake runs it");
+                return;
+            }
+            let (provider_name, _, provider) = backend();
+            let default_offer = default_offer(provider_name, provider);
+            let mut cases = Vec::new();
+            for group in &default_offer.groups {
+                // A group with no key share: the server asks for it with a
+                // HelloRetryRequest.
+                let kind = if default_offer.key_shares.contains(group) {
+                    HandshakeKind::Full
+                } else {
+                    HandshakeKind::FullWithHelloRetryRequest
+                };
+                cases.push((
+                    &rustls::version::TLS13,
+                    ProtocolVersion::TLSv1_3,
+                    *group,
+                    kind,
+                ));
+            }
+            for group in &default_offer.groups {
+                if !is_hybrid(*group, provider_name) {
+                    cases.push((
+                        &rustls::version::TLS12,
+                        ProtocolVersion::TLSv1_2,
+                        *group,
+                        HandshakeKind::Full,
+                    ));
+                }
+            }
+            // A new client for each handshake, and one client for all of them,
+            // as an application keeps it. The client for all of them sends its
+            // later key shares for the group that a server selected before (a
+            // rustls client keeps it for each server name), so the kind of its
+            // handshake is not checked.
+            let shared = crate::Client::default();
+            let cases_len = cases.len();
+            for (version, version_name, group, kind) in cases {
+                for (client, kind) in [
+                    (crate::Client::default(), Some(kind)),
+                    (shared.clone(), None),
+                ] {
+                    let (address, server) = local_https_server(group, version);
+                    let query = client
+                        .with_url(format!("https://localhost:{}", address.port()))
+                        .query("SELECT 1")
+                        .execute();
+                    let result = tokio::time::timeout(LOCAL_TIMEOUT, query)
+                        .await
+                        .unwrap_or_else(|_| {
+                            panic!(
+                                "a query to a local HTTPS server that allows only {group:?} and \
+                                 {version_name:?} did not end in {LOCAL_TIMEOUT:?}"
+                            )
+                        });
+                    if let Err(err) = result {
+                        panic!(
+                            "Client::default() failed with a local HTTPS server that allows only \
+                             {group:?} and {version_name:?}: {err}"
+                        );
+                    }
+                    let mut view = server
+                        .recv_timeout(LOCAL_TIMEOUT)
+                        .expect("the local HTTPS server sent nothing (no connection, or it failed)");
+                    if kind.is_none() {
+                        view.handshake.2 = None;
+                    }
+                    let expected = ServerView {
+                        handshake: (Some(version_name), Some(group), kind),
+                        queries: 1,
+                        connections: 1,
+                    };
+                    assert_eq!(
+                        view, expected,
+                        "a local HTTPS server that allows only {group:?} and {version_name:?} saw \
+                         another handshake, query or number of connections"
+                    );
+                }
+            }
+
+            // A certificate that is not valid for the server name: the client
+            // refuses it after the key exchange.
+            let group = default_offer.key_shares[0];
+            let (address, server) = local_https_server(group, &rustls::version::TLS13);
+            let query = crate::Client::default()
+                .with_url(format!("https://127.0.0.1:{}", address.port()))
+                .query("SELECT 1")
+                .execute();
+            let result = tokio::time::timeout(LOCAL_TIMEOUT, query)
+                .await
+                .expect("a query to a local HTTPS server did not end");
+            let refused = match &result {
+                Err(crate::error::Error::Network(err)) => matches!(
+                    tls_error(err.as_ref()),
+                    Some(rustls::Error::InvalidCertificate(
+                        CertificateError::NotValidForName
+                            | CertificateError::NotValidForNameContext { .. }
+                    ))
+                ),
+                _ => false,
+            };
+            assert!(
+                refused,
+                "Client::default() did not refuse a certificate that is not valid for the server \
+                 name: {result:?}"
+            );
+            let view = server
+                .recv_timeout(LOCAL_TIMEOUT)
+                .expect("the local HTTPS server sent nothing (no connection, or it failed)");
+            assert!(
+                view.handshake.1 == Some(group) && view.queries == 0 && view.connections == 1,
+                "the local HTTPS server with a certificate that is not valid for the server name \
+                 saw {view:?}"
+            );
+
+            // After its handshakes, the client sets no process-wide default
+            // crypto provider of rustls, and keeps its offer (but for its key
+            // shares, as above).
+            assert!(
+                CryptoProvider::get_default().is_none(),
+                "Client::default() set the process-wide default crypto provider of rustls during \
+                 a handshake"
+            );
+            let hello = local_client_hello(shared, "Client::default() after its handshakes").await;
+            assert!(
+                offer_without_key_shares(&hello)
+                    == Some(Offer {
+                        key_shares: Vec::new(),
+                        ..default_offer
+                    }),
+                "Client::default() offers other TLS versions, groups, cipher suites or signature \
+                 schemes after its handshakes"
+            );
+            println!("PQ-TLS-HANDSHAKES checked ({} handshakes)", 2 * cases_len + 1);
+        }
+
         fn version_name(version: Option<ProtocolVersion>) -> String {
             match version {
                 Some(ProtocolVersion::TLSv1_3) => "TLSv1.3".to_owned(),
@@ -1863,6 +2338,26 @@ mod tests {
                 1,
                 "SELECT 1 made {} TLS handshakes, not 1",
                 handshakes.len()
+            );
+            // After the handshake, the client sets no process-wide default
+            // crypto provider of rustls (no other test of this module sets it
+            // in this process), and it keeps its offer (but for its key shares:
+            // a rustls client sends them for the group that a server selected
+            // before, when the server name is the same).
+            assert!(
+                CryptoProvider::get_default().is_none(),
+                "the process-wide default crypto provider of rustls is set after the handshake \
+                 (cloud={cloud})"
+            );
+            let hello = local_client_hello(client, "the client after the handshake").await;
+            assert!(
+                offer_without_key_shares(&hello)
+                    == Some(Offer {
+                        key_shares: Vec::new(),
+                        ..default_offer.clone()
+                    }),
+                "the client offers other TLS versions, groups, cipher suites or signature schemes \
+                 after the handshake (cloud={cloud})"
             );
 
             for (version, group, kind) in handshakes {
