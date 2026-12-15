@@ -474,6 +474,7 @@ mod tests {
         use tokio::{
             io::{AsyncReadExt, AsyncWriteExt},
             net::{TcpListener, TcpStream},
+            sync::oneshot,
         };
         use tower_service::Service;
 
@@ -1794,11 +1795,12 @@ mod tests {
         /// A local TLS server that allows only `group` and `version`. It
         /// completes the handshake of one connection, closes it, and sends the
         /// TLS version, the group and the kind of the handshake as the server
-        /// saw them.
+        /// saw them. The test awaits them (`server_view`), so that the tasks of
+        /// the client run while the server works.
         fn local_tls_server(
             group: NamedGroup,
             version: &'static SupportedProtocolVersion,
-        ) -> (SocketAddr, std::sync::mpsc::Receiver<Handshake>) {
+        ) -> (SocketAddr, oneshot::Receiver<Handshake>) {
             let mut provider = backend().2;
             provider.kx_groups.retain(|kx| kx.name() == group);
             let key =
@@ -1813,7 +1815,7 @@ mod tests {
             let listener =
                 std::net::TcpListener::bind("127.0.0.1:0").expect("cannot listen on a local port");
             let address = listener.local_addr().unwrap();
-            let (server, view) = std::sync::mpsc::channel();
+            let (server, view) = oneshot::channel();
             std::thread::spawn(move || {
                 let (mut tcp, _) = listener.accept().expect("the local TLS server failed");
                 tcp.set_read_timeout(Some(LOCAL_TIMEOUT)).unwrap();
@@ -1825,6 +1827,24 @@ mod tests {
                 let _ = server.send((conn.protocol_version(), group, conn.handshake_kind()));
             });
             (address, view)
+        }
+
+        /// What a local server thread sent, or `None` when it sent nothing in
+        /// `LOCAL_TIMEOUT`. The test awaits it and does not block: in the
+        /// runtime of the test (one thread), a task of the client (for example
+        /// a request in the background) runs only while the test awaits, and a
+        /// server counts the connections of such tasks too. A server thread
+        /// that ends without a view (it failed, or it got no connection) fails
+        /// the test.
+        async fn server_view<T>(view: oneshot::Receiver<T>) -> Option<T> {
+            match tokio::time::timeout(LOCAL_TIMEOUT, view).await {
+                Ok(Ok(view)) => Some(view),
+                Ok(Err(_)) => panic!(
+                    "the local server sent nothing: it got no connection, or it failed (see its \
+                     panic message)"
+                ),
+                Err(_) => None,
+            }
         }
 
         /// `RecordHandshakes` records the TLS version, the group that the server
@@ -1893,16 +1913,12 @@ mod tests {
                     .expect("a query to the local TLS server did not end")
                     .expect_err("the local TLS server sends no response");
                 // A client that does not connect leaves the server waiting.
-                let server_view = match server.recv_timeout(LOCAL_TIMEOUT) {
-                    Ok(view) => view,
-                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => panic!(
+                let server_view = server_view(server).await.unwrap_or_else(|| {
+                    panic!(
                         "the local TLS server that allows only {group:?} and {version_name:?} \
                          made no handshake in {LOCAL_TIMEOUT:?}"
-                    ),
-                    Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
-                        panic!("the local TLS server failed (see its panic message)")
-                    }
-                };
+                    )
+                });
                 let expected = (Some(version_name), Some(group), Some(kind));
                 assert_eq!(
                     server_view, expected,
@@ -2032,12 +2048,12 @@ jbNGiVDnedM+KOvPsN0KZE12EwbWRgPTs2kVo8NFcG4/0T9RRolEVGO3
             /// session tickets). It answers a request with the query `SELECT 1`
             /// with an empty `200 OK`, closes the connection, counts the
             /// connections that come in `LATE_CONNECTIONS` after that, and then
-            /// sends what it saw.
+            /// sends what it saw (the test awaits it with `server_view`).
             fn local_https_server(
                 group: NamedGroup,
                 version: &'static SupportedProtocolVersion,
                 (cert, key): (&str, &str),
-            ) -> (SocketAddr, std::sync::mpsc::Receiver<ServerView>) {
+            ) -> (SocketAddr, oneshot::Receiver<ServerView>) {
                 let mut provider = backend().2;
                 provider.kx_groups.retain(|kx| kx.name() == group);
                 let cert = CertificateDer::from_pem_slice(cert.as_bytes())
@@ -2057,7 +2073,7 @@ jbNGiVDnedM+KOvPsN0KZE12EwbWRgPTs2kVo8NFcG4/0T9RRolEVGO3
                     .expect("cannot listen on a local port");
                 listener.set_nonblocking(true).unwrap();
                 let address = listener.local_addr().unwrap();
-                let (server, view) = std::sync::mpsc::channel();
+                let (server, view) = oneshot::channel();
                 std::thread::spawn(move || {
                     let accept = |until: std::time::Instant| loop {
                         match listener.accept() {
@@ -2263,9 +2279,9 @@ jbNGiVDnedM+KOvPsN0KZE12EwbWRgPTs2kVo8NFcG4/0T9RRolEVGO3
                                  {group:?} and {version_name:?}: {err}"
                             );
                         }
-                        let mut view = server.recv_timeout(LOCAL_TIMEOUT).expect(
-                            "the local HTTPS server sent nothing (no connection, or it failed)",
-                        );
+                        let mut view = server_view(server).await.unwrap_or_else(|| {
+                            panic!("the local HTTPS server sent nothing in {LOCAL_TIMEOUT:?}")
+                        });
                         if kind.is_none() {
                             view.handshake.2 = None;
                         }
@@ -2327,9 +2343,9 @@ jbNGiVDnedM+KOvPsN0KZE12EwbWRgPTs2kVo8NFcG4/0T9RRolEVGO3
                         refused,
                         "Client::default() did not refuse {what} with its own error: {result:?}"
                     );
-                    let view = server.recv_timeout(LOCAL_TIMEOUT).expect(
-                        "the local HTTPS server sent nothing (no connection, or it failed)",
-                    );
+                    let view = server_view(server).await.unwrap_or_else(|| {
+                        panic!("the local HTTPS server sent nothing in {LOCAL_TIMEOUT:?}")
+                    });
                     assert!(
                         view.handshake.1 == Some(group)
                             && view.queries == 0
