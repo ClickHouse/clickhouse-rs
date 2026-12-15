@@ -183,18 +183,34 @@ jobs:
             echo "::error::The TLS handshake test did not do all its checks"
             exit 1
           fi
+          # client_hello_of_client_default prints the row of the table of backend() that it
+          # checked, after all its checks.
+          rows=$(grep -a -o 'PQ-TLS-TABLE provider=[^ ]* hybrid_support=[^ ]* checked' "$log" || true)
+          if [ "$rows" != 'PQ-TLS-TABLE provider=aws-lc-rs hybrid_support=yes checked' ]; then
+            echo "::error::client_hello_of_client_default did not check the aws-lc-rs row of the table"
+            exit 1
+          fi
 
-      # The tests of the same module that need no server, with ring (no hybrid support): the
-      # table of backend() in src/http_client.rs. The Cloud test skips here (no Cloud environment).
-      - name: TLS handshake (ring)
+      # The tests of the same module that need no server, with the other TLS features: ring (no
+      # hybrid support: the table of backend() in src/http_client.rs) and the native root
+      # certificates. The Cloud test skips here (no Cloud environment). Each run must check the
+      # row of the table of its provider.
+      - name: TLS handshake (other TLS features)
         if: ${{ !cancelled() && steps.cloud.conclusion != 'skipped' }}
         run: |
           set -o pipefail
-          cargo llvm-cov test --lib handshake:: --no-report --features rustls-tls-ring,rustls-tls-webpki-roots 2>&1 | tee "$RUNNER_TEMP/handshake-ring.log"
-          if ! grep -q 'client_hello_of_client_default \.\.\. .*ok' "$RUNNER_TEMP/handshake-ring.log"; then
-            echo "::error::client_hello_of_client_default did not run with ring"
-            exit 1
-          fi
+          check() {
+            log="$RUNNER_TEMP/handshake-${1//,/-}.log"
+            cargo llvm-cov test --lib handshake:: --no-report --features "$1" -- --nocapture 2>&1 | tee "$log"
+            rows=$(grep -a -o 'PQ-TLS-TABLE provider=[^ ]* hybrid_support=[^ ]* checked' "$log" || true)
+            if [ "$rows" != "PQ-TLS-TABLE provider=$2 hybrid_support=$3 checked" ]; then
+              echo "::error::client_hello_of_client_default did not check the $2 row of the table with the features $1"
+              exit 1
+            fi
+          }
+          check rustls-tls-ring,rustls-tls-webpki-roots ring no
+          check rustls-tls-ring,rustls-tls-native-roots ring no
+          check rustls-tls-aws-lc,rustls-tls-native-roots aws-lc-rs yes
 
       - run: cargo llvm-cov report --codecov --output-path codecov.json
       - uses: codecov/codecov-action@v5

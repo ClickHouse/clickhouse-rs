@@ -380,8 +380,9 @@ mod tests {
     /// Tests of the TLS handshake of the rustls connector. The `test-cloud` CI
     /// job runs the tests of this module (filter `handshake::`) with aws-lc-rs
     /// in its step "TLS handshake", which accepts only handshakes with a hybrid
-    /// group, and the tests that need no server with `ring` in its step
-    /// "TLS handshake (ring)".
+    /// group, and the tests that need no server with the other TLS features
+    /// (`ring`, and the native root certificates) in its step
+    /// "TLS handshake (other TLS features)".
     ///
     /// `cloud_tls13_key_exchange_group` runs only with
     /// `CLICKHOUSE_TEST_ENVIRONMENT=cloud`. It sends a query through the TLS
@@ -415,7 +416,9 @@ mod tests {
     /// `Client::default()`, random values aside. The setting of rustls for the
     /// whole process is its default crypto provider. It does not change a
     /// configuration with an explicit provider (`default_connector()` and this
-    /// test give the provider), and `Client::default()` must not change it.
+    /// test give the provider). In a new process of the test binary,
+    /// `process_default_in_new_process` checks that `Client::default()` does
+    /// not set that default and does not follow it.
     ///
     /// There are no such tests for `native-tls`: `hyper-tls` does not give the
     /// negotiated group. The `test-cloud` CI job uses `rustls-tls`.
@@ -458,7 +461,8 @@ mod tests {
         /// A Cloud service can need some time to wake up.
         const QUERY_TIMEOUT: Duration = Duration::from_secs(120);
 
-        /// The time for a query to a local listener.
+        /// The time for a query to a local listener, with the connections that
+        /// come after the query.
         const LOCAL_TIMEOUT: Duration = Duration::from_secs(10);
 
         /// The time that the tests wait, after a query, for a connection that
@@ -925,10 +929,6 @@ mod tests {
         /// client of the Cloud test, sent to a local listener.
         #[tokio::test]
         async fn client_hello_of_client_default() {
-            // No other test of this binary sets the process-wide default
-            // crypto provider of rustls.
-            let process_default = || CryptoProvider::get_default().map(Arc::as_ptr);
-            let process_default_before = process_default();
             let (provider_name, hybrid, provider) = backend();
             let default_offer = default_offer(provider_name, provider);
             let offers_hybrid = default_offer
@@ -998,12 +998,75 @@ mod tests {
                 shape_of_default.is_some() && shape_of_default == shape(&recording_hello),
                 "the client of the Cloud test sends another ClientHello than Client::default()"
             );
-            // A change of the default provider changes the TLS settings of the
-            // other rustls clients of the process.
+
+            // The checks of the process-wide default crypto provider of rustls
+            // run in a new process of this test binary: in this process,
+            // another test can set the default first.
+            let path = module_path!().split_once("::").unwrap().1;
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .arg(format!("{path}::process_default_in_new_process"))
+                .args(["--exact", "--nocapture", "--test-threads=1"])
+                .env(PROCESS_DEFAULT_CHILD, "1")
+                .output()
+                .expect("cannot start this test binary again");
+            let stdout = String::from_utf8_lossy(&output.stdout);
             assert!(
-                process_default() == process_default_before,
-                "Client::default() changed the process-wide default crypto provider of rustls"
+                output.status.success() && stdout.contains("PQ-TLS-PROCESS-DEFAULT checked"),
+                "process_default_in_new_process failed in a new process:\n{stdout}\n{}",
+                String::from_utf8_lossy(&output.stderr)
             );
+
+            // The CI steps require this line: the row of the table that the
+            // test checked, after all its checks.
+            println!(
+                "PQ-TLS-TABLE provider={provider_name} hybrid_support={} checked",
+                if hybrid { "yes" } else { "no" }
+            );
+        }
+
+        /// The environment variable that turns on
+        /// `process_default_in_new_process`.
+        const PROCESS_DEFAULT_CHILD: &str = "CLICKHOUSE_TEST_TLS_PROCESS_DEFAULT_CHILD";
+
+        /// `client_hello_of_client_default` runs this test in a new process of
+        /// this test binary, so that no other test sets the process-wide
+        /// default crypto provider of rustls first. `Client::default()` must
+        /// not set that default (it changes the TLS settings of the other
+        /// rustls clients of the process), and it must not follow a default
+        /// that the application sets: it gives the provider of its features.
+        #[tokio::test]
+        async fn process_default_in_new_process() {
+            if std::env::var_os(PROCESS_DEFAULT_CHILD).is_none() {
+                return;
+            }
+            let (provider_name, _, provider) = backend();
+            let default_offer = default_offer(provider_name, provider);
+            assert!(
+                CryptoProvider::get_default().is_none(),
+                "the process-wide default crypto provider of rustls is set before the test"
+            );
+            local_client_hello(crate::Client::default(), "Client::default()").await;
+            assert!(
+                CryptoProvider::get_default().is_none(),
+                "Client::default() set the process-wide default crypto provider of rustls"
+            );
+
+            // An application sets a default that has only X25519.
+            let mut classical = backend().2;
+            classical
+                .kx_groups
+                .retain(|group| group.name() == NamedGroup::X25519);
+            classical
+                .install_default()
+                .expect("cannot set the process-wide default crypto provider of rustls");
+            let hello = local_client_hello(crate::Client::default(), "Client::default()").await;
+            assert!(
+                offer(&hello).is_some_and(|offer| offer == default_offer),
+                "Client::default() follows the process-wide default crypto provider of rustls: \
+                 with a default that has only X25519, it offers {:?}",
+                offer(&hello).map(|offer| offer.groups)
+            );
+            println!("PQ-TLS-PROCESS-DEFAULT checked");
         }
 
         #[test]
