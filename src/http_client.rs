@@ -378,9 +378,10 @@ mod tests {
     }
 
     /// Tests of the TLS handshake of the rustls connector. The `test-cloud` CI
-    /// job runs the tests of this module (filter `handshake::`) with aws-lc-rs,
-    /// and the tests that need no server also with `ring`: its Cloud step
-    /// accepts only handshakes with a hybrid group.
+    /// job runs the tests of this module (filter `handshake::`) with aws-lc-rs
+    /// in its step "TLS handshake", which accepts only handshakes with a hybrid
+    /// group, and the tests that need no server with `ring` in its step
+    /// "TLS handshake (ring)".
     ///
     /// `cloud_tls13_key_exchange_group` runs only with
     /// `CLICKHOUSE_TEST_ENVIRONMENT=cloud`. It sends a query through the TLS
