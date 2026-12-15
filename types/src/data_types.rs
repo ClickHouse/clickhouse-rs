@@ -1036,6 +1036,8 @@ fn parse_enum_values_map(input: &str) -> Result<HashMap<i16, String>, TypesError
     let mut parsing_name = true; // false when parsing the index
     let mut char_escaped = false; // we should ignore escaped ticks
     let mut start_index = 1; // Skip the first '
+    let mut first_number: Option<i16> = None; // explicit number of the first element
+    let mut unnumbered = 0; // elements after the first one without a number
 
     let mut i = 1;
     let input_bytes = input.as_bytes();
@@ -1051,20 +1053,55 @@ fn parse_enum_values_map(input: &str) -> Result<HashMap<i16, String>, TypesError
                 let name = unescape_enum_name(name_bytes, &input[start_index..i])?;
                 names.push(name);
 
-                // Skip ` = ` and the first digit, as it will always have at least one
-                if i + 4 >= input_bytes.len() {
-                    return Err(TypesError::TypeParsingError(format!(
-                        "Invalid Enum format - expected ` = ` after name, input: {input}",
-                    )));
+                if input_bytes.get(i + 1..i + 4) != Some(b" = ") {
+                    // No ` = <number>` after the name. As ClickHouse does, assign
+                    // the base (the first element's explicit number, or 1)
+                    // plus the position of the element.
+                    let position = names.len() - 1;
+                    if position > 0 {
+                        unnumbered += 1;
+                    }
+                    let index = i16::try_from(position)
+                        .ok()
+                        .and_then(|position| first_number.unwrap_or(1).checked_add(position))
+                        .ok_or_else(|| {
+                            TypesError::TypeParsingError(format!(
+                                "Invalid Enum format - auto-assigned index overflows, input: {input}"
+                            ))
+                        })?;
+                    indices.push(index);
+                    if i + 1 == input_bytes.len() {
+                        check_enum_forms(unnumbered, names.len(), input)?;
+                        return Ok(indices.into_iter().zip(names).collect());
+                    }
+                    if input_bytes.get(i + 1..i + 4) != Some(b", '") {
+                        return Err(TypesError::TypeParsingError(format!(
+                            "Invalid Enum format - expected ` = ` or `, '` after name, input: {input}",
+                        )));
+                    }
+                    // Skip `, ` and the opening tick of the next name
+                    i += 3;
+                    start_index = i + 1;
+                    char_escaped = false;
+                } else {
+                    // Skip ` = ` and the first digit, as it will always have at least one
+                    if i + 4 >= input_bytes.len() {
+                        return Err(TypesError::TypeParsingError(format!(
+                            "Invalid Enum format - expected ` = ` after name, input: {input}",
+                        )));
+                    }
+                    i += 4;
+                    start_index = i;
+                    parsing_name = false;
                 }
-                i += 4;
-                start_index = i;
-                parsing_name = false;
             }
         }
         // Parsing the index, skipping next iterations until the first non-digit one
         else if input_bytes[i] < b'0' || input_bytes[i] > b'9' {
             let index = parse_enum_index(&input_bytes[start_index..i], input)?;
+            if indices.is_empty() {
+                first_number = Some(index);
+            }
             indices.push(index);
 
             // the char at this index should be comma
@@ -1095,11 +1132,23 @@ fn parse_enum_values_map(input: &str) -> Result<HashMap<i16, String>, TypesError
                 .join(", "),
         )));
     }
+    check_enum_forms(unnumbered, names.len(), input)?;
 
     Ok(indices
         .into_iter()
         .zip(names)
         .collect::<HashMap<i16, String>>())
+}
+
+/// ClickHouse requires all elements after the first one to have the same form:
+/// either all `'name' = number`, or all `'name'`.
+fn check_enum_forms(unnumbered: usize, total: usize, input: &str) -> Result<(), TypesError> {
+    if unnumbered != 0 && unnumbered != total - 1 {
+        return Err(TypesError::TypeParsingError(format!(
+            "Invalid Enum format - all elements after the first one must either have a number or not, input: {input}",
+        )));
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -1912,6 +1961,70 @@ mod tests {
                 HashMap::from([(0, "foo".to_string()), (42, "".to_string())])
             )
         );
+
+        // Elements without a number get the first element's number (or 1) plus their position
+        assert_eq!(
+            DataTypeNode::new("Enum8('a', 'b')").unwrap(),
+            DataTypeNode::Enum(
+                EnumType::Enum8,
+                HashMap::from([(1, "a".to_string()), (2, "b".to_string())])
+            )
+        );
+        assert_eq!(
+            DataTypeNode::new("Enum8('a' = 5, 'b')").unwrap(),
+            DataTypeNode::Enum(
+                EnumType::Enum8,
+                HashMap::from([(5, "a".to_string()), (6, "b".to_string())])
+            )
+        );
+        assert_eq!(
+            DataTypeNode::new("Enum8('a', 'b' = 5)").unwrap(),
+            DataTypeNode::Enum(
+                EnumType::Enum8,
+                HashMap::from([(1, "a".to_string()), (5, "b".to_string())])
+            )
+        );
+        assert_eq!(
+            DataTypeNode::new("Enum8('a' = -3, 'b')").unwrap(),
+            DataTypeNode::Enum(
+                EnumType::Enum8,
+                HashMap::from([(-3, "a".to_string()), (-2, "b".to_string())])
+            )
+        );
+        assert_eq!(
+            DataTypeNode::new("Enum16('a')").unwrap(),
+            DataTypeNode::Enum(EnumType::Enum16, HashMap::from([(1, "a".to_string())]))
+        );
+        assert_eq!(
+            DataTypeNode::new("Nullable(Enum8('a', 'b'))").unwrap(),
+            DataTypeNode::Nullable(Box::new(DataTypeNode::Enum(
+                EnumType::Enum8,
+                HashMap::from([(1, "a".to_string()), (2, "b".to_string())])
+            )))
+        );
+        for (input, first) in [
+            ("Enum8('a', 'b', 'c')", 1),
+            ("Enum8('a' = -3, 'b', 'c')", -3),
+        ] {
+            assert_eq!(
+                DataTypeNode::new(input).unwrap(),
+                DataTypeNode::Enum(
+                    EnumType::Enum8,
+                    HashMap::from([
+                        (first, "a".to_string()),
+                        (first + 1, "b".to_string()),
+                        (first + 2, "c".to_string())
+                    ])
+                )
+            );
+        }
+        // Lists that mix both forms after the first element
+        assert!(DataTypeNode::new("Enum8('a', 'b' = 5, 'c')").is_err());
+        assert!(DataTypeNode::new("Enum8('a', 'b', 'c' = 10)").is_err());
+        assert!(DataTypeNode::new("Enum8('a' = 5, 'b', 'c' = 10, 'd')").is_err());
+        assert!(DataTypeNode::new("Enum16('a' = 32767, 'b')").is_err());
+        assert!(DataTypeNode::new("Enum8('a', 'b', )").is_err());
+        assert!(DataTypeNode::new("Enum8('a)").is_err());
 
         assert!(DataTypeNode::new("Enum()").is_err());
         assert!(DataTypeNode::new("Enum8()").is_err());
