@@ -505,6 +505,28 @@ mod tests {
     }
 
     #[test]
+    fn insert_metadata_query_requests_full_describe_output() {
+        // These settings change the columns or the rows of `DESCRIBE TABLE`.
+        let client = Client::default()
+            .with_url("http://localhost:8123")
+            .with_setting("describe_compact_output", "1")
+            .with_setting("describe_include_virtual_columns", "1")
+            .with_setting("describe_include_subcolumns", "1");
+
+        let query = client.insert_metadata_query("foo");
+
+        for setting in [
+            "describe_compact_output",
+            "describe_include_virtual_columns",
+            "describe_include_subcolumns",
+        ] {
+            assert_eq!(query.client.get_setting(setting), Some("0"), "{setting}");
+            // The client itself (and so the `INSERT`) keeps its settings.
+            assert_eq!(client.get_setting(setting), Some("1"), "{setting}");
+        }
+    }
+
+    #[test]
     fn insert_metadata_query_preserves_generated_query_ids() {
         for query_id in [None, Some("")] {
             let mut client = Client::default();
