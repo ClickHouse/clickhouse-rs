@@ -1150,9 +1150,12 @@ mod tests {
             }
 
             // The CI steps require this line: the row of the table that the
-            // test checked, after all its checks.
+            // test checked, after all its checks. Each line that the CI steps
+            // read starts with a newline in the same `println!`, so that it
+            // starts a line also when the test harness writes the result of
+            // another test at the same time.
             println!(
-                "PQ-TLS-TABLE provider={provider_name} hybrid_support={} checked",
+                "\nPQ-TLS-TABLE provider={provider_name} hybrid_support={} checked",
                 if hybrid { "yes" } else { "no" }
             );
         }
@@ -2176,7 +2179,7 @@ jbNGiVDnedM+KOvPsN0KZE12EwbWRgPTs2kVo8NFcG4/0T9RRolEVGO3
                     String::from_utf8_lossy(&output.stderr)
                 );
                 // The CI step of the native root certificates requires this line.
-                println!("PQ-TLS-HANDSHAKES provider={provider_name} checked");
+                println!("\nPQ-TLS-HANDSHAKES provider={provider_name} checked");
             }
 
             #[tokio::test]
@@ -2401,7 +2404,7 @@ jbNGiVDnedM+KOvPsN0KZE12EwbWRgPTs2kVo8NFcG4/0T9RRolEVGO3
             for (version, group, _) in &handshakes {
                 let group = group.map_or_else(|| "unknown".to_owned(), |g| format!("{g:?}"));
                 println!(
-                    "PQ-TLS protocol=https tls={} group={group} \
+                    "\nPQ-TLS protocol=https tls={} group={group} \
                      hybrid_support={hybrid_support} stack=rustls 0.23 {provider_name} \
                      cloud={cloud} strict={}",
                     version_name(*version),
@@ -2492,7 +2495,7 @@ jbNGiVDnedM+KOvPsN0KZE12EwbWRgPTs2kVo8NFcG4/0T9RRolEVGO3
             }
             // The CI step requires this line: a test that returns early
             // (after the PQ-TLS line, before the checks) passes too.
-            println!("PQ-TLS-RESULT cloud_tls13_key_exchange_group passed");
+            println!("\nPQ-TLS-RESULT cloud_tls13_key_exchange_group passed");
         }
     }
 }
