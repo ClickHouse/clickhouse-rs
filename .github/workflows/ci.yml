@@ -163,16 +163,24 @@ jobs:
         run: |
           set -o pipefail
           cargo llvm-cov test --lib handshake:: --no-report --features rustls-tls -- --nocapture 2>&1 | tee "$RUNNER_TEMP/handshake.log"
-          # The tests of http_client::tests::handshake print a PQ-TLS line for each handshake with
-          # the service. No line: the test did not run. Each line must show TLS 1.3 and a hybrid
-          # post-quantum (ML-KEM) group.
-          lines=$(grep -o 'PQ-TLS protocol=.*' "$RUNNER_TEMP/handshake.log" || true)
-          if [ -z "$lines" ]; then
-            echo "::error::No PQ-TLS line: the TLS handshake test did not run"
+          # The test cloud_tls13_key_exchange_group prints a PQ-TLS record for each handshake with
+          # the service (the query must use one), and a PQ-TLS-RESULT line after all its checks.
+          # The record must have its fixed form, with TLS 1.3 and a hybrid post-quantum (ML-KEM)
+          # group. A record in another form, or a second record, fails the step.
+          log="$RUNNER_TEMP/handshake.log"
+          records=$(grep -a -o 'PQ-TLS protocol=' "$log" | wc -l || true)
+          hybrid=$(grep -a -c -E 'PQ-TLS protocol=https tls=TLSv1\.3 group=(X25519|secp256r1|secp384r1)MLKEM[0-9]+ hybrid_support=yes stack=rustls 0\.23 aws-lc-rs cloud=[a-z0-9/-]+ strict=1$' "$log" || true)
+          results=$(grep -a -c 'PQ-TLS-RESULT cloud_tls13_key_exchange_group passed' "$log" || true)
+          if [ "$records" -eq 0 ]; then
+            echo "::error::No PQ-TLS record: the TLS handshake test did not run"
             exit 1
           fi
-          if printf '%s\n' "$lines" | grep -vE ' tls=TLSv1\.3 group=(X25519|secp256r1|secp384r1)MLKEM[0-9]+ '; then
-            echo "::error::A TLS handshake did not use TLS 1.3 with a hybrid post-quantum group"
+          if [ "$records" -ne 1 ] || [ "$hybrid" -ne 1 ]; then
+            echo "::error::$records PQ-TLS records, $hybrid with TLS 1.3 and a hybrid post-quantum group: one handshake with a hybrid group is required"
+            exit 1
+          fi
+          if [ "$results" -ne 1 ]; then
+            echo "::error::The TLS handshake test did not do all its checks"
             exit 1
           fi
 

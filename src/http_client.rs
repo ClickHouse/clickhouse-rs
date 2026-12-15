@@ -401,13 +401,20 @@ mod tests {
     /// The group of one handshake cannot show the offer of the client, so
     /// `client_hello_of_client_default` (no server) checks the fixed table of
     /// `backend()` against the default offer of the provider, and compares the
-    /// TLS versions, the supported groups and the key share groups of the first
-    /// `ClientHello` of `Client::default()` (sent to a local listener) with the
-    /// ones of a rustls client with the default settings of the provider. It
-    /// requires `X25519` (the classical fallback) in the offer, and a key share
-    /// for `X25519MLKEM768` when the provider has hybrid support. The client of
-    /// the Cloud test must send the same `ClientHello` as `Client::default()`,
-    /// random values aside.
+    /// TLS versions, the supported groups, the key share groups, the cipher
+    /// suites and the signature schemes of the first `ClientHello` of
+    /// `Client::default()` (sent to a local listener) with the ones of a
+    /// rustls client with the default settings of the provider. It requires
+    /// `X25519` (the classical fallback) in the offer, and a key share for
+    /// `X25519MLKEM768` when the provider has hybrid support. For one query,
+    /// `Client::default()` must make exactly one connection to a local
+    /// listener that closes the connection after the `ClientHello`, and to one
+    /// that answers with a `handshake_failure` alert: a client that tries again
+    /// after a TLS error (with other settings, or with no TLS) fails. The
+    /// client of the Cloud test must send the same `ClientHello` as
+    /// `Client::default()`, random values aside. rustls has no setting for the
+    /// whole process that changes a configuration with an explicit provider
+    /// (`default_connector()` and this test give the provider).
     ///
     /// There are no such tests for `native-tls`: `hyper-tls` does not give the
     /// negotiated group. The `test-cloud` CI job uses `rustls-tls`.
@@ -420,13 +427,14 @@ mod tests {
         use hyper_rustls::{HttpsConnector, MaybeHttpsStream};
         use hyper_util::client::legacy::connect::HttpConnector;
         use rustls::{
-            ClientConfig, ClientConnection, HandshakeKind, NamedGroup, ProtocolVersion,
-            RootCertStore, crypto::CryptoProvider, pki_types::ServerName,
+            CipherSuite, ClientConfig, ClientConnection, HandshakeKind, NamedGroup,
+            ProtocolVersion, RootCertStore, SignatureScheme, crypto::CryptoProvider,
+            pki_types::ServerName,
         };
         use std::{
             env::VarError,
             future::Future,
-            pin::Pin,
+            pin::{Pin, pin},
             sync::{
                 Arc, Mutex,
                 atomic::{AtomicUsize, Ordering},
@@ -434,7 +442,10 @@ mod tests {
             task::{Context, Poll},
             time::Duration,
         };
-        use tokio::{io::AsyncReadExt, net::TcpListener};
+        use tokio::{
+            io::{AsyncReadExt, AsyncWriteExt},
+            net::{TcpListener, TcpStream},
+        };
         use tower_service::Service;
 
         type Handshake = (
@@ -454,6 +465,20 @@ mod tests {
             NamedGroup::X25519MLKEM768,
             NamedGroup::secp256r1MLKEM768,
             NamedGroup::secp384r1MLKEM1024,
+        ];
+
+        /// The classical groups (no post-quantum part).
+        const CLASSICAL_GROUPS: [NamedGroup; 10] = [
+            NamedGroup::X25519,
+            NamedGroup::X448,
+            NamedGroup::secp256r1,
+            NamedGroup::secp384r1,
+            NamedGroup::secp521r1,
+            NamedGroup::FFDHE2048,
+            NamedGroup::FFDHE3072,
+            NamedGroup::FFDHE4096,
+            NamedGroup::FFDHE6144,
+            NamedGroup::FFDHE8192,
         ];
 
         /// Wraps the connector, counts the connection attempts, and records the
@@ -494,11 +519,18 @@ mod tests {
             }
         }
 
-        /// The crypto provider that `default_connector()` selects: its name,
-        /// whether it offers a hybrid post-quantum group such as
-        /// `X25519MLKEM768` by default (a fixed table, which
-        /// `client_hello_of_client_default` checks), and the provider with its
-        /// default settings.
+        /// The crypto provider that `default_connector()` selects (with the
+        /// same `cfg`): its name, whether it offers a hybrid post-quantum
+        /// group such as `X25519MLKEM768` by default, and the provider with
+        /// its default settings.
+        ///
+        /// The second value is a fixed table, which `client_hello_of_client_default`
+        /// checks against the default offer of the provider. Its rows hold for
+        /// each rustls release that `Cargo.toml` allows (0.23.48 and later
+        /// 0.23 releases). When a rustls release changes the default groups of
+        /// a provider, the test fails: update the row, and set the rustls
+        /// version in `Cargo.toml` to that release, so that the row holds for
+        /// each build.
         #[cfg(feature = "rustls-tls-aws-lc")]
         fn backend() -> (&'static str, bool, CryptoProvider) {
             (
@@ -509,9 +541,24 @@ mod tests {
         }
 
         #[allow(deprecated)]
-        #[cfg(not(feature = "rustls-tls-aws-lc"))]
+        #[cfg(all(feature = "rustls-tls-ring", not(feature = "rustls-tls-aws-lc")))]
         fn backend() -> (&'static str, bool, CryptoProvider) {
             ("ring", false, rustls::crypto::ring::default_provider())
+        }
+
+        /// Whether a group is a hybrid post-quantum group (`true`) or a
+        /// classical group (`false`). A group that this test does not know
+        /// fails the test: it is not a "no" of the table of `backend()`.
+        fn is_hybrid(group: NamedGroup, provider_name: &str) -> bool {
+            if HYBRID_GROUPS.contains(&group) {
+                return true;
+            }
+            assert!(
+                CLASSICAL_GROUPS.contains(&group),
+                "{group:?} (of the {provider_name} provider) is not a hybrid or a classical group \
+                 of this test: update the groups of this test and the table of backend()"
+            );
+            false
         }
 
         /// What a `ClientHello` offers.
@@ -520,6 +567,8 @@ mod tests {
             versions: Vec<ProtocolVersion>,
             groups: Vec<NamedGroup>,
             key_shares: Vec<NamedGroup>,
+            cipher_suites: Vec<CipherSuite>,
+            signature_schemes: Vec<SignatureScheme>,
         }
 
         /// The `ClientHello` message at the start of the TLS records of a
@@ -575,7 +624,7 @@ mod tests {
             let len = byte(&mut input).map(u16::from);
             vector(&mut input, len)?; // the session ID
             let len = number(&mut input);
-            vector(&mut input, len)?; // the cipher suites
+            let mut suites = vector(&mut input, len)?;
             let len = byte(&mut input).map(u16::from);
             vector(&mut input, len)?; // the compression methods
             let len = number(&mut input);
@@ -585,12 +634,29 @@ mod tests {
                 versions: Vec::new(),
                 groups: Vec::new(),
                 key_shares: Vec::new(),
+                cipher_suites: Vec::new(),
+                signature_schemes: Vec::new(),
             };
+            while !suites.is_empty() {
+                offer
+                    .cipher_suites
+                    .push(CipherSuite::from(number(&mut suites)?));
+            }
             while !extensions.is_empty() {
                 let kind = number(&mut extensions)?;
                 let len = number(&mut extensions);
                 let mut data = vector(&mut extensions, len)?;
                 match kind {
+                    // signature_algorithms
+                    13 => {
+                        let len = number(&mut data);
+                        let mut list = vector(&mut data, len)?;
+                        while !list.is_empty() {
+                            offer
+                                .signature_schemes
+                                .push(SignatureScheme::from(number(&mut list)?));
+                        }
+                    }
                     // supported_groups
                     10 => {
                         let len = number(&mut data);
@@ -708,38 +774,113 @@ mod tests {
             crate::Client::with_http_client(build_http_client(connector))
         }
 
-        /// The `ClientHello` message that a client sends for a query to a
-        /// local listener, with the server name `localhost`.
-        async fn local_client_hello(client: crate::Client) -> Option<Vec<u8>> {
-            let listener = TcpListener::bind("127.0.0.1:0").await.ok()?;
-            let url = format!("https://localhost:{}", listener.local_addr().ok()?.port());
-            let hello = async {
-                let (mut tcp, _) = listener.accept().await.ok()?;
-                let mut records = Vec::new();
-                let mut buffer = [0; 4096];
-                loop {
-                    if let Some(hello) = client_hello(&records) {
-                        // The connection closes here, and the query fails.
-                        return Some(hello);
-                    }
-                    let len = tcp.read(&mut buffer).await.ok()?;
-                    if len == 0 {
-                        return None;
-                    }
-                    records.extend_from_slice(&buffer[..len]);
+        /// How the local listener ends a connection after its `ClientHello`.
+        #[derive(Clone, Copy, Debug)]
+        enum Stop {
+            /// It closes the connection.
+            Close,
+            /// It sends a fatal `handshake_failure` alert, then closes the
+            /// connection.
+            Alert,
+        }
+
+        /// The `ClientHello` message at the start of a connection, or `None`
+        /// if the connection sends no `ClientHello` (a connection with no TLS,
+        /// or one that ends before). Then the connection ends as `stop` says.
+        async fn read_client_hello(mut tcp: TcpStream, stop: Stop) -> Option<Vec<u8>> {
+            let mut records = Vec::new();
+            let mut buffer = [0; 4096];
+            let hello = loop {
+                if let Some(hello) = client_hello(&records) {
+                    break Some(hello);
+                }
+                match tcp.read(&mut buffer).await {
+                    Ok(len) if len > 0 => records.extend_from_slice(&buffer[..len]),
+                    _ => break None,
                 }
             };
-            let client = client.with_url(url);
-            let query = client.query("SELECT 1").fetch_one::<u8>();
-            let (hello, _) =
-                tokio::time::timeout(LOCAL_TIMEOUT, async { tokio::join!(hello, query) })
-                    .await
-                    .ok()?;
+            if let Stop::Alert = stop {
+                // An alert record (21) of TLS 1.2 (3, 3): fatal (2), handshake_failure (40).
+                let _ = tcp.write_all(&[21, 3, 3, 0, 2, 2, 40]).await;
+                let _ = tcp.shutdown().await;
+            }
             hello
         }
 
-        /// The offer of a rustls client with the default settings of the provider.
-        fn default_offer(provider: CryptoProvider) -> Offer {
+        /// The connections that a client makes for one query to a local
+        /// listener with the server name `localhost`: the `ClientHello`
+        /// message of each connection, or `None` for a connection that sends
+        /// none. The listener ends each connection after its `ClientHello` as
+        /// `stop` says, so the query fails. When the query ends, the test
+        /// makes one more connection (a marker), and the listener accepts all
+        /// connections before the marker: the queue of a listener is in order.
+        async fn local_client_hellos(client: crate::Client, stop: Stop) -> Vec<Option<Vec<u8>>> {
+            let listener = TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("cannot listen on a local port");
+            let address = listener.local_addr().unwrap();
+            let client = client.with_url(format!("https://localhost:{}", address.port()));
+            let connections = async {
+                let mut query = pin!(client.query("SELECT 1").fetch_one::<u8>());
+                let mut readers = Vec::new();
+                let mut marker = None;
+                loop {
+                    tokio::select! {
+                        _ = &mut query, if marker.is_none() => {
+                            let tcp = TcpStream::connect(address)
+                                .await
+                                .expect("cannot connect to the local listener");
+                            marker = Some((tcp.local_addr().unwrap(), tcp));
+                        }
+                        accepted = listener.accept() => {
+                            let (tcp, peer) = accepted.expect("the local listener failed");
+                            if marker.as_ref().is_some_and(|(marker, _)| *marker == peer) {
+                                break;
+                            }
+                            readers.push(tokio::spawn(read_client_hello(tcp, stop)));
+                        }
+                    }
+                }
+                // A connection that sends nothing, and stays open, counts too.
+                let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
+                let mut hellos = Vec::new();
+                for mut reader in readers {
+                    match tokio::time::timeout_at(deadline, &mut reader).await {
+                        Ok(hello) => hellos.push(hello.unwrap()),
+                        Err(_) => {
+                            reader.abort();
+                            hellos.push(None);
+                        }
+                    }
+                }
+                hellos
+            };
+            tokio::time::timeout(LOCAL_TIMEOUT, connections)
+                .await
+                .unwrap_or_else(|_| {
+                    panic!("a query to a local listener did not end in {LOCAL_TIMEOUT:?}")
+                })
+        }
+
+        /// The `ClientHello` message of a client for a query to a local
+        /// listener that closes the connection after it. The client must make
+        /// exactly one connection.
+        async fn local_client_hello(client: crate::Client, name: &str) -> Vec<u8> {
+            let hellos = local_client_hellos(client, Stop::Close).await;
+            assert_eq!(
+                hellos.len(),
+                1,
+                "{name} made {} connections for one query to a local listener, not 1",
+                hellos.len()
+            );
+            let hello = hellos.into_iter().next().flatten();
+            hello.unwrap_or_else(|| panic!("{name} sent no ClientHello to a local listener"))
+        }
+
+        /// The offer of a rustls client with the default settings of the
+        /// provider. Each of its groups must be a hybrid or a classical group
+        /// of this test.
+        fn default_offer(provider_name: &str, provider: CryptoProvider) -> Offer {
             let offer = default_config(provider)
                 .and_then(|config| first_flight(config, "localhost"))
                 .and_then(|records| client_hello(&records))
@@ -750,9 +891,14 @@ mod tests {
                     && offer
                         .key_shares
                         .iter()
-                        .all(|group| offer.groups.contains(group)),
+                        .all(|group| offer.groups.contains(group))
+                    && !offer.cipher_suites.is_empty()
+                    && !offer.signature_schemes.is_empty(),
                 "a default rustls client offers {offer:?}"
             );
+            for group in &offer.groups {
+                is_hybrid(*group, provider_name);
+            }
             offer
         }
 
@@ -762,11 +908,11 @@ mod tests {
         #[tokio::test]
         async fn client_hello_of_client_default() {
             let (provider_name, hybrid, provider) = backend();
-            let default_offer = default_offer(provider);
+            let default_offer = default_offer(provider_name, provider);
             let offers_hybrid = default_offer
                 .groups
                 .iter()
-                .any(|group| HYBRID_GROUPS.contains(group));
+                .any(|group| is_hybrid(*group, provider_name));
             assert_eq!(
                 offers_hybrid, hybrid,
                 "a default rustls client of the {provider_name} provider offers {:?}: \
@@ -780,15 +926,25 @@ mod tests {
                  which has no X25519MLKEM768"
             );
 
-            let client_hello = local_client_hello(crate::Client::default())
-                .await
-                .expect("Client::default() sent no ClientHello to a local listener");
+            let client_hello =
+                local_client_hello(crate::Client::default(), "Client::default()").await;
+            // A client that tries again after a TLS error (with other
+            // settings, or with no TLS) makes more than one connection.
+            let alerted = local_client_hellos(crate::Client::default(), Stop::Alert).await;
+            assert_eq!(
+                alerted.len(),
+                1,
+                "Client::default() made {} connections for one query to a local listener that \
+                 answers with a handshake_failure alert, not 1",
+                alerted.len()
+            );
             let client_offer =
                 offer(&client_hello).expect("cannot read the ClientHello of Client::default()");
             assert_eq!(
                 client_offer, default_offer,
-                "Client::default() offers other TLS versions or key exchange groups than a \
-                 default rustls client of the {provider_name} provider"
+                "Client::default() offers other TLS versions, key exchange groups, cipher \
+                 suites or signature schemes than a default rustls client of the \
+                 {provider_name} provider"
             );
             // The groups that a server selects: the classical fallback, and the
             // hybrid group where the provider has it by default.
@@ -810,9 +966,11 @@ mod tests {
             // send the same `ClientHello` as `Client::default()`.
             let attempts = Arc::new(AtomicUsize::new(0));
             let handshakes = Arc::new(Mutex::new(Vec::new()));
-            let recording_hello = local_client_hello(recording_client(&attempts, &handshakes))
-                .await
-                .expect("the client of this test sent no ClientHello to a local listener");
+            let recording_hello = local_client_hello(
+                recording_client(&attempts, &handshakes),
+                "the client of the Cloud test",
+            )
+            .await;
             let shape_of_default = shape(&client_hello);
             assert!(
                 shape_of_default.is_some() && shape_of_default == shape(&recording_hello),
@@ -845,6 +1003,44 @@ mod tests {
                     .key_shares
                     .iter()
                     .all(|group| offer.groups.contains(group))
+            );
+            assert!(
+                offer
+                    .cipher_suites
+                    .contains(&CipherSuite::TLS13_AES_128_GCM_SHA256)
+            );
+            assert!(
+                offer
+                    .signature_schemes
+                    .contains(&SignatureScheme::ECDSA_NISTP256_SHA256)
+            );
+
+            // The cipher suites and the signature schemes are in the offer.
+            let mut provider = backend().2;
+            provider.cipher_suites.reverse();
+            let reversed = default_config(provider)
+                .and_then(|config| first_flight(config, "localhost"))
+                .and_then(|records| client_hello(&records))
+                .and_then(|hello| self::offer(&hello))
+                .unwrap();
+            assert_eq!(reversed.groups, offer.groups);
+            assert_ne!(reversed.cipher_suites, offer.cipher_suites);
+            let mut provider = backend().2;
+            let algorithms = provider.signature_verification_algorithms;
+            provider.signature_verification_algorithms =
+                rustls::crypto::WebPkiSupportedAlgorithms {
+                    all: algorithms.all,
+                    mapping: &algorithms.mapping[1..],
+                };
+            let fewer = default_config(provider)
+                .and_then(|config| first_flight(config, "localhost"))
+                .and_then(|records| client_hello(&records))
+                .and_then(|hello| self::offer(&hello))
+                .unwrap();
+            assert_eq!(fewer.cipher_suites, offer.cipher_suites);
+            assert_eq!(
+                fewer.signature_schemes.len() + 1,
+                offer.signature_schemes.len()
             );
 
             // Another setting gives another shape.
@@ -899,7 +1095,7 @@ mod tests {
             } else {
                 format!("no:{provider_name}-provider-without-X25519MLKEM768")
             };
-            let default_offer = default_offer(provider);
+            let default_offer = default_offer(provider_name, provider);
 
             let attempts = Arc::new(AtomicUsize::new(0));
             let handshakes = Arc::new(Mutex::new(Vec::new()));
@@ -929,7 +1125,9 @@ mod tests {
                 panic!("no response to SELECT 1 in {QUERY_TIMEOUT:?} (cloud={cloud})");
             };
             match result {
-                Ok(value) => assert_eq!(value, 1),
+                // The value is not shown: a response that is not the result of
+                // the query can be the text of a server or a proxy.
+                Ok(value) => assert!(value == 1, "SELECT 1 did not return 1 (cloud={cloud})"),
                 // The server sent the response over the connection, so its
                 // handshake is complete (the checks below require TLS 1.3).
                 // This test does not check the credentials.
@@ -962,9 +1160,10 @@ mod tests {
                     version_name(version),
                 );
                 let group = group.expect("the TLS 1.3 handshake gave no key exchange group");
+                let group_is_hybrid = is_hybrid(group, provider_name);
                 if hybrid {
                     assert!(
-                        HYBRID_GROUPS.contains(&group) && default_offer.groups.contains(&group),
+                        group_is_hybrid && default_offer.groups.contains(&group),
                         "the handshake used {group:?}, not a hybrid post-quantum group \
                          (cloud={cloud}); the test client_hello_of_client_default checks \
                          what the client offers"
@@ -980,7 +1179,7 @@ mod tests {
                     &default_offer.key_shares
                 };
                 assert!(
-                    !HYBRID_GROUPS.contains(&group) && selectable.contains(&group),
+                    !group_is_hybrid && selectable.contains(&group),
                     "the handshake used {group:?}{}; a default rustls client of the \
                      {provider_name} provider sends key shares for {:?} and supports {:?}",
                     if retry {
@@ -992,6 +1191,9 @@ mod tests {
                     default_offer.groups,
                 );
             }
+            // The CI step requires this line: a test that returns early
+            // (after the PQ-TLS line, before the checks) passes too.
+            println!("PQ-TLS-RESULT cloud_tls13_key_exchange_group passed");
         }
     }
 }
