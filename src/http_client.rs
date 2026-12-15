@@ -261,14 +261,28 @@ mod tests {
             ),
             ("abc123.eastus2.azure.clickhouse.cloud", "azure/eastus2"),
             ("ABC123.US-EAST-1.AWS.ClickHouse.Cloud.", "aws/us-east-1"),
+            // Private endpoints (AWS PrivateLink, GCP Private Service Connect,
+            // Azure Private Link) are not in the `<id>.<region>.<provider>` form.
             ("abc123.us-east-1.vpce.aws.clickhouse.cloud", "unknown"),
+            ("abc123.us-east1.p.gcp.clickhouse.cloud", "unknown"),
+            (
+                "abc123.eastus2.privatelink.azure.clickhouse.cloud",
+                "unknown",
+            ),
+            ("ABC123.US-EAST-1.VPCE.AWS.ClickHouse.Cloud.", "unknown"),
+            (".us-east-1.aws.clickhouse.cloud", "unknown"),
             ("abc123..aws.clickhouse.cloud", "unknown"),
+            ("abc123.us-east-1..clickhouse.cloud", "unknown"),
             ("abc123.clickhouse.cloud", "unknown"),
             (
                 "abc123.us-east-1.aws.clickhouse.cloud.example.com",
                 "unknown",
             ),
+            ("abc123.us-east-1.aws.example.cloud", "unknown"),
             ("localhost", "unknown"),
+            ("10.1.2.3", "unknown"),
+            ("::1", "unknown"),
+            ("", "unknown"),
         ] {
             assert_eq!(cloud_location(host), expected, "{host}");
         }

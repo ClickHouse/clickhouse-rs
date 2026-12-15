@@ -162,6 +162,8 @@ jobs:
           CLICKHOUSE_CLOUD_PASSWORD: ${{ secrets.INTEGRATIONS_TEAM_TESTS_CLOUD_PASSWORD_SMT }}
         run: |
           set -o pipefail
+          # The character classes and ranges of the patterns below must not depend on the locale.
+          export LC_ALL=C
           cargo llvm-cov test --lib handshake:: --no-report --features rustls-tls -- --nocapture 2>&1 | tee "$RUNNER_TEMP/handshake.log"
           # The test cloud_tls13_key_exchange_group prints a PQ-TLS record for each handshake with
           # the service (the query must use one), and a PQ-TLS-RESULT line after all its checks.
@@ -170,7 +172,10 @@ jobs:
           # end of the line, counts as a record (the other lines of the test start with `PQ-TLS-`):
           # a record in another form, or a second record, fails the step. The test prints each line
           # that the step reads at the start of a line, and the line must end after its last field.
+          # A correct log has three markers: the record, the PQ-TLS-RESULT line and the
+          # PQ-TLS-TABLE line. Any other marker (also a record after `PQ-TLS-`) fails the step.
           log="$RUNNER_TEMP/handshake.log"
+          markers=$(grep -a -o 'PQ-TLS' "$log" | wc -l || true)
           records=$(grep -a -o -E 'PQ-TLS([^-]|$)' "$log" | wc -l || true)
           hybrid=$(grep -a -c -E '^PQ-TLS protocol=https tls=TLSv1\.3 group=(X25519|secp256r1|secp384r1)MLKEM[0-9]+ hybrid_support=yes stack=rustls 0\.23 aws-lc-rs cloud=[a-z0-9/-]+ strict=1$' "$log" || true)
           results=$(grep -a -c -E '^PQ-TLS-RESULT cloud_tls13_key_exchange_group passed$' "$log" || true)
@@ -193,6 +198,10 @@ jobs:
             echo "::error::client_hello_of_client_default did not check the aws-lc-rs row of the table"
             exit 1
           fi
+          if [ "$markers" -ne 3 ]; then
+            echo "::error::$markers PQ-TLS markers in the log, not 3: a line other than the record, the PQ-TLS-RESULT line and the PQ-TLS-TABLE line has one"
+            exit 1
+          fi
 
       # The tests of the same module that need no server, with the other TLS features: ring (no
       # hybrid support: the table of backend() in src/http_client.rs), the native root
@@ -206,6 +215,7 @@ jobs:
         if: ${{ !cancelled() && steps.cloud.conclusion != 'skipped' }}
         run: |
           set -o pipefail
+          export LC_ALL=C
           check() {
             log="$RUNNER_TEMP/handshake-${1//,/-}.log"
             cargo llvm-cov test --lib handshake:: --no-report --features "$1" -- --nocapture 2>&1 | tee "$log"
