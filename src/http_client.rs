@@ -387,20 +387,23 @@ mod tests {
     /// authentication error) does not fail the test: the server sends it after
     /// a complete handshake.
     ///
-    /// It requires TLS 1.3, and a group that a server can select from the
-    /// default offer of rustls: a hybrid post-quantum group such as
-    /// `X25519MLKEM768`, a group of a key share of the default `ClientHello`,
-    /// or, after a `HelloRetryRequest`, a group of the default supported
-    /// groups. The server selects the group, so a classical server passes.
-    /// With `CH_EXPECT_HYBRID_KEX=1`, it requires `X25519MLKEM768` if the
-    /// crypto provider of the build can do it (`ring` cannot).
+    /// It requires TLS 1.3 and, with a crypto provider that has hybrid
+    /// post-quantum key exchange by default (aws-lc-rs), a hybrid group of the
+    /// default offer, such as `X25519MLKEM768`: a Cloud endpoint that selects a
+    /// classical group fails the test. A fixed table (`backend()`) gives the
+    /// expected support of each provider, and the test fails when the default
+    /// offer of the provider does not agree with it. With a provider without
+    /// hybrid support (`ring`), the handshake must use a classical group that a
+    /// server can select from the default offer: a group of a key share, or,
+    /// after a `HelloRetryRequest`, a supported group.
     ///
     /// The group of one handshake cannot show the offer of the client, so the
     /// test also compares the TLS versions, the supported groups and the key
     /// share groups of the first `ClientHello` of `Client::default()` (sent to
     /// a local listener) with the ones of a rustls client with the default
-    /// settings of the same crypto provider, and requires a key share for
-    /// `X25519MLKEM768` when the provider has it. The client of the Cloud
+    /// settings of the same crypto provider. It requires `X25519` (the
+    /// classical fallback) in the offer, and a key share for `X25519MLKEM768`
+    /// when the provider has hybrid support. The client of the Cloud
     /// query must send the same `ClientHello` as `Client::default()`, random
     /// values aside.
     ///
@@ -416,9 +419,7 @@ mod tests {
         use hyper_util::client::legacy::connect::HttpConnector;
         use rustls::{
             ClientConfig, ClientConnection, HandshakeKind, NamedGroup, ProtocolVersion,
-            RootCertStore,
-            crypto::{CryptoProvider, SupportedKxGroup},
-            pki_types::ServerName,
+            RootCertStore, crypto::CryptoProvider, pki_types::ServerName,
         };
         use std::{
             env::VarError,
@@ -491,31 +492,22 @@ mod tests {
             }
         }
 
-        /// The crypto provider that `default_connector()` selects: its name, all
-        /// its key exchange groups, and the provider with its default settings.
+        /// The crypto provider that `default_connector()` selects: its name,
+        /// whether it offers `X25519MLKEM768` by default (a fixed table, which
+        /// the test checks), and the provider with its default settings.
         #[cfg(feature = "rustls-tls-aws-lc")]
-        fn backend() -> (
-            &'static str,
-            &'static [&'static dyn SupportedKxGroup],
-            CryptoProvider,
-        ) {
-            use rustls::crypto::aws_lc_rs;
+        fn backend() -> (&'static str, bool, CryptoProvider) {
             (
                 "aws-lc-rs",
-                aws_lc_rs::ALL_KX_GROUPS,
-                aws_lc_rs::default_provider(),
+                true,
+                rustls::crypto::aws_lc_rs::default_provider(),
             )
         }
 
         #[allow(deprecated)]
         #[cfg(not(feature = "rustls-tls-aws-lc"))]
-        fn backend() -> (
-            &'static str,
-            &'static [&'static dyn SupportedKxGroup],
-            CryptoProvider,
-        ) {
-            use rustls::crypto::ring;
-            ("ring", ring::ALL_KX_GROUPS, ring::default_provider())
+        fn backend() -> (&'static str, bool, CryptoProvider) {
+            ("ring", false, rustls::crypto::ring::default_provider())
         }
 
         /// What a `ClientHello` offers.
@@ -742,8 +734,10 @@ mod tests {
             hello
         }
 
+        // The name starts with `cloud_`, so that the `test-cloud` CI job, the
+        // only job that builds the tests with rustls, runs it. It needs no Cloud.
         #[test]
-        fn client_hello_over_records() {
+        fn cloud_client_hello_over_records() {
             let config = || default_config(backend().2).unwrap();
             let records = first_flight(config(), "localhost").unwrap();
             let hello = client_hello(&records).unwrap();
@@ -796,18 +790,9 @@ mod tests {
 
         #[tokio::test]
         async fn cloud_tls13_key_exchange_group() {
-            let strict = match std::env::var("CH_EXPECT_HYBRID_KEX").as_deref() {
-                Ok("1") => true,
-                Ok("" | "0") | Err(VarError::NotPresent) => false,
-                Ok(_) | Err(_) => panic!("CH_EXPECT_HYBRID_KEX must be empty, 0 or 1"),
-            };
             match std::env::var("CLICKHOUSE_TEST_ENVIRONMENT").as_deref() {
                 Ok("cloud") => {}
                 Ok("local") | Err(VarError::NotPresent) => {
-                    assert!(
-                        !strict,
-                        "CH_EXPECT_HYBRID_KEX=1 needs CLICKHOUSE_TEST_ENVIRONMENT=cloud"
-                    );
                     eprintln!("Skipping test as it is not Cloud only");
                     return;
                 }
@@ -824,10 +809,7 @@ mod tests {
             let password = env("CLICKHOUSE_CLOUD_PASSWORD");
             let cloud = cloud_location(&host);
 
-            let (provider_name, backend_groups, provider) = backend();
-            let hybrid = backend_groups
-                .iter()
-                .any(|group| group.name() == NamedGroup::X25519MLKEM768);
+            let (provider_name, hybrid, provider) = backend();
             let hybrid_support = if hybrid {
                 "yes".to_owned()
             } else {
@@ -864,7 +846,7 @@ mod tests {
                      hybrid_support={hybrid_support} stack=rustls 0.23 {provider_name} \
                      cloud={cloud} strict={}",
                     version_name(*version),
-                    u8::from(strict),
+                    u8::from(hybrid),
                 );
             }
 
@@ -907,6 +889,16 @@ mod tests {
                         .all(|group| default_offer.groups.contains(group)),
                 "a default rustls client offers {default_offer:?}"
             );
+            let offers_hybrid = default_offer
+                .groups
+                .iter()
+                .any(|group| HYBRID_GROUPS.contains(group));
+            assert_eq!(
+                offers_hybrid, hybrid,
+                "a default rustls client of the {provider_name} provider offers {:?}: \
+                 update the table of backend() in this test",
+                default_offer.groups,
+            );
             for (version, group, kind) in handshakes {
                 assert_eq!(
                     version,
@@ -915,6 +907,17 @@ mod tests {
                     version_name(version),
                 );
                 let group = group.expect("the TLS 1.3 handshake gave no key exchange group");
+                if hybrid {
+                    assert!(
+                        HYBRID_GROUPS.contains(&group) && default_offer.groups.contains(&group),
+                        "the handshake used {group:?}, not a hybrid post-quantum group \
+                         (cloud={cloud}): the Cloud endpoint is classical, or the client \
+                         stopped the hybrid key exchange"
+                    );
+                    continue;
+                }
+                // A provider without hybrid support: a classical group that a
+                // server can select from the default offer.
                 let retry = kind == Some(HandshakeKind::FullWithHelloRetryRequest);
                 let selectable = if retry {
                     &default_offer.groups
@@ -922,7 +925,7 @@ mod tests {
                     &default_offer.key_shares
                 };
                 assert!(
-                    HYBRID_GROUPS.contains(&group) || selectable.contains(&group),
+                    !HYBRID_GROUPS.contains(&group) && selectable.contains(&group),
                     "the handshake used {group:?}{}; a default rustls client of the \
                      {provider_name} provider sends key shares for {:?} and supports {:?}",
                     if retry {
@@ -933,13 +936,6 @@ mod tests {
                     default_offer.key_shares,
                     default_offer.groups,
                 );
-                if strict && hybrid {
-                    assert_eq!(
-                        group,
-                        NamedGroup::X25519MLKEM768,
-                        "CH_EXPECT_HYBRID_KEX=1: the handshake used {group:?}, not X25519MLKEM768",
-                    );
-                }
             }
 
             // The `rustls-tls` feature selects aws-lc-rs, which has X25519MLKEM768.
@@ -948,9 +944,6 @@ mod tests {
                 "the rustls-tls feature selects the {provider_name} provider, \
                  which has no X25519MLKEM768"
             );
-            if strict && !hybrid {
-                eprintln!("Skipping the strict check: hybrid_support={hybrid_support}");
-            }
 
             let client_hello =
                 client_hello.expect("Client::default() sent no ClientHello to a local listener");
@@ -961,7 +954,12 @@ mod tests {
                 "Client::default() offers other TLS versions or key exchange groups than a \
                  default rustls client of the {provider_name} provider"
             );
-            // Also when the server selected another group.
+            // The groups that a server selects: the classical fallback, and the
+            // hybrid group where the provider has it by default.
+            assert!(
+                client_offer.groups.contains(&NamedGroup::X25519),
+                "Client::default() does not offer X25519"
+            );
             assert!(
                 !hybrid
                     || client_offer.groups.contains(&NamedGroup::X25519MLKEM768)
