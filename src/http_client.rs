@@ -416,9 +416,10 @@ mod tests {
     /// `Client::default()`, random values aside. The setting of rustls for the
     /// whole process is its default crypto provider. It does not change a
     /// configuration with an explicit provider (`default_connector()` and this
-    /// test give the provider). In a new process of the test binary,
+    /// test give the provider). In two new processes of the test binary,
     /// `process_default_in_new_process` checks that `Client::default()` does
-    /// not set that default and does not follow it.
+    /// not set that default, and does not follow a default that the
+    /// application sets before or after its first `Client::default()`.
     ///
     /// There are no such tests for `native-tls`: `hyper-tls` does not give the
     /// negotiated group. The `test-cloud` CI job uses `rustls-tls`.
@@ -1029,8 +1030,8 @@ mod tests {
 
         /// The environment variable that turns on
         /// `process_default_in_new_process`, with its mode: `none` (the
-        /// application sets no default) or `installed` (the application sets a
-        /// default before its first `Client::default()`).
+        /// application sets its default after a first `Client::default()`) or
+        /// `installed` (before its first `Client::default()`).
         const PROCESS_DEFAULT_CHILD: &str = "CLICKHOUSE_TEST_TLS_PROCESS_DEFAULT_CHILD";
 
         /// `client_hello_of_client_default` runs this test in new processes of
@@ -1059,39 +1060,57 @@ mod tests {
                         CryptoProvider::get_default().is_none(),
                         "Client::default() set the process-wide default crypto provider of rustls"
                     );
+                    // The application sets its default after a first
+                    // `Client::default()`.
+                    install_application_default(&default_offer);
                 }
-                "installed" => {
-                    // Before its first `Client::default()`, an application sets a
-                    // default with only X25519 and only one cipher suite.
-                    let mut classical = backend().2;
-                    classical
-                        .kx_groups
-                        .retain(|group| group.name() == NamedGroup::X25519);
-                    classical.cipher_suites.retain(|suite| {
-                        suite.suite() == CipherSuite::TLS13_CHACHA20_POLY1305_SHA256
-                    });
-                    classical
-                        .install_default()
-                        .expect("cannot set the process-wide default crypto provider of rustls");
-                    let installed = CryptoProvider::get_default().map(Arc::as_ptr);
-                    let hello =
-                        local_client_hello(crate::Client::default(), "Client::default()").await;
-                    let client_offer = offer(&hello);
-                    assert!(
-                        client_offer.as_ref() == Some(&default_offer),
-                        "Client::default() follows the process-wide default crypto provider of \
-                         rustls: with a default that has only X25519 and one cipher suite, it \
-                         offers {:?}",
-                        client_offer.map(|offer| (offer.groups, offer.cipher_suites))
-                    );
-                    assert!(
-                        CryptoProvider::get_default().map(Arc::as_ptr) == installed,
-                        "Client::default() changed the process-wide default crypto provider of rustls"
-                    );
-                }
+                // The application sets its default before its first
+                // `Client::default()`.
+                "installed" => install_application_default(&default_offer),
                 _ => panic!("{PROCESS_DEFAULT_CHILD} must be `none` or `installed`"),
             }
+            let hello = local_client_hello(crate::Client::default(), "Client::default()").await;
+            let client_offer = offer(&hello);
+            assert!(
+                client_offer.as_ref() == Some(&default_offer),
+                "Client::default() follows the process-wide default crypto provider of rustls: \
+                 with a default that has only X25519, one cipher suite and one signature scheme, \
+                 it offers {client_offer:?}"
+            );
             println!("PQ-TLS-PROCESS-DEFAULT {mode} checked");
+        }
+
+        /// Sets the process-wide default crypto provider of rustls as an
+        /// application can: the provider of the features with only X25519, one
+        /// cipher suite and one signature scheme. Its offer must differ from the
+        /// default offer in each of these, so that a client that follows a part
+        /// of it fails. rustls does not let anything replace the default after
+        /// this.
+        fn install_application_default(default_offer: &Offer) {
+            let mut application = backend().2;
+            application
+                .kx_groups
+                .retain(|group| group.name() == NamedGroup::X25519);
+            application
+                .cipher_suites
+                .retain(|suite| suite.suite() == CipherSuite::TLS13_CHACHA20_POLY1305_SHA256);
+            let mapping = application.signature_verification_algorithms.mapping;
+            application.signature_verification_algorithms.mapping = &mapping[..1];
+            let offer = default_config(application.clone())
+                .and_then(|config| first_flight(config, "localhost"))
+                .and_then(|records| client_hello(&records))
+                .and_then(|hello| offer(&hello))
+                .expect("cannot read the ClientHello of the default of the application");
+            assert!(
+                offer.groups != default_offer.groups
+                    && offer.cipher_suites != default_offer.cipher_suites
+                    && offer.signature_schemes != default_offer.signature_schemes,
+                "the default of the application offers {offer:?}, which does not differ from \
+                 the default offer in its groups, cipher suites and signature schemes"
+            );
+            application
+                .install_default()
+                .expect("cannot set the process-wide default crypto provider of rustls");
         }
 
         #[test]
