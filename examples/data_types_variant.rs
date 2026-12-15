@@ -43,17 +43,18 @@ async fn main() -> Result<()> {
 
     let mut insert = client.insert::<MyRow>(table_name).await?;
     let rows_to_insert = get_rows();
-    for row in rows_to_insert {
-        insert.write(&row).await?;
+    for row in &rows_to_insert {
+        insert.write(row).await?;
     }
     insert.end().await?;
 
     let rows = client
-        .query("SELECT ?fields FROM ?")
+        .query("SELECT ?fields FROM ? ORDER BY id")
         .bind(Identifier(table_name))
         .fetch_all::<MyRow>()
         .await?;
 
+    assert_eq!(rows, rows_to_insert);
     println!("{rows:#?}");
     Ok(())
 }
@@ -155,10 +156,10 @@ enum MyRowVariant {
     Int8(i8),
     String(String),
     UInt128(u128),
-    UInt16(i16),
+    UInt16(u16),
     UInt32(u32),
     UInt64(u64),
-    UInt8(i8),
+    UInt8(u8),
 }
 
 #[derive(Debug, PartialEq, Row, Serialize, Deserialize)]
