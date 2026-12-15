@@ -1387,6 +1387,7 @@ mod tests {
                     // or when the first byte of the connection is not the
                     // start of a TLS handshake record.
                     // With `Stop::Close`, it sends nothing.
+                    let pause = Duration::from_millis(50);
                     let send = move |mut tcp: TcpStream, parts: Vec<Vec<u8>>| {
                         let answers = Arc::clone(&answers);
                         async move {
@@ -1394,7 +1395,7 @@ mod tests {
                                 tcp.write_all(&part)
                                     .await
                                     .expect("cannot send to the local listener");
-                                tokio::time::sleep(Duration::from_millis(50)).await;
+                                tokio::time::sleep(pause).await;
                             }
                             let mut answer = Vec::new();
                             let _ = tcp.read_to_end(&mut answer).await;
@@ -1415,13 +1416,16 @@ mod tests {
                     let silent = connect().await;
                     // Its `ClientHello` comes after the window for the late
                     // connections (`LATE_CONNECTIONS` after the late connection
-                    // below), in the middle of `HELLO_DEADLINE`.
+                    // below, which starts `pause` and `late_delay` after this
+                    // task), in the middle of `HELLO_DEADLINE`.
                     let late_delay = Duration::from_millis(100);
                     let delayed_tcp = connect().await;
                     let send_delayed = send.clone();
                     let delayed = tokio::spawn(async move {
-                        tokio::time::sleep(late_delay + LATE_CONNECTIONS + HELLO_DEADLINE / 2)
-                            .await;
+                        tokio::time::sleep(
+                            pause + late_delay + LATE_CONNECTIONS + HELLO_DEADLINE / 2,
+                        )
+                        .await;
                         send_delayed(delayed_tcp, vec![delayed]).await;
                     });
                     send(connect().await, vec![second]).await;
@@ -1442,20 +1446,24 @@ mod tests {
                 Some(&hellos[2]),
                 Some(&hellos[3]),
             ];
-            let lengths = |hellos: &mut dyn Iterator<Item = Option<&Vec<u8>>>| {
-                hellos.map(|h| h.map(Vec::len)).collect::<Vec<_>>()
-            };
+            // For each recorded entry: `None` for no ClientHello, else the
+            // position of its bytes in `hellos` (`Some(None)`: none of them).
+            let positions = recorded
+                .iter()
+                .map(|hello| hello.as_ref().map(|h| hellos.iter().position(|e| e == h)))
+                .collect::<Vec<_>>();
             assert!(
                 recorded.iter().map(Option::as_ref).eq(expected),
-                "the local listener recorded ClientHello messages of {:?} bytes (or none), not \
-                 the ones of the 6 connections in their order ({:?} bytes)",
-                lengths(&mut recorded.iter().map(Option::as_ref)),
-                lengths(&mut expected.into_iter()),
+                "the local listener recorded {positions:?} (the positions of the ClientHello \
+                 messages, or None), not [Some(Some(0)), None, None, Some(Some(1)), \
+                 Some(Some(2)), Some(Some(3))]"
             );
             let answers = answers.lock().unwrap().clone();
             assert!(
                 answers.len() == 5 && answers.iter().all(Vec::is_empty),
-                "the local listener with Stop::Close sent {answers:?} to 5 connections"
+                "the local listener with Stop::Close sent {answers:?} to {} connections, not \
+                 nothing to 5",
+                answers.len()
             );
             let offers = hellos
                 .iter()
@@ -1517,6 +1525,14 @@ mod tests {
                     let mut tcp = TcpStream::connect(address)
                         .await
                         .expect("cannot connect to the local listener");
+                    // The alert comes after the `ClientHello`.
+                    let early =
+                        tokio::time::timeout(Duration::from_millis(100), tcp.read(&mut [0; 1]))
+                            .await;
+                    assert!(
+                        early.is_err(),
+                        "the local listener with Stop::Alert answered before the ClientHello"
+                    );
                     tcp.write_all(&flight)
                         .await
                         .expect("cannot send to the local listener");
@@ -1533,9 +1549,9 @@ mod tests {
             );
             assert!(
                 alerted == [Some(flight[5..].to_vec())],
-                "the local listener with Stop::Alert recorded {} entries, not the ClientHello of \
-                 its connection",
-                alerted.len()
+                "the local listener with Stop::Alert recorded {:?} (true: a ClientHello), not \
+                 the ClientHello of its one connection",
+                alerted.iter().map(Option::is_some).collect::<Vec<_>>()
             );
             let answer = answer.lock().unwrap().clone();
             client
@@ -1645,9 +1661,7 @@ mod tests {
             let address = listener.local_addr().unwrap();
             let (server, view) = std::sync::mpsc::channel();
             std::thread::spawn(move || {
-                let Ok((mut tcp, _)) = listener.accept() else {
-                    return;
-                };
+                let (mut tcp, _) = listener.accept().expect("the local TLS server failed");
                 tcp.set_read_timeout(Some(LOCAL_TIMEOUT)).unwrap();
                 tcp.set_write_timeout(Some(LOCAL_TIMEOUT)).unwrap();
                 let mut conn = ServerConnection::new(config).unwrap();
@@ -1725,12 +1739,16 @@ mod tests {
                     .expect("a query to the local TLS server did not end")
                     .expect_err("the local TLS server sends no response");
                 // A client that does not connect leaves the server waiting.
-                let server_view = server.recv_timeout(LOCAL_TIMEOUT).unwrap_or_else(|_| {
-                    panic!(
+                let server_view = match server.recv_timeout(LOCAL_TIMEOUT) {
+                    Ok(view) => view,
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => panic!(
                         "the local TLS server that allows only {group:?} and {version_name:?} \
                          made no handshake in {LOCAL_TIMEOUT:?}"
-                    )
-                });
+                    ),
+                    Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                        panic!("the local TLS server failed (see its panic message)")
+                    }
+                };
                 let expected = (Some(version_name), Some(group), Some(kind));
                 assert_eq!(
                     server_view, expected,
