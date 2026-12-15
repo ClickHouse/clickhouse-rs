@@ -412,9 +412,10 @@ mod tests {
     /// that answers with a `handshake_failure` alert: a client that tries again
     /// after a TLS error (with other settings, or with no TLS) fails. The
     /// client of the Cloud test must send the same `ClientHello` as
-    /// `Client::default()`, random values aside. rustls has no setting for the
-    /// whole process that changes a configuration with an explicit provider
-    /// (`default_connector()` and this test give the provider).
+    /// `Client::default()`, random values aside. The setting of rustls for the
+    /// whole process is its default crypto provider. It does not change a
+    /// configuration with an explicit provider (`default_connector()` and this
+    /// test give the provider), and `Client::default()` must not change it.
     ///
     /// There are no such tests for `native-tls`: `hyper-tls` does not give the
     /// negotiated group. The `test-cloud` CI job uses `rustls-tls`.
@@ -457,8 +458,12 @@ mod tests {
         /// A Cloud service can need some time to wake up.
         const QUERY_TIMEOUT: Duration = Duration::from_secs(120);
 
-        /// The time for the first TLS record to a local listener.
+        /// The time for a query to a local listener.
         const LOCAL_TIMEOUT: Duration = Duration::from_secs(10);
+
+        /// The time that the tests wait, after a query, for a connection that
+        /// starts after the query ends.
+        const LATE_CONNECTIONS: Duration = Duration::from_millis(500);
 
         /// The hybrid post-quantum groups.
         const HYBRID_GROUPS: [NamedGroup; 3] = [
@@ -794,6 +799,10 @@ mod tests {
                 if let Some(hello) = client_hello(&records) {
                     break Some(hello);
                 }
+                // Not a handshake record (22): for example a request with no TLS.
+                if records.first().is_some_and(|kind| *kind != 22) {
+                    break None;
+                }
                 match tcp.read(&mut buffer).await {
                     Ok(len) if len > 0 => records.extend_from_slice(&buffer[..len]),
                     _ => break None,
@@ -813,7 +822,8 @@ mod tests {
         /// none. The listener ends each connection after its `ClientHello` as
         /// `stop` says, so the query fails. When the query ends, the test
         /// makes one more connection (a marker), and the listener accepts all
-        /// connections before the marker: the queue of a listener is in order.
+        /// connections before the marker (the queue of a listener is in
+        /// order), and then the connections that come in `LATE_CONNECTIONS`.
         async fn local_client_hellos(client: crate::Client, stop: Stop) -> Vec<Option<Vec<u8>>> {
             let listener = TcpListener::bind("127.0.0.1:0")
                 .await
@@ -840,6 +850,14 @@ mod tests {
                             readers.push(tokio::spawn(read_client_hello(tcp, stop)));
                         }
                     }
+                }
+                // A connection that starts after the query ends (for example a
+                // request in the background) counts too.
+                while let Ok(accepted) =
+                    tokio::time::timeout(LATE_CONNECTIONS, listener.accept()).await
+                {
+                    let (tcp, _) = accepted.expect("the local listener failed");
+                    readers.push(tokio::spawn(read_client_hello(tcp, stop)));
                 }
                 // A connection that sends nothing, and stays open, counts too.
                 let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
@@ -907,6 +925,10 @@ mod tests {
         /// client of the Cloud test, sent to a local listener.
         #[tokio::test]
         async fn client_hello_of_client_default() {
+            // No other test of this binary sets the process-wide default
+            // crypto provider of rustls.
+            let process_default = || CryptoProvider::get_default().map(Arc::as_ptr);
+            let process_default_before = process_default();
             let (provider_name, hybrid, provider) = backend();
             let default_offer = default_offer(provider_name, provider);
             let offers_hybrid = default_offer
@@ -975,6 +997,12 @@ mod tests {
             assert!(
                 shape_of_default.is_some() && shape_of_default == shape(&recording_hello),
                 "the client of the Cloud test sends another ClientHello than Client::default()"
+            );
+            // A change of the default provider changes the TLS settings of the
+            // other rustls clients of the process.
+            assert!(
+                process_default() == process_default_before,
+                "Client::default() changed the process-wide default crypto provider of rustls"
             );
         }
 
@@ -1140,6 +1168,8 @@ mod tests {
                     error_text(&err, &host, &password)
                 ),
             }
+            // A connection that starts after the query ends counts too.
+            tokio::time::sleep(LATE_CONNECTIONS).await;
             let attempts = attempts.load(Ordering::SeqCst);
             assert_eq!(
                 attempts, 1,
