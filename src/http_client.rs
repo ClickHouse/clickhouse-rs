@@ -153,7 +153,9 @@ mod tests {
 
     /// The text with the password, the host name (without regard to ASCII
     /// case and to a final dot), and each other name with a dot (a DNS name of
-    /// a certificate, an IP address) replaced.
+    /// a certificate, an IPv4 address) replaced. An IPv6 address stays: the
+    /// certificates of Cloud have DNS names, and the connect errors of
+    /// `hyper-util` do not show the address.
     fn redacted(text: &str, host: &str, password: &str) -> String {
         let text = if password.is_empty() {
             text.to_owned()
@@ -267,9 +269,11 @@ mod tests {
     /// crypto provider of the build can do it (`ring` cannot).
     ///
     /// The group of one handshake cannot show the offer of the client, so the
-    /// test also compares the first `ClientHello` of `Client::default()` (sent
-    /// to a local listener) with the one of a rustls client with the default
-    /// settings of the same crypto provider.
+    /// test also compares the TLS versions, the supported groups and the key
+    /// share groups of the first `ClientHello` of `Client::default()` (sent to
+    /// a local listener) with the ones of a rustls client with the default
+    /// settings of the same crypto provider. It does not compare the cipher
+    /// suites.
     ///
     /// There is no such test for `native-tls`: `hyper-tls` does not give the
     /// negotiated group. The `test-cloud` CI job uses `rustls-tls`.
