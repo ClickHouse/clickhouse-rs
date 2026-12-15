@@ -44,21 +44,30 @@ const TCP_KEEPALIVE: Duration = Duration::from_secs(60);
 const POOL_IDLE_TIMEOUT: Duration = Duration::from_secs(2);
 
 pub(crate) fn default() -> impl HttpClient {
-    let connector = default_http_connector();
+    build_http_client(default_connector())
+}
 
-    #[cfg(feature = "native-tls")]
-    let connector = hyper_tls::HttpsConnector::new_with_connector(connector);
-
-    #[cfg(not(feature = "native-tls"))]
-    #[cfg(any(feature = "rustls-tls-aws-lc", feature = "rustls-tls-ring"))]
-    let connector = default_rustls_connector(connector);
-
+fn build_http_client<C: Connect + Clone>(connector: C) -> HyperClient<C, RequestBody> {
     HyperClient::builder(TokioExecutor::new())
         .pool_idle_timeout(POOL_IDLE_TIMEOUT)
         .build(connector)
 }
 
-fn default_http_connector() -> HttpConnector {
+#[cfg(feature = "native-tls")]
+type DefaultConnector = hyper_tls::HttpsConnector<HttpConnector>;
+
+#[cfg(not(feature = "native-tls"))]
+#[cfg(any(feature = "rustls-tls-aws-lc", feature = "rustls-tls-ring"))]
+type DefaultConnector = hyper_rustls::HttpsConnector<HttpConnector>;
+
+#[cfg(not(any(
+    feature = "native-tls",
+    feature = "rustls-tls-aws-lc",
+    feature = "rustls-tls-ring",
+)))]
+type DefaultConnector = HttpConnector;
+
+fn default_connector() -> DefaultConnector {
     let mut connector = HttpConnector::new();
 
     // TODO: make configurable in `Client::builder()`.
@@ -70,22 +79,23 @@ fn default_http_connector() -> HttpConnector {
         feature = "rustls-tls-ring",
     )));
 
-    connector
-}
+    #[cfg(feature = "native-tls")]
+    let connector = hyper_tls::HttpsConnector::new_with_connector(connector);
 
-#[cfg(not(feature = "native-tls"))]
-#[cfg(any(feature = "rustls-tls-aws-lc", feature = "rustls-tls-ring"))]
-fn default_rustls_connector(
-    connector: HttpConnector,
-) -> hyper_rustls::HttpsConnector<HttpConnector> {
-    #[cfg(feature = "rustls-tls-aws-lc")]
-    let provider = rustls::crypto::aws_lc_rs::default_provider();
+    #[cfg(all(feature = "rustls-tls-aws-lc", not(feature = "native-tls")))]
+    let connector =
+        prepare_hyper_rustls_connector(connector, rustls::crypto::aws_lc_rs::default_provider());
 
     #[allow(deprecated)]
-    #[cfg(not(feature = "rustls-tls-aws-lc"))]
-    let provider = rustls::crypto::ring::default_provider();
+    #[cfg(all(
+        feature = "rustls-tls-ring",
+        not(feature = "rustls-tls-aws-lc"),
+        not(feature = "native-tls"),
+    ))]
+    let connector =
+        prepare_hyper_rustls_connector(connector, rustls::crypto::ring::default_provider());
 
-    prepare_hyper_rustls_connector(connector, provider)
+    connector
 }
 
 #[cfg(not(feature = "native-tls"))]
@@ -141,29 +151,29 @@ mod tests {
         }
     }
 
-    /// The text with the host name (without regard to ASCII case and to a
-    /// final dot) and the password replaced.
+    /// The text with the password and the host name (without regard to ASCII
+    /// case and to a final dot) replaced.
     fn redacted(text: &str, host: &str, password: &str) -> String {
+        let text = if password.is_empty() {
+            text.to_owned()
+        } else {
+            text.replace(password, "<password>")
+        };
         let host = host.trim_end_matches('.').to_ascii_lowercase();
-        let mut result = String::with_capacity(text.len());
         if host.is_empty() {
-            result.push_str(text);
-        } else {
-            // ASCII lowercase keeps the byte offsets of `text`.
-            let lowercase = text.to_ascii_lowercase();
-            let mut end = 0;
-            for (start, _) in lowercase.match_indices(host.as_str()) {
-                result.push_str(&text[end..start]);
-                result.push_str("<host>");
-                end = start + host.len();
-            }
-            result.push_str(&text[end..]);
+            return text;
         }
-        if password.is_empty() {
-            result
-        } else {
-            result.replace(password, "<password>")
+        // ASCII lowercase keeps the byte offsets of `text`.
+        let lowercase = text.to_ascii_lowercase();
+        let mut result = String::with_capacity(text.len());
+        let mut end = 0;
+        for (start, _) in lowercase.match_indices(host.as_str()) {
+            result.push_str(&text[end..start]);
+            result.push_str("<host>");
+            end = start + host.len();
         }
+        result.push_str(&text[end..]);
+        result
     }
 
     #[test]
@@ -197,6 +207,10 @@ mod tests {
             r#"name "<host>"; <password>, SECRET1."#,
         );
         assert_eq!(redacted("...", "", "..."), "<password>");
+        assert_eq!(
+            redacted("pw-Host.example", "host.example", "pw-Host.example"),
+            "<password>"
+        );
         assert_eq!(redacted("abc", "", ""), "abc");
     }
 
@@ -219,16 +233,10 @@ mod tests {
     #[cfg(any(feature = "rustls-tls-aws-lc", feature = "rustls-tls-ring"))]
     mod handshake {
         use super::{cloud_location, redacted};
-        use crate::{
-            http_client::{POOL_IDLE_TIMEOUT, default_http_connector, default_rustls_connector},
-            request_body::RequestBody,
-        };
+        use crate::http_client::{build_http_client, default_connector};
         use hyper::Uri;
         use hyper_rustls::{HttpsConnector, MaybeHttpsStream};
-        use hyper_util::{
-            client::legacy::{Client as HyperClient, connect::HttpConnector},
-            rt::TokioExecutor,
-        };
+        use hyper_util::client::legacy::connect::HttpConnector;
         use rustls::{NamedGroup, ProtocolVersion, crypto::SupportedKxGroup};
         use std::{
             env::VarError,
@@ -334,8 +342,8 @@ mod tests {
             let password = env("CLICKHOUSE_CLOUD_PASSWORD");
             let strict = match std::env::var("CH_EXPECT_HYBRID_KEX").as_deref() {
                 Ok("1") => true,
-                Ok("") | Err(VarError::NotPresent) => false,
-                Ok(_) | Err(_) => panic!("CH_EXPECT_HYBRID_KEX must be empty or 1"),
+                Ok("" | "0") | Err(VarError::NotPresent) => false,
+                Ok(_) | Err(_) => panic!("CH_EXPECT_HYBRID_KEX must be empty, 0 or 1"),
             };
 
             let (provider_name, backend_groups) = backend();
@@ -350,13 +358,10 @@ mod tests {
 
             let handshakes = Arc::new(Mutex::new(Vec::new()));
             let connector = RecordHandshakes {
-                inner: default_rustls_connector(default_http_connector()),
+                inner: default_connector(),
                 handshakes: Arc::clone(&handshakes),
             };
-            let http_client = HyperClient::builder(TokioExecutor::new())
-                .pool_idle_timeout(POOL_IDLE_TIMEOUT)
-                .build::<_, RequestBody>(connector);
-            let client = crate::Client::with_http_client(http_client)
+            let client = crate::Client::with_http_client(build_http_client(connector))
                 .with_url(format!("https://{host}:8443"))
                 .with_user("default")
                 .with_password(password.as_str());
