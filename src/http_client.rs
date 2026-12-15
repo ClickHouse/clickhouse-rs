@@ -432,10 +432,13 @@ mod tests {
         use hyper_rustls::{HttpsConnector, MaybeHttpsStream};
         use hyper_util::client::legacy::connect::HttpConnector;
         use rustls::{
-            CipherSuite, ClientConfig, ClientConnection, HandshakeKind, NamedGroup,
-            ProtocolVersion, RootCertStore, SignatureScheme,
+            CipherSuite, ClientConfig, ClientConnection, DigitallySignedStruct, HandshakeKind,
+            NamedGroup, ProtocolVersion, RootCertStore, ServerConfig, ServerConnection,
+            SignatureAlgorithm, SignatureScheme, SupportedProtocolVersion,
+            client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier},
             crypto::{ActiveKeyExchange, CryptoProvider, SupportedKxGroup},
-            pki_types::ServerName,
+            pki_types::{CertificateDer, ServerName, UnixTime},
+            sign::{CertifiedKey, Signer, SigningKey, SingleCertAndKey},
         };
         use std::{
             env::VarError,
@@ -472,12 +475,10 @@ mod tests {
         /// starts after the query ends.
         const LATE_CONNECTIONS: Duration = Duration::from_millis(500);
 
-        /// The hybrid post-quantum groups.
-        const HYBRID_GROUPS: [NamedGroup; 3] = [
-            NamedGroup::X25519MLKEM768,
-            NamedGroup::secp256r1MLKEM768,
-            NamedGroup::secp384r1MLKEM1024,
-        ];
+        /// The code points of the hybrid post-quantum groups: X25519MLKEM768,
+        /// SecP256r1MLKEM768 and SecP384r1MLKEM1024. Code points, not
+        /// `NamedGroup` values: rustls 0.23.48 has no name for SecP384r1MLKEM1024.
+        const HYBRID_GROUPS: [u16; 3] = [0x11ec, 0x11eb, 0x11ed];
 
         /// The classical groups (no post-quantum part).
         const CLASSICAL_GROUPS: [NamedGroup; 10] = [
@@ -562,7 +563,7 @@ mod tests {
         /// classical group (`false`). A group that this test does not know
         /// fails the test: it is not a "no" of the table of `backend()`.
         fn is_hybrid(group: NamedGroup, provider_name: &str) -> bool {
-            if HYBRID_GROUPS.contains(&group) {
+            if HYBRID_GROUPS.contains(&u16::from(group)) {
                 return true;
             }
             assert!(
@@ -832,19 +833,22 @@ mod tests {
             local_connections(stop, |address| async move {
                 let client = client.with_url(format!("https://localhost:{}", address.port()));
                 let _ = client.query("SELECT 1").fetch_one::<u8>().await;
+                // The client stays alive until the late connections are counted.
+                client
             })
             .await
         }
 
         /// The connections that `connect` makes to a local listener, in the
-        /// order in which they start: the `ClientHello` message of each
-        /// connection, or `None` for a connection that sends none. The
+        /// order in which the listener accepts them: the `ClientHello` message
+        /// of each connection, or `None` for a connection that sends none. The
         /// listener ends each connection after its `ClientHello` as `stop`
         /// says. When `connect` ends, the test makes one more connection (a
         /// marker), and the listener accepts all connections before the marker
         /// (the queue of a listener is in order), and then the connections
-        /// that come in `LATE_CONNECTIONS`.
-        async fn local_connections<F: Future<Output = ()>>(
+        /// that come in `LATE_CONNECTIONS`. The value of `connect` (for example
+        /// the client) stays alive until the end.
+        async fn local_connections<T, F: Future<Output = T>>(
             stop: Stop,
             connect: impl FnOnce(SocketAddr) -> F,
         ) -> Vec<Option<Vec<u8>>> {
@@ -856,9 +860,11 @@ mod tests {
                 let mut query = pin!(connect(address));
                 let mut readers = Vec::new();
                 let mut marker = None;
+                let mut kept = None;
                 loop {
                     tokio::select! {
-                        _ = &mut query, if marker.is_none() => {
+                        value = &mut query, if marker.is_none() => {
+                            kept = Some(value);
                             let tcp = TcpStream::connect(address)
                                 .await
                                 .expect("cannot connect to the local listener");
@@ -893,6 +899,7 @@ mod tests {
                         }
                     }
                 }
+                drop(kept);
                 hellos
             };
             tokio::time::timeout(LOCAL_TIMEOUT, connections)
@@ -1212,10 +1219,10 @@ mod tests {
         }
 
         /// A group of the private use range of TLS (0xFE00 to 0xFEFF), which
-        /// no other part of this test names. A client with this group at the
-        /// end of its list offers it, but sends no key share for it.
+        /// no other part of this test names. A client with such groups at the
+        /// end of its list offers them, but sends no key share for them.
         #[derive(Debug)]
-        struct PrivateUseGroup;
+        struct PrivateUseGroup(u16);
 
         impl SupportedKxGroup for PrivateUseGroup {
             fn start(&self) -> Result<Box<dyn ActiveKeyExchange>, rustls::Error> {
@@ -1225,79 +1232,192 @@ mod tests {
             }
 
             fn name(&self) -> NamedGroup {
-                NamedGroup::from(0xfe00)
+                NamedGroup::from(self.0)
+            }
+        }
+
+        static PRIVATE_USE_GROUPS: [PrivateUseGroup; 2] =
+            [PrivateUseGroup(0xfe00), PrivateUseGroup(0xfe01)];
+
+        /// `hello` (a `ClientHello` message) with a key share of 32 bytes for
+        /// each group of `groups`, after its other key shares.
+        fn with_key_shares(hello: &[u8], groups: &[u16]) -> Option<Vec<u8>> {
+            let number = |at: usize| -> Option<usize> {
+                let bytes = hello.get(at..at + 2)?;
+                Some(usize::from(u16::from_be_bytes([bytes[0], bytes[1]])))
+            };
+            let mut shares = Vec::new();
+            for group in groups {
+                shares.extend(group.to_be_bytes());
+                shares.extend(32u16.to_be_bytes());
+                shares.extend([1; 32]);
+            }
+            let mut at = 4 + 2 + 32; // the type, the length, the legacy version, the random
+            at += 1 + usize::from(*hello.get(at)?); // the session ID
+            at += 2 + number(at)?; // the cipher suites
+            at += 1 + usize::from(*hello.get(at)?); // the compression methods
+            let extensions = at;
+            let end = at + 2 + number(at)?;
+            at += 2;
+            while at < end {
+                let len = number(at + 2)?;
+                // key_share: the type, the length, the length of the list, the list.
+                if number(at)? == 51 {
+                    let mut out = hello.to_vec();
+                    out.splice(at + 4 + len..at + 4 + len, shares.iter().copied());
+                    // The lengths of the message (3 bytes), of the extensions, of
+                    // the extension and of the list.
+                    let message = u32::try_from(out.len() - 4).ok()?.to_be_bytes();
+                    out[1..4].copy_from_slice(&message[1..]);
+                    for at in [extensions, at + 2, at + 4] {
+                        let value = u16::try_from(number(at)? + shares.len()).ok()?;
+                        out[at..at + 2].copy_from_slice(&value.to_be_bytes());
+                    }
+                    return Some(out);
+                }
+                at += 4 + len;
+            }
+            None
+        }
+
+        /// Ends a task when it is dropped.
+        struct AbortOnDrop(tokio::task::JoinHandle<()>);
+
+        impl Drop for AbortOnDrop {
+            fn drop(&mut self) {
+                self.0.abort();
             }
         }
 
         /// The local listener records the `ClientHello` of each connection,
-        /// with all its groups and key shares: two connections to one
-        /// listener, the first with another group list than the second.
+        /// with all its groups and key shares, in the order of the
+        /// connections: a `ClientHello` with another group list than the
+        /// others, sent in two parts; a connection with no TLS; a connection
+        /// that sends nothing and stays open; a `ClientHello` with the default
+        /// settings; and one more, from a task of the value of `connect`, after
+        /// `connect` ends.
         #[tokio::test]
         async fn local_listener_records_each_connection() {
             let (provider_name, hybrid, provider) = backend();
-            // The groups of the provider in reverse order, and after them a
-            // group that no other part of this test names.
+            // The groups of the provider in reverse order, and after them two
+            // groups that no other part of this test names.
             let mut other = provider.clone();
             other.kx_groups.reverse();
-            other.kx_groups.push(&PrivateUseGroup);
-            let providers = [other, provider];
-            let flights = providers
-                .iter()
-                .map(|provider| {
-                    default_config(provider.clone())
-                        .and_then(|config| first_flight(config, "localhost"))
-                        .expect("cannot make the first TLS records of a rustls client")
-                })
-                .collect::<Vec<_>>();
-            let hellos = local_connections(Stop::Close, |address| {
-                let flights = flights.clone();
-                async move {
-                    for flight in flights {
-                        let mut tcp = TcpStream::connect(address)
-                            .await
-                            .expect("cannot connect to the local listener");
-                        tcp.write_all(&flight)
-                            .await
-                            .expect("cannot send to the local listener");
-                        // The listener closes the connection after the
-                        // `ClientHello`.
-                        let _ = tcp.read_to_end(&mut Vec::new()).await;
-                    }
-                }
-            })
-            .await;
-            assert_eq!(
-                hellos.len(),
-                2,
-                "the local listener recorded {} connections, not 2",
-                hellos.len()
+            other.kx_groups.extend(
+                PRIVATE_USE_GROUPS
+                    .iter()
+                    .map(|g| g as &dyn SupportedKxGroup),
             );
-
-            let mut offers = Vec::new();
-            for ((hello, flight), provider) in hellos.iter().zip(&flights).zip(&providers) {
-                assert!(
-                    hello.is_some() && *hello == client_hello(flight),
-                    "the local listener recorded another ClientHello than the one of its connection"
+            // The `ClientHello` message of a rustls client with the default
+            // settings of a provider: its first flight is one TLS record.
+            let hello_of = |provider: &CryptoProvider| -> Vec<u8> {
+                let records = default_config(provider.clone())
+                    .and_then(|config| first_flight(config, "localhost"))
+                    .expect("cannot make the first TLS records of a rustls client");
+                assert_eq!(
+                    usize::from(u16::from_be_bytes([records[3], records[4]])) + 5,
+                    records.len(),
+                    "the first flight of a rustls client is not one TLS record"
                 );
-                let offer = offer(hello.as_deref().unwrap()).expect("cannot read a ClientHello");
-                let groups = provider
+                records[5..].to_vec()
+            };
+            // rustls sends at most two key shares, so the test adds key shares
+            // for the two groups of the private use range.
+            let hellos = [
+                with_key_shares(&hello_of(&other), &[0xfe00, 0xfe01])
+                    .expect("cannot add key shares to a ClientHello"),
+                hello_of(&provider),
+                hello_of(&provider),
+            ];
+            let groups = |provider: &CryptoProvider| {
+                provider
                     .kx_groups
                     .iter()
                     .map(|group| group.name())
+                    .collect::<Vec<_>>()
+            };
+            let expected_groups = [groups(&other), groups(&provider), groups(&provider)];
+
+            let recorded = local_connections(Stop::Close, |address| {
+                let records = hellos
+                    .iter()
+                    .map(|hello| {
+                        let mut record = vec![22, 3, 1];
+                        record.extend(u16::try_from(hello.len()).unwrap().to_be_bytes());
+                        record.extend(hello);
+                        record
+                    })
                     .collect::<Vec<_>>();
-                assert_eq!(
-                    offer.groups, groups,
-                    "a recorded ClientHello offers other groups than the list of its client"
-                );
-                // rustls sends a key share for the first group of the list.
-                assert_eq!(
-                    offer.key_shares.first(),
-                    groups.first(),
-                    "the first key share of a recorded ClientHello is not for the first group of \
-                     the list of its client"
-                );
-                offers.push(offer);
-            }
+                async move {
+                    let connect = move || async move {
+                        TcpStream::connect(address)
+                            .await
+                            .expect("cannot connect to the local listener")
+                    };
+                    // The listener closes a connection after its `ClientHello`,
+                    // or at its first byte that is not a TLS handshake record.
+                    let send = move |parts: Vec<Vec<u8>>| async move {
+                        let mut tcp = connect().await;
+                        for part in parts {
+                            tcp.write_all(&part)
+                                .await
+                                .expect("cannot send to the local listener");
+                            tokio::time::sleep(Duration::from_millis(50)).await;
+                        }
+                        let _ = tcp.read_to_end(&mut Vec::new()).await;
+                    };
+                    let [first, second, late] = records.try_into().unwrap();
+                    send(vec![first[..10].to_vec(), first[10..].to_vec()]).await;
+                    send(vec![b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n".to_vec()]).await;
+                    let silent = connect().await;
+                    send(vec![second]).await;
+                    let late = tokio::spawn(async move {
+                        tokio::time::sleep(Duration::from_millis(100)).await;
+                        send(vec![late]).await;
+                    });
+                    (silent, AbortOnDrop(late))
+                }
+            })
+            .await;
+
+            let expected = [
+                Some(&hellos[0]),
+                None,
+                None,
+                Some(&hellos[1]),
+                Some(&hellos[2]),
+            ];
+            assert!(
+                recorded.iter().map(Option::as_ref).eq(expected),
+                "the local listener recorded {} connections, not the ClientHello messages \
+                 (or none) of the 5 connections in their order",
+                recorded.len()
+            );
+            let offers = hellos
+                .iter()
+                .zip(&expected_groups)
+                .map(|(hello, groups)| {
+                    let offer = offer(hello).expect("cannot read a ClientHello");
+                    assert_eq!(
+                        &offer.groups, groups,
+                        "a ClientHello offers other groups than the list of its client"
+                    );
+                    // rustls sends a key share for the first group of the list.
+                    assert_eq!(
+                        offer.key_shares.first(),
+                        groups.first(),
+                        "the first key share of a ClientHello is not for the first group of the \
+                         list of its client"
+                    );
+                    offer
+                })
+                .collect::<Vec<_>>();
+            let added = [NamedGroup::from(0xfe00), NamedGroup::from(0xfe01)];
+            assert!(
+                offers[0].key_shares.len() >= 3 && offers[0].key_shares.ends_with(&added),
+                "the key shares of a ClientHello are {:?}, not its own key shares and then {added:?}",
+                offers[0].key_shares
+            );
             // With the default groups of a provider that has X25519MLKEM768,
             // rustls also sends a key share for a classical group (0.23.48:
             // X25519, which X25519MLKEM768 holds; 0.23.49: the first classical
@@ -1310,6 +1430,175 @@ mod tests {
                 "a default rustls client of the {provider_name} provider sends the key shares \
                  {shares:?}, with no key share for a classical group"
             );
+        }
+
+        /// A certificate check that accepts every server, for the local TLS
+        /// server of `recorder_reads_each_handshake`: that test checks what
+        /// `RecordHandshakes` reads from a connection, not the certificate check.
+        #[derive(Debug)]
+        struct AcceptAnyServer;
+
+        impl ServerCertVerifier for AcceptAnyServer {
+            fn verify_server_cert(
+                &self,
+                _: &CertificateDer<'_>,
+                _: &[CertificateDer<'_>],
+                _: &ServerName<'_>,
+                _: &[u8],
+                _: UnixTime,
+            ) -> Result<ServerCertVerified, rustls::Error> {
+                Ok(ServerCertVerified::assertion())
+            }
+
+            fn verify_tls12_signature(
+                &self,
+                _: &[u8],
+                _: &CertificateDer<'_>,
+                _: &DigitallySignedStruct,
+            ) -> Result<HandshakeSignatureValid, rustls::Error> {
+                Ok(HandshakeSignatureValid::assertion())
+            }
+
+            fn verify_tls13_signature(
+                &self,
+                _: &[u8],
+                _: &CertificateDer<'_>,
+                _: &DigitallySignedStruct,
+            ) -> Result<HandshakeSignatureValid, rustls::Error> {
+                Ok(HandshakeSignatureValid::assertion())
+            }
+
+            fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+                vec![SignatureScheme::ECDSA_NISTP256_SHA256]
+            }
+        }
+
+        /// The key of the local TLS server: its signatures are zero bytes,
+        /// which `AcceptAnyServer` accepts.
+        #[derive(Debug)]
+        struct UncheckedKey;
+
+        impl SigningKey for UncheckedKey {
+            fn choose_scheme(&self, offered: &[SignatureScheme]) -> Option<Box<dyn Signer>> {
+                offered
+                    .contains(&SignatureScheme::ECDSA_NISTP256_SHA256)
+                    .then(|| Box::new(UncheckedKey) as Box<dyn Signer>)
+            }
+
+            fn algorithm(&self) -> SignatureAlgorithm {
+                SignatureAlgorithm::ECDSA
+            }
+        }
+
+        impl Signer for UncheckedKey {
+            fn sign(&self, _: &[u8]) -> Result<Vec<u8>, rustls::Error> {
+                Ok(vec![0; 64])
+            }
+
+            fn scheme(&self) -> SignatureScheme {
+                SignatureScheme::ECDSA_NISTP256_SHA256
+            }
+        }
+
+        /// A local TLS server that allows only `group` and `version`. It
+        /// completes the handshake of each connection, then closes it.
+        fn local_tls_server(
+            group: NamedGroup,
+            version: &'static SupportedProtocolVersion,
+        ) -> SocketAddr {
+            let mut provider = backend().2;
+            provider.kx_groups.retain(|kx| kx.name() == group);
+            let key =
+                CertifiedKey::new(vec![CertificateDer::from(vec![0])], Arc::new(UncheckedKey));
+            let config = Arc::new(
+                ServerConfig::builder_with_provider(Arc::new(provider))
+                    .with_protocol_versions(&[version])
+                    .expect("cannot make the configuration of the local TLS server")
+                    .with_no_client_auth()
+                    .with_cert_resolver(Arc::new(SingleCertAndKey::from(key))),
+            );
+            let listener =
+                std::net::TcpListener::bind("127.0.0.1:0").expect("cannot listen on a local port");
+            let address = listener.local_addr().unwrap();
+            std::thread::spawn(move || {
+                for tcp in listener.incoming() {
+                    let (Ok(mut tcp), Ok(mut conn)) =
+                        (tcp, ServerConnection::new(Arc::clone(&config)))
+                    else {
+                        continue;
+                    };
+                    while conn.is_handshaking() && conn.complete_io(&mut tcp).is_ok() {}
+                    let _ = conn.complete_io(&mut tcp);
+                }
+            });
+            address
+        }
+
+        /// `RecordHandshakes` records the TLS version, the group that the server
+        /// selected and the kind of each handshake: a local TLS server that
+        /// allows only the last group of the default offer (not the first
+        /// preference of the client), with TLS 1.3 and with TLS 1.2.
+        #[tokio::test]
+        async fn recorder_reads_each_handshake() {
+            let (provider_name, _, provider) = backend();
+            let default_offer = default_offer(provider_name, provider.clone());
+            let group = *default_offer.groups.last().unwrap();
+            assert_ne!(Some(&group), default_offer.groups.first());
+            // A server selects a group with no key share of the client after a
+            // HelloRetryRequest (TLS 1.3 only).
+            let tls13_kind = if default_offer.key_shares.contains(&group) {
+                HandshakeKind::Full
+            } else {
+                HandshakeKind::FullWithHelloRetryRequest
+            };
+            let cases = [
+                (
+                    &rustls::version::TLS13,
+                    ProtocolVersion::TLSv1_3,
+                    tls13_kind,
+                ),
+                (
+                    &rustls::version::TLS12,
+                    ProtocolVersion::TLSv1_2,
+                    HandshakeKind::Full,
+                ),
+            ];
+            for (version, version_name, kind) in cases {
+                let address = local_tls_server(group, version);
+                let mut config = default_config(provider.clone())
+                    .expect("cannot make a rustls client configuration");
+                config
+                    .dangerous()
+                    .set_certificate_verifier(Arc::new(AcceptAnyServer));
+                let mut http = HttpConnector::new();
+                http.enforce_http(false);
+                let attempts = Arc::new(AtomicUsize::new(0));
+                let handshakes = Arc::new(Mutex::new(Vec::new()));
+                let recorder = RecordHandshakes {
+                    inner: hyper_rustls::HttpsConnectorBuilder::new()
+                        .with_tls_config(config)
+                        .https_or_http()
+                        .enable_http1()
+                        .wrap_connector(http),
+                    attempts: Arc::clone(&attempts),
+                    handshakes: Arc::clone(&handshakes),
+                };
+                let client = crate::Client::with_http_client(build_http_client(recorder))
+                    .with_url(format!("https://localhost:{}", address.port()));
+                // The server closes each connection after its handshake, so the
+                // query fails.
+                tokio::time::timeout(LOCAL_TIMEOUT, client.query("SELECT 1").fetch_one::<u8>())
+                    .await
+                    .expect("a query to the local TLS server did not end")
+                    .expect_err("the local TLS server sends no response");
+                assert_eq!(attempts.load(Ordering::SeqCst), 1, "{version_name:?}");
+                assert_eq!(
+                    *handshakes.lock().unwrap(),
+                    [(Some(version_name), Some(group), Some(kind))],
+                    "RecordHandshakes recorded other TLS parameters than the handshake with a \
+                     server that allows only {group:?} and {version_name:?}"
+                );
+            }
         }
 
         fn version_name(version: Option<ProtocolVersion>) -> String {
