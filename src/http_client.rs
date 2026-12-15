@@ -1000,21 +1000,24 @@ mod tests {
             );
 
             // The checks of the process-wide default crypto provider of rustls
-            // run in a new process of this test binary: in this process,
+            // run in new processes of this test binary: in this process,
             // another test can set the default first.
             let path = module_path!().split_once("::").unwrap().1;
-            let output = std::process::Command::new(std::env::current_exe().unwrap())
-                .arg(format!("{path}::process_default_in_new_process"))
-                .args(["--exact", "--nocapture", "--test-threads=1"])
-                .env(PROCESS_DEFAULT_CHILD, "1")
-                .output()
-                .expect("cannot start this test binary again");
-            let stdout = String::from_utf8_lossy(&output.stdout);
-            assert!(
-                output.status.success() && stdout.contains("PQ-TLS-PROCESS-DEFAULT checked"),
-                "process_default_in_new_process failed in a new process:\n{stdout}\n{}",
-                String::from_utf8_lossy(&output.stderr)
-            );
+            for mode in ["none", "installed"] {
+                let output = std::process::Command::new(std::env::current_exe().unwrap())
+                    .arg(format!("{path}::process_default_in_new_process"))
+                    .args(["--exact", "--ignored", "--nocapture", "--test-threads=1"])
+                    .env(PROCESS_DEFAULT_CHILD, mode)
+                    .output()
+                    .expect("cannot start this test binary again");
+                let stdout = String::from_utf8_lossy(&output.stdout);
+                assert!(
+                    output.status.success()
+                        && stdout.contains(&format!("PQ-TLS-PROCESS-DEFAULT {mode} checked")),
+                    "process_default_in_new_process ({mode}) failed in a new process:\n{stdout}\n{}",
+                    String::from_utf8_lossy(&output.stderr)
+                );
+            }
 
             // The CI steps require this line: the row of the table that the
             // test checked, after all its checks.
@@ -1025,48 +1028,70 @@ mod tests {
         }
 
         /// The environment variable that turns on
-        /// `process_default_in_new_process`.
+        /// `process_default_in_new_process`, with its mode: `none` (the
+        /// application sets no default) or `installed` (the application sets a
+        /// default before its first `Client::default()`).
         const PROCESS_DEFAULT_CHILD: &str = "CLICKHOUSE_TEST_TLS_PROCESS_DEFAULT_CHILD";
 
-        /// `client_hello_of_client_default` runs this test in a new process of
+        /// `client_hello_of_client_default` runs this test in new processes of
         /// this test binary, so that no other test sets the process-wide
         /// default crypto provider of rustls first. `Client::default()` must
         /// not set that default (it changes the TLS settings of the other
         /// rustls clients of the process), and it must not follow a default
-        /// that the application sets: it gives the provider of its features.
+        /// that the application sets: it uses the provider of its features.
         #[tokio::test]
+        #[ignore = "client_hello_of_client_default runs it in a new process"]
         async fn process_default_in_new_process() {
-            if std::env::var_os(PROCESS_DEFAULT_CHILD).is_none() {
+            let Ok(mode) = std::env::var(PROCESS_DEFAULT_CHILD) else {
+                eprintln!("Skipping test: client_hello_of_client_default runs it");
                 return;
-            }
+            };
             let (provider_name, _, provider) = backend();
             let default_offer = default_offer(provider_name, provider);
             assert!(
                 CryptoProvider::get_default().is_none(),
                 "the process-wide default crypto provider of rustls is set before the test"
             );
-            local_client_hello(crate::Client::default(), "Client::default()").await;
-            assert!(
-                CryptoProvider::get_default().is_none(),
-                "Client::default() set the process-wide default crypto provider of rustls"
-            );
-
-            // An application sets a default that has only X25519.
-            let mut classical = backend().2;
-            classical
-                .kx_groups
-                .retain(|group| group.name() == NamedGroup::X25519);
-            classical
-                .install_default()
-                .expect("cannot set the process-wide default crypto provider of rustls");
-            let hello = local_client_hello(crate::Client::default(), "Client::default()").await;
-            assert!(
-                offer(&hello).is_some_and(|offer| offer == default_offer),
-                "Client::default() follows the process-wide default crypto provider of rustls: \
-                 with a default that has only X25519, it offers {:?}",
-                offer(&hello).map(|offer| offer.groups)
-            );
-            println!("PQ-TLS-PROCESS-DEFAULT checked");
+            match mode.as_str() {
+                "none" => {
+                    local_client_hello(crate::Client::default(), "Client::default()").await;
+                    assert!(
+                        CryptoProvider::get_default().is_none(),
+                        "Client::default() set the process-wide default crypto provider of rustls"
+                    );
+                }
+                "installed" => {
+                    // Before its first `Client::default()`, an application sets a
+                    // default with only X25519 and only one cipher suite.
+                    let mut classical = backend().2;
+                    classical
+                        .kx_groups
+                        .retain(|group| group.name() == NamedGroup::X25519);
+                    classical.cipher_suites.retain(|suite| {
+                        suite.suite() == CipherSuite::TLS13_CHACHA20_POLY1305_SHA256
+                    });
+                    classical
+                        .install_default()
+                        .expect("cannot set the process-wide default crypto provider of rustls");
+                    let installed = CryptoProvider::get_default().map(Arc::as_ptr);
+                    let hello =
+                        local_client_hello(crate::Client::default(), "Client::default()").await;
+                    let client_offer = offer(&hello);
+                    assert!(
+                        client_offer.as_ref() == Some(&default_offer),
+                        "Client::default() follows the process-wide default crypto provider of \
+                         rustls: with a default that has only X25519 and one cipher suite, it \
+                         offers {:?}",
+                        client_offer.map(|offer| (offer.groups, offer.cipher_suites))
+                    );
+                    assert!(
+                        CryptoProvider::get_default().map(Arc::as_ptr) == installed,
+                        "Client::default() changed the process-wide default crypto provider of rustls"
+                    );
+                }
+                _ => panic!("{PROCESS_DEFAULT_CHILD} must be `none` or `installed`"),
+            }
+            println!("PQ-TLS-PROCESS-DEFAULT {mode} checked");
         }
 
         #[test]
