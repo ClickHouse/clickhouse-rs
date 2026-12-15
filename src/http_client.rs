@@ -203,15 +203,31 @@ mod tests {
         result
     }
 
+    /// The text of an error and of its sources. A source whose text the
+    /// text already ends with (an error that shows its source) is left out.
     fn error_chain(err: &(dyn StdError + 'static)) -> String {
         let mut text = err.to_string();
         let mut source = err.source();
         while let Some(cause) = source {
-            text.push_str(": ");
-            text.push_str(&cause.to_string());
+            let cause_text = cause.to_string();
+            if !text.ends_with(&cause_text) {
+                text.push_str(": ");
+                text.push_str(&cause_text);
+            }
             source = cause.source();
         }
         text
+    }
+
+    /// The code of an error response of the server (`Code: <digits>`), else
+    /// `unknown`. The other text of the response is not shown: it can name a
+    /// user, a host or an address.
+    fn response_code(response: &str) -> &str {
+        response
+            .split_once("Code: ")
+            .and_then(|(_, rest)| rest.split(|c: char| !c.is_ascii_digit()).next())
+            .filter(|code| !code.is_empty())
+            .unwrap_or("unknown")
     }
 
     /// What a failure message shows of an error of a query. The text of an
@@ -293,7 +309,7 @@ mod tests {
         )));
         assert_eq!(
             error_text(&network, host, "Secret1"),
-            r#"network error: invalid peer certificate: certificate not valid for name "<host>"; certificate is only valid for DnsName("<name>"): invalid peer certificate: certificate not valid for name "<host>"; certificate is only valid for DnsName("<name>")"#,
+            r#"network error: invalid peer certificate: certificate not valid for name "<host>"; certificate is only valid for DnsName("<name>")"#,
         );
         assert_eq!(
             error_text(&Error::TimedOut, host, "Secret1"),
@@ -321,9 +337,43 @@ mod tests {
                 Error::DataFormat(Box::new(std::io::Error::other("alice"))),
                 "DataFormat",
             ),
+            (
+                Error::Decompression("unknown `Content-Encoding`: \"alice\"".into()),
+                "Decompression",
+            ),
+            (Error::Compression("alice".into()), "Compression"),
+            (
+                Error::InvalidColumnsHeader("type alice".into()),
+                "InvalidColumnsHeader",
+            ),
+            (Error::Unsupported("alice".to_owned()), "Unsupported"),
         ] {
             let text = error_text(&err, host, "Secret1");
             assert_eq!(text, format!("a `{kind}` error (its text is not shown)"));
+        }
+    }
+
+    #[test]
+    fn code_of_error_responses() {
+        for (response, code) in [
+            (
+                "Code: 516. DB::Exception: alice: Authentication failed. \
+                 (AUTHENTICATION_FAILED) (version 25.8.1.1 (official build))",
+                "516",
+            ),
+            (
+                "Code: 194. DB::Exception: user abc.example.net: password is incorrect",
+                "194",
+            ),
+            ("no route for alice at edge-7.internal.example", "unknown"),
+            (
+                "Moved to https://alice:pw@other.example.net/next",
+                "unknown",
+            ),
+            ("the end of the text: Code: ", "unknown"),
+            ("", "unknown"),
+        ] {
+            assert_eq!(response_code(response), code, "{response}");
         }
     }
 
@@ -349,15 +399,17 @@ mod tests {
     /// test also compares the TLS versions, the supported groups and the key
     /// share groups of the first `ClientHello` of `Client::default()` (sent to
     /// a local listener) with the ones of a rustls client with the default
-    /// settings of the same crypto provider. It does not compare the cipher
-    /// suites.
+    /// settings of the same crypto provider, and requires a key share for
+    /// `X25519MLKEM768` when the provider has it. The client of the Cloud
+    /// query must send the same `ClientHello` as `Client::default()`, random
+    /// values aside.
     ///
     /// There is no such test for `native-tls`: `hyper-tls` does not give the
     /// negotiated group. The `test-cloud` CI job uses `rustls-tls`.
     #[cfg(not(feature = "native-tls"))]
     #[cfg(any(feature = "rustls-tls-aws-lc", feature = "rustls-tls-ring"))]
     mod handshake {
-        use super::{cloud_location, error_text};
+        use super::{cloud_location, error_text, response_code};
         use crate::http_client::{build_http_client, default_connector};
         use hyper::Uri;
         use hyper_rustls::{HttpsConnector, MaybeHttpsStream};
@@ -474,8 +526,37 @@ mod tests {
             key_shares: Vec<NamedGroup>,
         }
 
-        /// Reads the `ClientHello` of the first TLS record of a client.
-        fn offer(record: &[u8]) -> Option<Offer> {
+        /// The `ClientHello` message at the start of the TLS records of a
+        /// client (a message can span records). `None` if the records hold no
+        /// `ClientHello`, or not all of it.
+        fn client_hello(mut records: &[u8]) -> Option<Vec<u8>> {
+            let mut message = Vec::new();
+            loop {
+                let header = records.get(..5)?;
+                // A handshake record (22).
+                if header[0] != 22 {
+                    return None;
+                }
+                let len = usize::from(u16::from_be_bytes([header[3], header[4]]));
+                message.extend_from_slice(records.get(5..5 + len)?);
+                records = &records[5 + len..];
+                // A `ClientHello` (1) and its length of 3 bytes.
+                match message.as_slice() {
+                    [1, a, b, c, ..] => {
+                        let len = usize::from(*a) << 16 | usize::from(*b) << 8 | usize::from(*c);
+                        if message.len() >= 4 + len {
+                            message.truncate(4 + len);
+                            return Some(message);
+                        }
+                    }
+                    [] | [1] | [1, _] | [1, _, _] => {}
+                    _ => return None,
+                }
+            }
+        }
+
+        /// What a `ClientHello` message offers.
+        fn offer(hello: &[u8]) -> Option<Offer> {
             fn take<'a>(input: &mut &'a [u8], len: usize) -> Option<&'a [u8]> {
                 let (head, tail) = (input.get(..len)?, input.get(len..)?);
                 *input = tail;
@@ -492,12 +573,8 @@ mod tests {
                 take(input, usize::from(len?))
             }
 
-            let mut input = record;
-            // A handshake record (22) with a `ClientHello` (1).
-            let header = take(&mut input, 9)?;
-            if header[0] != 22 || header[5] != 1 {
-                return None;
-            }
+            let mut input = hello;
+            take(&mut input, 4)?; // the type and the length of the message
             take(&mut input, 2 + 32)?; // the legacy version and the random
             let len = byte(&mut input).map(u16::from);
             vector(&mut input, len)?; // the session ID
@@ -553,41 +630,159 @@ mod tests {
             Some(offer)
         }
 
-        /// The offer of a rustls client with the default settings of the provider.
-        fn default_offer(provider: CryptoProvider) -> Option<Offer> {
-            let config = ClientConfig::builder_with_provider(Arc::new(provider))
-                .with_safe_default_protocol_versions()
-                .ok()?
-                .with_root_certificates(RootCertStore::empty())
-                .with_no_client_auth();
-            let name = ServerName::try_from("127.0.0.1").ok()?;
-            let mut conn = ClientConnection::new(Arc::new(config), name).ok()?;
-            let mut record = Vec::new();
-            conn.write_tls(&mut record).ok()?;
-            offer(&record)
+        /// The parts of a `ClientHello` message, with its random values set to
+        /// zero (the random, the session ID, the keys of the key shares), and
+        /// its extensions sorted (rustls sends them in a random order). Two
+        /// clients with the same TLS settings send the same shape to a server
+        /// name.
+        type Shape = (Vec<u8>, Vec<(usize, Vec<u8>)>);
+
+        fn shape(hello: &[u8]) -> Option<Shape> {
+            let number = |bytes: &[u8], at: usize| -> Option<usize> {
+                let bytes = bytes.get(at..at + 2)?;
+                Some(usize::from(u16::from_be_bytes([bytes[0], bytes[1]])))
+            };
+            let mut head = hello.to_vec();
+            let mut at = 4 + 2; // the type, the length and the legacy version
+            head.get_mut(at..at + 32)?.fill(0); // the random
+            at += 32;
+            let len = usize::from(*hello.get(at)?);
+            head.get_mut(at + 1..at + 1 + len)?.fill(0); // the session ID
+            at += 1 + len;
+            at += 2 + number(hello, at)?; // the cipher suites
+            at += 1 + usize::from(*hello.get(at)?); // the compression methods
+            let end = at + 2 + number(hello, at)?;
+            at += 2;
+            head.truncate(at);
+
+            let mut extensions = Vec::new();
+            while at < end {
+                let (kind, len) = (number(hello, at)?, number(hello, at + 2)?);
+                at += 4;
+                let mut data = hello.get(at..at + len)?.to_vec();
+                // key_share: a list of a group, the length of a key, a key.
+                if kind == 51 {
+                    let mut share = 2;
+                    while share < len {
+                        let key_len = number(&data, share + 2)?;
+                        data.get_mut(share + 4..share + 4 + key_len)?.fill(0);
+                        share += 4 + key_len;
+                    }
+                }
+                extensions.push((kind, data));
+                at += len;
+            }
+            extensions.sort();
+            (at == end && end == hello.len()).then_some((head, extensions))
         }
 
-        /// The offer of the first TLS record that `Client::default()` sends.
-        async fn client_default_offer() -> Option<Offer> {
-            let listener = TcpListener::bind("127.0.0.1:0").await.ok()?;
-            let url = format!("https://{}", listener.local_addr().ok()?);
-            let first_record = async {
-                let (mut tcp, _) = listener.accept().await.ok()?;
-                let mut record = vec![0; 5];
-                tcp.read_exact(&mut record).await.ok()?;
-                let len = u16::from_be_bytes([record[3], record[4]]);
-                record.resize(5 + usize::from(len), 0);
-                tcp.read_exact(&mut record[5..]).await.ok()?;
-                // The connection closes here, and the query fails.
-                Some(record)
+        /// A rustls client configuration with the default settings of the provider.
+        fn default_config(provider: CryptoProvider) -> Option<ClientConfig> {
+            Some(
+                ClientConfig::builder_with_provider(Arc::new(provider))
+                    .with_safe_default_protocol_versions()
+                    .ok()?
+                    .with_root_certificates(RootCertStore::empty())
+                    .with_no_client_auth(),
+            )
+        }
+
+        /// The TLS records that a rustls client sends first.
+        fn first_flight(config: ClientConfig, name: &str) -> Option<Vec<u8>> {
+            let name = ServerName::try_from(name.to_owned()).ok()?;
+            let mut conn = ClientConnection::new(Arc::new(config), name).ok()?;
+            let mut records = Vec::new();
+            while conn.wants_write() {
+                conn.write_tls(&mut records).ok()?;
+            }
+            Some(records)
+        }
+
+        /// A client like `Client::default()`, with the connector of `default()`
+        /// in `RecordHandshakes`.
+        fn recording_client(
+            attempts: &Arc<AtomicUsize>,
+            handshakes: &Arc<Mutex<Vec<Handshake>>>,
+        ) -> crate::Client {
+            let connector = RecordHandshakes {
+                inner: default_connector(),
+                attempts: Arc::clone(attempts),
+                handshakes: Arc::clone(handshakes),
             };
-            let client = crate::Client::default().with_url(url);
+            crate::Client::with_http_client(build_http_client(connector))
+        }
+
+        /// The `ClientHello` message that a client sends for a query to a
+        /// local listener, with the server name `localhost`.
+        async fn local_client_hello(client: crate::Client) -> Option<Vec<u8>> {
+            let listener = TcpListener::bind("127.0.0.1:0").await.ok()?;
+            let url = format!("https://localhost:{}", listener.local_addr().ok()?.port());
+            let hello = async {
+                let (mut tcp, _) = listener.accept().await.ok()?;
+                let mut records = Vec::new();
+                let mut buffer = [0; 4096];
+                loop {
+                    if let Some(hello) = client_hello(&records) {
+                        // The connection closes here, and the query fails.
+                        return Some(hello);
+                    }
+                    let len = tcp.read(&mut buffer).await.ok()?;
+                    if len == 0 {
+                        return None;
+                    }
+                    records.extend_from_slice(&buffer[..len]);
+                }
+            };
+            let client = client.with_url(url);
             let query = client.query("SELECT 1").fetch_one::<u8>();
-            let (record, _) =
-                tokio::time::timeout(LOCAL_TIMEOUT, async { tokio::join!(first_record, query) })
+            let (hello, _) =
+                tokio::time::timeout(LOCAL_TIMEOUT, async { tokio::join!(hello, query) })
                     .await
                     .ok()?;
-            offer(&record?)
+            hello
+        }
+
+        #[test]
+        fn client_hello_over_records() {
+            let config = || default_config(backend().2).unwrap();
+            let records = first_flight(config(), "localhost").unwrap();
+            let hello = client_hello(&records).unwrap();
+            assert_eq!(hello.len() + 5, records.len());
+
+            let mut small = config();
+            small.max_fragment_size = Some(64);
+            let split = first_flight(small, "localhost").unwrap();
+            let split_hello = client_hello(&split).unwrap();
+            assert!(split.len() > split_hello.len() + 5, "one record only");
+            assert!(client_hello(&split[..split.len() - 1]).is_none());
+            assert_ne!(split_hello, hello);
+            assert_eq!(shape(&split_hello), shape(&hello));
+            assert!(shape(&hello).is_some());
+
+            let offer = offer(&hello).unwrap();
+            assert!(offer.versions.contains(&ProtocolVersion::TLSv1_3));
+            assert!(!offer.key_shares.is_empty() && offer.groups.len() > offer.key_shares.len());
+            assert!(
+                offer
+                    .key_shares
+                    .iter()
+                    .all(|group| offer.groups.contains(group))
+            );
+
+            // Another setting gives another shape.
+            let mut no_sni = config();
+            no_sni.enable_sni = false;
+            let no_sni = client_hello(&first_flight(no_sni, "localhost").unwrap()).unwrap();
+            assert_ne!(shape(&no_sni), shape(&hello));
+            let mut alpn = config();
+            alpn.alpn_protocols = vec![b"http/1.1".to_vec()];
+            let alpn = client_hello(&first_flight(alpn, "localhost").unwrap()).unwrap();
+            assert_ne!(shape(&alpn), shape(&hello));
+
+            // A record that is not a handshake record.
+            let mut alert = records.clone();
+            alert[0] = 21;
+            assert!(client_hello(&alert).is_none());
         }
 
         fn version_name(version: Option<ProtocolVersion>) -> String {
@@ -638,17 +833,20 @@ mod tests {
             } else {
                 format!("no:{provider_name}-provider-without-X25519MLKEM768")
             };
-            let default_offer = default_offer(provider);
-            let client_offer = client_default_offer().await;
+            let default_offer = default_config(provider)
+                .and_then(|config| first_flight(config, "localhost"))
+                .and_then(|records| client_hello(&records))
+                .and_then(|hello| offer(&hello));
+            let client_hello = local_client_hello(crate::Client::default()).await;
+            let recording_hello = {
+                let attempts = Arc::new(AtomicUsize::new(0));
+                let handshakes = Arc::new(Mutex::new(Vec::new()));
+                local_client_hello(recording_client(&attempts, &handshakes)).await
+            };
 
             let attempts = Arc::new(AtomicUsize::new(0));
             let handshakes = Arc::new(Mutex::new(Vec::new()));
-            let connector = RecordHandshakes {
-                inner: default_connector(),
-                attempts: Arc::clone(&attempts),
-                handshakes: Arc::clone(&handshakes),
-            };
-            let client = crate::Client::with_http_client(build_http_client(connector))
+            let client = recording_client(&attempts, &handshakes)
                 .with_url(format!("https://{host}:8443"))
                 .with_user("default")
                 .with_password(password.as_str());
@@ -679,11 +877,7 @@ mod tests {
                 // handshake is complete (the checks below require TLS 1.3).
                 // This test does not check the credentials.
                 Err(crate::error::Error::BadResponse(response)) => {
-                    let code = response
-                        .split_once("Code: ")
-                        .and_then(|(_, rest)| rest.split(|c: char| !c.is_ascii_digit()).next())
-                        .filter(|code| !code.is_empty())
-                        .unwrap_or("unknown");
+                    let code = response_code(&response);
                     eprintln!("The server answered SELECT 1 with error code {code}");
                 }
                 Err(err) => panic!(
@@ -758,12 +952,33 @@ mod tests {
                 eprintln!("Skipping the strict check: hybrid_support={hybrid_support}");
             }
 
+            let client_hello =
+                client_hello.expect("Client::default() sent no ClientHello to a local listener");
             let client_offer =
-                client_offer.expect("Client::default() sent no ClientHello to a local listener");
+                offer(&client_hello).expect("cannot read the ClientHello of Client::default()");
             assert_eq!(
                 client_offer, default_offer,
                 "Client::default() offers other TLS versions or key exchange groups than a \
                  default rustls client of the {provider_name} provider"
+            );
+            // Also when the server selected another group.
+            assert!(
+                !hybrid
+                    || client_offer.groups.contains(&NamedGroup::X25519MLKEM768)
+                        && client_offer
+                            .key_shares
+                            .contains(&NamedGroup::X25519MLKEM768),
+                "Client::default() sends no key share for X25519MLKEM768, which the \
+                 {provider_name} provider has"
+            );
+            // The Cloud query above used the client of this test, so it must
+            // send the same `ClientHello` as `Client::default()`.
+            let recording_hello = recording_hello
+                .expect("the client of this test sent no ClientHello to a local listener");
+            let shape_of_default = shape(&client_hello);
+            assert!(
+                shape_of_default.is_some() && shape_of_default == shape(&recording_hello),
+                "the client of this test sends another ClientHello than Client::default()"
             );
         }
     }
