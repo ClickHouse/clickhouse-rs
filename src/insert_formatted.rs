@@ -548,6 +548,14 @@ impl InsertFormatted {
         Ok(())
     }
 
+    /// `true` if the request was started and can't accept more data.
+    pub(crate) fn is_closed(&self) -> bool {
+        matches!(
+            self.state,
+            InsertState::Terminated { .. } | InsertState::Completed
+        )
+    }
+
     pub(crate) fn abort(&mut self) {
         let _span = self.span.enter();
 
@@ -749,6 +757,10 @@ impl BufInsertFormatted {
 
     pub(crate) fn abort(&mut self) {
         self.insert.abort();
+    }
+
+    pub(crate) fn is_closed(&self) -> bool {
+        self.insert.is_closed()
     }
 }
 
