@@ -405,15 +405,20 @@ mod tests {
     /// TLS versions, the supported groups, the key share groups, the cipher
     /// suites and the signature schemes of the first `ClientHello` of
     /// `Client::default()` (sent to a local listener) with the ones of a
-    /// rustls client with the default settings of the provider. It requires
-    /// `X25519` (the classical fallback) in the offer, and a key share for
-    /// `X25519MLKEM768` when the provider has hybrid support. For one query,
-    /// `Client::default()` must make exactly one connection to a local
-    /// listener that closes the connection after the `ClientHello`, and to one
-    /// that answers with a `handshake_failure` alert: a client that tries again
+    /// rustls client with the default settings of the provider, and then the
+    /// whole `ClientHello` (also the server name, ALPN and the other
+    /// extensions), random values aside. It requires `X25519` (the classical
+    /// fallback) in the offer, and a key share for `X25519MLKEM768` when the
+    /// provider has hybrid support. For one query, `Client::default()` must
+    /// make exactly one connection to a local listener that ends the handshake
+    /// after the `ClientHello` in each way of `STOPS` (a close, four fatal
+    /// alerts, a reset, a stall, an HTTP answer): a client that tries again
     /// after a TLS error (with other settings, or with no TLS) fails. The
     /// client of the Cloud test must send the same `ClientHello` as
-    /// `Client::default()`, random values aside. The setting of rustls for the
+    /// `Client::default()`, random values aside. With the native root
+    /// certificates, `client_default_completes_each_handshake` also makes full
+    /// handshakes and queries with local HTTPS servers, one for each group of
+    /// the default offer. The setting of rustls for the
     /// whole process is its default crypto provider. It does not change a
     /// configuration with an explicit provider (`default_connector()` and this
     /// test give the provider). In two new processes of the test binary,
@@ -825,10 +830,12 @@ mod tests {
         const HTTP_ANSWER: &[u8] =
             b"HTTP/1.1 400 Bad Request\r\ncontent-length: 0\r\nconnection: close\r\n\r\n";
 
-        /// The time that a query to the local listener can take. With
-        /// `Stop::Stall`, the listener never answers, and the client has no
-        /// timeout for a TLS handshake: the test ends the query.
-        const STALLED_QUERY: Duration = Duration::from_secs(2);
+        /// The time that a query to the local listener with `Stop::Stall` can
+        /// take: the listener never answers, and the client has no timeout for
+        /// a TLS handshake, so the test ends the query.
+        /// A client that tries again after a handshake timeout of less than
+        /// this time makes a second connection, which the test counts.
+        const STALLED_QUERY: Duration = Duration::from_secs(6);
 
         /// The `ClientHello` message at the start of a connection, or `None`
         /// if the connection sends no `ClientHello` (a connection with no TLS,
@@ -882,7 +889,17 @@ mod tests {
             local_connections(stop, |address| async move {
                 let client = client.with_url(format!("https://localhost:{}", address.port()));
                 let query = client.query("SELECT 1").fetch_one::<u8>();
-                let _ = tokio::time::timeout(STALLED_QUERY, query).await;
+                if let Stop::Stall = stop {
+                    let _ = tokio::time::timeout(STALLED_QUERY, query).await;
+                } else {
+                    // The query ends with the error of the handshake, also
+                    // when the client tries again after a pause.
+                    assert!(
+                        query.await.is_err(),
+                        "a query to a local listener that ends the handshake with {stop:?} did \
+                         not fail"
+                    );
+                }
                 // The client stays alive until the late connections are counted.
                 client
             })
@@ -1004,14 +1021,6 @@ mod tests {
                 is_hybrid(*group, provider_name);
             }
             offer
-        }
-
-        /// What a `ClientHello` message offers, with no key shares.
-        fn offer_without_key_shares(hello: &[u8]) -> Option<Offer> {
-            offer(hello).map(|offer| Offer {
-                key_shares: Vec::new(),
-                ..offer
-            })
         }
 
         /// The shape of the `ClientHello` of a rustls client with the default
@@ -1949,6 +1958,47 @@ rn/PbvJApNr2xfQkT12grCuvb2WoYE+9Lk6pfG99n4hFAiO7ZhW5hXrY
 -----END PRIVATE KEY-----
 ";
 
+            /// A self-signed certificate for `localhost`, and its key: no
+            /// certificate authority issued it, so the client does not trust it.
+            const UNTRUSTED_CERT: &str = "\
+-----BEGIN CERTIFICATE-----
+MIIBuTCCAV+gAwIBAgIUJyGrzRvvQ8sdLE73m1tlgp6fOS8wCgYIKoZIzj0EAwIw
+FDESMBAGA1UEAwwJbG9jYWxob3N0MCAXDTI2MTIxNTE3MDMzMVoYDzIxMjYxMTIx
+MTcwMzMxWjAUMRIwEAYDVQQDDAlsb2NhbGhvc3QwWTATBgcqhkjOPQIBBggqhkjO
+PQMBBwNCAATGCMkSHhhbUYkzM7h84D1l8l/X8M3HjbNGiVDnedM+KOvPsN0KZE12
+EwbWRgPTs2kVo8NFcG4/0T9RRolEVGO3o4GMMIGJMB0GA1UdDgQWBBSGERfdwq8w
+UP7oNqd8ABLEW7pKtTAfBgNVHSMEGDAWgBSGERfdwq8wUP7oNqd8ABLEW7pKtTAM
+BgNVHRMBAf8EAjAAMA4GA1UdDwEB/wQEAwIHgDATBgNVHSUEDDAKBggrBgEFBQcD
+ATAUBgNVHREEDTALgglsb2NhbGhvc3QwCgYIKoZIzj0EAwIDSAAwRQIgc7bCEi56
+ZxjvcKAjVSMTXsnGoG6DGzx4TorwoezX+3YCIQDwJgpRwD3H+yEhPSrFKy1YJEZc
+ddO2cVQb6NigIfpCWw==
+-----END CERTIFICATE-----
+";
+            const UNTRUSTED_KEY: &str = "\
+-----BEGIN PRIVATE KEY-----
+MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgvmXyZFAuiosHq0CU
+OoTarDVJAf1jt4ysi1r51rmyR52hRANCAATGCMkSHhhbUYkzM7h84D1l8l/X8M3H
+jbNGiVDnedM+KOvPsN0KZE12EwbWRgPTs2kVo8NFcG4/0T9RRolEVGO3
+-----END PRIVATE KEY-----
+";
+
+            /// What a `ClientHello` message offers, with no key shares.
+            fn offer_without_key_shares(hello: &[u8]) -> Option<Offer> {
+                offer(hello).map(|offer| Offer {
+                    key_shares: Vec::new(),
+                    ..offer
+                })
+            }
+
+            /// A certificate that the client must refuse: what it is, the
+            /// certificate and its key, the host of the URL, and the error.
+            type Refusal = (
+                &'static str,
+                (&'static str, &'static str),
+                &'static str,
+                fn(&CertificateError) -> bool,
+            );
+
             /// What a local HTTPS server saw: the handshake, the number of
             /// requests with the query `SELECT 1`, and the number of connections.
             #[derive(Debug, PartialEq)]
@@ -1958,7 +2008,8 @@ rn/PbvJApNr2xfQkT12grCuvb2WoYE+9Lk6pfG99n4hFAiO7ZhW5hXrY
                 connections: usize,
             }
 
-            /// A local HTTPS server with the certificate of `TEST_CERT`, which
+            /// A local HTTPS server with a certificate (`TEST_CERT` or
+            /// `UNTRUSTED_CERT`) and its key, which
             /// allows only `group` and `version` and makes full handshakes only (no
             /// session tickets). It answers a request with the query `SELECT 1`
             /// with an empty `200 OK`, closes the connection, counts the
@@ -1967,12 +2018,13 @@ rn/PbvJApNr2xfQkT12grCuvb2WoYE+9Lk6pfG99n4hFAiO7ZhW5hXrY
             fn local_https_server(
                 group: NamedGroup,
                 version: &'static SupportedProtocolVersion,
+                (cert, key): (&str, &str),
             ) -> (SocketAddr, std::sync::mpsc::Receiver<ServerView>) {
                 let mut provider = backend().2;
                 provider.kx_groups.retain(|kx| kx.name() == group);
-                let cert = CertificateDer::from_pem_slice(TEST_CERT.as_bytes())
+                let cert = CertificateDer::from_pem_slice(cert.as_bytes())
                     .expect("cannot read the test certificate");
-                let key = PrivateKeyDer::from_pem_slice(TEST_KEY.as_bytes())
+                let key = PrivateKeyDer::from_pem_slice(key.as_bytes())
                     .expect("cannot read the key of the test certificate");
                 let mut config = ServerConfig::builder_with_provider(Arc::new(provider))
                     .with_protocol_versions(&[version])
@@ -2088,12 +2140,24 @@ rn/PbvJApNr2xfQkT12grCuvb2WoYE+9Lk6pfG99n4hFAiO7ZhW5hXrY
             #[tokio::test]
             async fn client_default_completes_each_handshake() {
                 let (provider_name, _, _) = backend();
+                // A new file: `create_new` fails when the name exists, also as
+                // a link, so the test writes no other file.
+                let nanos = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos();
                 let ca_file = std::env::temp_dir().join(format!(
-                    "clickhouse-rs-tls-test-ca-{}.pem",
+                    "clickhouse-rs-tls-test-ca-{}-{nanos}.pem",
                     std::process::id()
                 ));
-                std::fs::write(&ca_file, TEST_CA)
+                let mut file = std::fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(&ca_file)
+                    .expect("cannot make a new file for the test certificate authority");
+                std::io::Write::write_all(&mut file, TEST_CA.as_bytes())
                     .expect("cannot write the test certificate authority to a file");
+                drop(file);
                 let path = module_path!().split_once("::").unwrap().1;
                 let output = std::process::Command::new(std::env::current_exe().unwrap())
                     .arg(format!("{path}::handshakes_in_new_process"))
@@ -2161,7 +2225,8 @@ rn/PbvJApNr2xfQkT12grCuvb2WoYE+9Lk6pfG99n4hFAiO7ZhW5hXrY
                         (crate::Client::default(), Some(kind)),
                         (shared.clone(), None),
                     ] {
-                        let (address, server) = local_https_server(group, version);
+                        let (address, server) =
+                            local_https_server(group, version, (TEST_CERT, TEST_KEY));
                         let query = client
                             .with_url(format!("https://localhost:{}", address.port()))
                             .query("SELECT 1")
@@ -2199,40 +2264,61 @@ rn/PbvJApNr2xfQkT12grCuvb2WoYE+9Lk6pfG99n4hFAiO7ZhW5hXrY
                     }
                 }
 
-                // A certificate that is not valid for the server name: the client
-                // refuses it after the key exchange.
+                // A certificate that the client must refuse after the key
+                // exchange: from an issuer that it does not trust, and one that
+                // is not valid for the server name (the address 127.0.0.1).
                 let group = default_offer.key_shares[0];
-                let (address, server) = local_https_server(group, &rustls::version::TLS13);
-                let query = crate::Client::default()
-                    .with_url(format!("https://127.0.0.1:{}", address.port()))
-                    .query("SELECT 1")
-                    .execute();
-                let result = tokio::time::timeout(LOCAL_TIMEOUT, query)
-                    .await
-                    .expect("a query to a local HTTPS server did not end");
-                let refused = match &result {
-                    Err(crate::error::Error::Network(err)) => matches!(
-                        tls_error(err.as_ref()),
-                        Some(rustls::Error::InvalidCertificate(
-                            CertificateError::NotValidForName
-                                | CertificateError::NotValidForNameContext { .. }
-                        ))
+                let refusals: [Refusal; 2] = [
+                    (
+                        "a certificate from an issuer that the client does not trust",
+                        (UNTRUSTED_CERT, UNTRUSTED_KEY),
+                        "localhost",
+                        |err| matches!(err, CertificateError::UnknownIssuer),
                     ),
-                    _ => false,
-                };
-                assert!(
-                    refused,
-                    "Client::default() did not refuse a certificate that is not valid for the server \
-                     name: {result:?}"
-                );
-                let view = server
-                    .recv_timeout(LOCAL_TIMEOUT)
-                    .expect("the local HTTPS server sent nothing (no connection, or it failed)");
-                assert!(
-                    view.handshake.1 == Some(group) && view.queries == 0 && view.connections == 1,
-                    "the local HTTPS server with a certificate that is not valid for the server name \
-                     saw {view:?}"
-                );
+                    (
+                        "a certificate that is not valid for the server name",
+                        (TEST_CERT, TEST_KEY),
+                        "127.0.0.1",
+                        |err| {
+                            matches!(
+                                err,
+                                CertificateError::NotValidForName
+                                    | CertificateError::NotValidForNameContext { .. }
+                            )
+                        },
+                    ),
+                ];
+                for (what, identity, host, expected) in refusals {
+                    let (address, server) =
+                        local_https_server(group, &rustls::version::TLS13, identity);
+                    let query = crate::Client::default()
+                        .with_url(format!("https://{host}:{}", address.port()))
+                        .query("SELECT 1")
+                        .execute();
+                    let result = tokio::time::timeout(LOCAL_TIMEOUT, query)
+                        .await
+                        .expect("a query to a local HTTPS server did not end");
+                    let refused = match &result {
+                        Err(crate::error::Error::Network(err)) => matches!(
+                            tls_error(err.as_ref()),
+                            Some(rustls::Error::InvalidCertificate(err)) if expected(err)
+                        ),
+                        _ => false,
+                    };
+                    assert!(
+                        refused,
+                        "Client::default() did not refuse {what} with its own error: {result:?}"
+                    );
+                    let view = server.recv_timeout(LOCAL_TIMEOUT).expect(
+                        "the local HTTPS server sent nothing (no connection, or it failed)",
+                    );
+                    assert!(
+                        view.handshake.1 == Some(group)
+                            && view.queries == 0
+                            && view.connections == 1,
+                        "the local HTTPS server with {what} saw {view:?}"
+                    );
+                }
 
                 // After its handshakes, the client sets no process-wide default
                 // crypto provider of rustls, and keeps its offer (but for its key
@@ -2255,7 +2341,7 @@ rn/PbvJApNr2xfQkT12grCuvb2WoYE+9Lk6pfG99n4hFAiO7ZhW5hXrY
                 );
                 println!(
                     "PQ-TLS-HANDSHAKES checked ({} handshakes)",
-                    2 * cases_len + 1
+                    2 * cases_len + 2
                 );
             }
         }
@@ -2356,23 +2442,12 @@ rn/PbvJApNr2xfQkT12grCuvb2WoYE+9Lk6pfG99n4hFAiO7ZhW5hXrY
             );
             // After the handshake, the client sets no process-wide default
             // crypto provider of rustls (no other test of this module sets it
-            // in this process), and it keeps its offer (but for its key shares:
-            // a rustls client sends them for the group that a server selected
-            // before, when the server name is the same).
+            // in this process). `handshakes_in_new_process` checks the offer of
+            // `Client::default()` after its handshakes.
             assert!(
                 CryptoProvider::get_default().is_none(),
                 "the process-wide default crypto provider of rustls is set after the handshake \
                  (cloud={cloud})"
-            );
-            let hello = local_client_hello(client, "the client after the handshake").await;
-            assert!(
-                offer_without_key_shares(&hello)
-                    == Some(Offer {
-                        key_shares: Vec::new(),
-                        ..default_offer.clone()
-                    }),
-                "the client offers other TLS versions, groups, cipher suites or signature schemes \
-                 after the handshake (cloud={cloud})"
             );
 
             for (version, group, kind) in handshakes {

@@ -194,7 +194,8 @@ jobs:
 
       # The tests of the same module that need no server, with the other TLS features: ring (no
       # hybrid support: the table of backend() in src/http_client.rs), the native root
-      # certificates, and both providers (aws-lc-rs has priority). The Cloud test skips here (no
+      # certificates, both providers (aws-lc-rs has priority), and both root stores (the native
+      # root certificates have priority). The Cloud test skips here (no
       # Cloud environment). Each run must check the row of the table of its provider. With the
       # native root certificates, client_default_completes_each_handshake must also run: it makes
       # full handshakes with local servers, which only these builds can trust.
@@ -222,6 +223,7 @@ jobs:
           check rustls-tls-ring,rustls-tls-native-roots ring no
           check rustls-tls-aws-lc,rustls-tls-native-roots aws-lc-rs yes
           check rustls-tls,rustls-tls-ring aws-lc-rs yes
+          check rustls-tls,rustls-tls-native-roots aws-lc-rs yes
 
       - run: cargo llvm-cov report --codecov --output-path codecov.json
       - uses: codecov/codecov-action@v5
