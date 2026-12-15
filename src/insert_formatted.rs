@@ -363,7 +363,12 @@ impl InsertFormatted {
             loop {
                 // Potentially cheaper than cloning `data` which touches the refcount
                 match self.try_send(mem::take(&mut data), original_size) {
-                    ControlFlow::Break(Ok(())) => return Poll::Ready(Ok(())),
+                    ControlFlow::Break(Ok(())) => {
+                        // The send can succeed after a wait without `poll_ready()` returning
+                        // `Ready`, so reset the timeout here too.
+                        Timeout::reset_opt(self.send_timeout.as_mut());
+                        return Poll::Ready(Ok(()));
+                    }
                     ControlFlow::Break(Err(_)) => {
                         // If the channel is closed, we should return the actual error
                         return self.poll_wait_handle(cx);
@@ -925,5 +930,63 @@ mod compression {
 
             self.send_inner(data.compressed, data.original_size).await
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use hyper::body::Body;
+
+    /// An `InsertFormatted` with an open body channel and a response that never comes.
+    fn active_insert(send_timeout: Duration) -> (InsertFormatted, RequestBody) {
+        let (sender, body) = RequestBody::chunked();
+        let mut insert = InsertFormatted::new(&Client::default(), String::new(), None);
+        insert.set_timeouts(Some(send_timeout), None);
+        insert.state = InsertState::Active {
+            sender,
+            handle: tokio::spawn(std::future::pending()),
+            sent_bytes: 0,
+            encoded_bytes: 0,
+        };
+        (insert, body)
+    }
+
+    /// Takes the next chunk from the body, as hyper does when the socket accepts more data.
+    async fn take_chunk(body: &mut RequestBody) {
+        let frame = std::future::poll_fn(|cx| Pin::new(&mut *body).poll_frame(cx)).await;
+        assert!(frame.expect("body ended").expect("body error").is_data());
+    }
+
+    /// A send that waits and then succeeds must not keep the deadline for the next send.
+    /// https://github.com/ClickHouse/clickhouse-rs/issues/617
+    #[tokio::test(start_paused = true)]
+    async fn send_timeout_is_reset_after_send() {
+        const SEND_TIMEOUT: Duration = Duration::from_secs(1);
+        const STALL: Duration = Duration::from_millis(100);
+
+        let (mut insert, mut body) = active_insert(SEND_TIMEOUT);
+
+        // The channel has one slot, so the first send does not wait.
+        insert.send(Bytes::from_static(b"1")).await.unwrap();
+
+        for chunk in [b"2", b"3"] {
+            // This send waits until the server takes the previous chunk.
+            let (res, ()) = tokio::join!(insert.send(Bytes::from_static(chunk)), async {
+                tokio::time::sleep(STALL).await;
+                take_chunk(&mut body).await;
+            });
+            res.unwrap();
+
+            // No send is in progress here, so this time must not count.
+            tokio::time::sleep(SEND_TIMEOUT * 2).await;
+        }
+
+        // A send that waits for longer than the send timeout still fails.
+        let res = insert.send(Bytes::from_static(b"4")).await;
+        assert!(
+            matches!(res, Err(Error::TimedOut)),
+            "expected `Err(TimedOut)`, got {res:?}"
+        );
     }
 }
