@@ -381,8 +381,8 @@ mod tests {
     /// job runs the tests of this module (filter `handshake::`) with aws-lc-rs
     /// in its step "TLS handshake", which accepts only handshakes with a hybrid
     /// group, and the tests that need no server with the other TLS features
-    /// (`ring`, the native root certificates, and both providers) in its step
-    /// "TLS handshake (other TLS features)".
+    /// (`ring`, the native root certificates, both providers, and both root
+    /// stores) in its step "TLS handshake (other TLS features)".
     ///
     /// `cloud_tls13_key_exchange_group` runs only with
     /// `CLICKHOUSE_TEST_ENVIRONMENT=cloud`. It sends a query through the TLS
@@ -833,8 +833,9 @@ mod tests {
         /// The time that a query to the local listener with `Stop::Stall` can
         /// take: the listener never answers, and the client has no timeout for
         /// a TLS handshake, so the test ends the query.
-        /// A client that tries again after a handshake timeout of less than
-        /// this time makes a second connection, which the test counts.
+        /// A client that connects again in less than this time (for example
+        /// after a shorter handshake timeout) makes a second connection, which
+        /// the test counts.
         const STALLED_QUERY: Duration = Duration::from_secs(6);
 
         /// The `ClientHello` message at the start of a connection, or `None`
