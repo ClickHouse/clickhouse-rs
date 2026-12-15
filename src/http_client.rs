@@ -269,7 +269,6 @@ mod tests {
                 "abc123.eastus2.privatelink.azure.clickhouse.cloud",
                 "unknown",
             ),
-            ("ABC123.US-EAST-1.VPCE.AWS.ClickHouse.Cloud.", "unknown"),
             (".us-east-1.aws.clickhouse.cloud", "unknown"),
             ("abc123..aws.clickhouse.cloud", "unknown"),
             ("abc123.us-east-1..clickhouse.cloud", "unknown"),
@@ -279,6 +278,7 @@ mod tests {
                 "unknown",
             ),
             ("abc123.us-east-1.aws.example.cloud", "unknown"),
+            ("abc123.us-east-1.aws.clickhouse.com", "unknown"),
             ("localhost", "unknown"),
             ("10.1.2.3", "unknown"),
             ("::1", "unknown"),
@@ -1165,14 +1165,20 @@ mod tests {
             }
 
             // The CI steps require this line: the row of the table that the
-            // test checked, after all its checks. Each line that the CI steps
-            // read starts with a newline in the same `println!`, so that it
-            // starts a line also when the test harness writes the result of
-            // another test at the same time.
-            println!(
-                "\nPQ-TLS-TABLE provider={provider_name} hybrid_support={} checked",
+            // test checked, after all its checks.
+            print_ci_line(&format!(
+                "PQ-TLS-TABLE provider={provider_name} hybrid_support={} checked",
                 if hybrid { "yes" } else { "no" }
-            );
+            ));
+        }
+
+        /// Prints a line that a CI step reads, with a newline before it, in one
+        /// write: the test harness can write the result of another test
+        /// without its newline at the same time, and the text of another
+        /// writer cannot come between the newline and the line.
+        fn print_ci_line(line: &str) {
+            let text = format!("\n{line}\n");
+            print!("{text}");
         }
 
         /// The environment variable that turns on
@@ -1829,21 +1835,17 @@ mod tests {
             (address, view)
         }
 
-        /// What a local server thread sent, or `None` when it sent nothing in
-        /// `LOCAL_TIMEOUT`. The test awaits it and does not block: in the
-        /// runtime of the test (one thread), a task of the client (for example
-        /// a request in the background) runs only while the test awaits, and a
-        /// server counts the connections of such tasks too. A server thread
-        /// that ends without a view (it failed, or it got no connection) fails
-        /// the test.
-        async fn server_view<T>(view: oneshot::Receiver<T>) -> Option<T> {
+        /// What a local server thread sent, or why it sent nothing: it ended
+        /// with no view (it got no connection, or it failed), or it sent
+        /// nothing in `LOCAL_TIMEOUT`. The test awaits it and does not block:
+        /// in the runtime of the test (one thread), a task of the client (for
+        /// example a request in the background) runs only while the test
+        /// awaits, and a server counts the connections of such tasks too.
+        async fn server_view<T>(view: oneshot::Receiver<T>) -> Result<T, String> {
             match tokio::time::timeout(LOCAL_TIMEOUT, view).await {
-                Ok(Ok(view)) => Some(view),
-                Ok(Err(_)) => panic!(
-                    "the local server sent nothing: it got no connection, or it failed (see its \
-                     panic message)"
-                ),
-                Err(_) => None,
+                Ok(Ok(view)) => Ok(view),
+                Ok(Err(_)) => Err("it ended with no view (no connection, or a panic)".to_owned()),
+                Err(_) => Err(format!("it sent nothing in {LOCAL_TIMEOUT:?}")),
             }
         }
 
@@ -1913,10 +1915,10 @@ mod tests {
                     .expect("a query to the local TLS server did not end")
                     .expect_err("the local TLS server sends no response");
                 // A client that does not connect leaves the server waiting.
-                let server_view = server_view(server).await.unwrap_or_else(|| {
+                let server_view = server_view(server).await.unwrap_or_else(|why| {
                     panic!(
                         "the local TLS server that allows only {group:?} and {version_name:?} \
-                         made no handshake in {LOCAL_TIMEOUT:?}"
+                         made no handshake: {why}"
                     )
                 });
                 let expected = (Some(version_name), Some(group), Some(kind));
@@ -1925,6 +1927,9 @@ mod tests {
                     "the local TLS server that allows only {group:?} and {version_name:?} made \
                      another handshake"
                 );
+                // A connection attempt that the client starts after the query
+                // ends (for example a retry in the background) counts too.
+                tokio::time::sleep(LATE_CONNECTIONS).await;
                 let attempts = attempts.load(Ordering::SeqCst);
                 assert_eq!(
                     attempts, 1,
@@ -2209,7 +2214,9 @@ jbNGiVDnedM+KOvPsN0KZE12EwbWRgPTs2kVo8NFcG4/0T9RRolEVGO3
                     String::from_utf8_lossy(&output.stderr)
                 );
                 // The CI step of the native root certificates requires this line.
-                println!("\nPQ-TLS-HANDSHAKES provider={provider_name} checked");
+                print_ci_line(&format!(
+                    "PQ-TLS-HANDSHAKES provider={provider_name} checked"
+                ));
             }
 
             #[tokio::test]
@@ -2279,8 +2286,11 @@ jbNGiVDnedM+KOvPsN0KZE12EwbWRgPTs2kVo8NFcG4/0T9RRolEVGO3
                                  {group:?} and {version_name:?}: {err}"
                             );
                         }
-                        let mut view = server_view(server).await.unwrap_or_else(|| {
-                            panic!("the local HTTPS server sent nothing in {LOCAL_TIMEOUT:?}")
+                        let mut view = server_view(server).await.unwrap_or_else(|why| {
+                            panic!(
+                                "the local HTTPS server that allows only {group:?} and \
+                                 {version_name:?} sent no view: {why}"
+                            )
                         });
                         if kind.is_none() {
                             view.handshake.2 = None;
@@ -2343,8 +2353,8 @@ jbNGiVDnedM+KOvPsN0KZE12EwbWRgPTs2kVo8NFcG4/0T9RRolEVGO3
                         refused,
                         "Client::default() did not refuse {what} with its own error: {result:?}"
                     );
-                    let view = server_view(server).await.unwrap_or_else(|| {
-                        panic!("the local HTTPS server sent nothing in {LOCAL_TIMEOUT:?}")
+                    let view = server_view(server).await.unwrap_or_else(|why| {
+                        panic!("the local HTTPS server with {what} sent no view: {why}")
                     });
                     assert!(
                         view.handshake.1 == Some(group)
@@ -2433,13 +2443,13 @@ jbNGiVDnedM+KOvPsN0KZE12EwbWRgPTs2kVo8NFcG4/0T9RRolEVGO3
             let handshakes = handshakes.lock().unwrap().clone();
             for (version, group, _) in &handshakes {
                 let group = group.map_or_else(|| "unknown".to_owned(), |g| format!("{g:?}"));
-                println!(
-                    "\nPQ-TLS protocol=https tls={} group={group} \
+                print_ci_line(&format!(
+                    "PQ-TLS protocol=https tls={} group={group} \
                      hybrid_support={hybrid_support} stack=rustls 0.23 {provider_name} \
                      cloud={cloud} strict={}",
                     version_name(*version),
                     u8::from(hybrid),
-                );
+                ));
             }
 
             let Ok(result) = result else {
@@ -2525,7 +2535,7 @@ jbNGiVDnedM+KOvPsN0KZE12EwbWRgPTs2kVo8NFcG4/0T9RRolEVGO3
             }
             // The CI step requires this line: a test that returns early
             // (after the PQ-TLS line, before the checks) passes too.
-            println!("\nPQ-TLS-RESULT cloud_tls13_key_exchange_group passed");
+            print_ci_line("PQ-TLS-RESULT cloud_tls13_key_exchange_group passed");
         }
     }
 }
