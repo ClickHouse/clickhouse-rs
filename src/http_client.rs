@@ -162,10 +162,11 @@ mod tests {
             .await
             .unwrap();
         let stream = connector.call(uri).await.unwrap_or_else(|err| {
-            // Errors such as a certificate error contain the host name.
+            // Errors such as a certificate error contain the host name, without a trailing dot.
             panic!(
                 "TLS connection failed: {}",
-                err.to_string().replace(&host, "<host>")
+                err.to_string()
+                    .replace(host.trim_end_matches('.'), "<host>")
             )
         });
 
