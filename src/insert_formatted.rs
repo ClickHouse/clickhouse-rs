@@ -326,7 +326,9 @@ impl InsertFormatted {
     /// The returned type also implements [`AsyncWrite`].
     ///
     /// If `capacity == 0`, the buffer is flushed between every write regardless of size.
-    pub fn buffered_with_capacity(self, capacity: usize) -> BufInsertFormatted {
+    pub fn buffered_with_capacity(mut self, capacity: usize) -> BufInsertFormatted {
+        // A previous send can keep its deadline, and a flush does not go through `send_inner()`.
+        Timeout::reset_opt(self.send_timeout.as_mut());
         BufInsertFormatted::new(self, capacity)
     }
 
@@ -1012,6 +1014,37 @@ mod tests {
 
         // The next send waits for less than the send timeout, so it succeeds.
         let (res, ()) = tokio::join!(insert.send(Bytes::from_static(b"3")), async {
+            tokio::time::sleep(STALL).await;
+            take_chunk(&mut body).await;
+        });
+        res.unwrap();
+    }
+
+    /// A send that waits and then succeeds must not give its deadline to the first buffered flush.
+    #[tokio::test(start_paused = true)]
+    async fn send_timeout_is_reset_by_buffered() {
+        const SEND_TIMEOUT: Duration = Duration::from_secs(1);
+        const STALL: Duration = Duration::from_millis(100);
+
+        let (mut insert, mut body) = active_insert(SEND_TIMEOUT);
+
+        // The channel has one slot, so the first send does not wait.
+        insert.send(Bytes::from_static(b"1")).await.unwrap();
+
+        // This send waits until the server takes the previous chunk.
+        let (res, ()) = tokio::join!(insert.send(Bytes::from_static(b"2")), async {
+            tokio::time::sleep(STALL).await;
+            take_chunk(&mut body).await;
+        });
+        res.unwrap();
+
+        // No send is in progress here, so this time must not count.
+        tokio::time::sleep(SEND_TIMEOUT * 2).await;
+
+        // The first flush waits for less than the send timeout, so it succeeds.
+        let mut insert = insert.buffered();
+        insert.write_buffered(b"3");
+        let (res, ()) = tokio::join!(insert.flush(), async {
             tokio::time::sleep(STALL).await;
             take_chunk(&mut body).await;
         });
