@@ -60,10 +60,10 @@ To use the crate, add this to your `Cargo.toml`:
 
 ```toml
 [dependencies]
-clickhouse = "0.14.2"
+clickhouse = "0.15.3"
 
 [dev-dependencies]
-clickhouse = { version = "0.14.2", features = ["test-util"] }
+clickhouse = { version = "0.15.3", features = ["test-util"] }
 ```
 
 <details>
