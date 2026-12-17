@@ -14,7 +14,8 @@ rust-version.workspace = true
 # we need to compile. The versions here should match the `arrow` crate.
 arrow-array = { version = "59" }
 arrow-buffer = { version = "59" }
-arrow-ipc = { version = "59" }
+# The `lz4` feature decodes the server default Arrow IPC compression (`lz4_frame`).
+arrow-ipc = { version = "59", features = ["lz4"] }
 arrow-schema = { version = "59" }
 arrow-select = { version = "59" }
 
