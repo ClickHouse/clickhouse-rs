@@ -156,6 +156,7 @@ async fn insert_byte_counts() {
 #[tokio::test]
 #[cfg(feature = "lz4")]
 async fn insert_byte_counts_compressed_lz4() {
+    use crate::lz4_frame_len;
     use clickhouse::insert_formatted::CompressedData;
 
     let client = prepare_database!()
@@ -169,20 +170,19 @@ async fn insert_byte_counts_compressed_lz4() {
     let mut insert =
         client.insert_formatted_with("INSERT INTO nyc_taxi_trips_small FORMAT TabSeparated");
 
-    // `send()` compresses the data.
+    // `send()` compresses the data. Each sent chunk counts as one complete LZ4 frame.
     insert.send(Bytes::from_static(first)).await.unwrap();
 
-    let first_sent = insert.sent_bytes();
-    assert!(first_sent > 0);
+    let first_sent = lz4_frame_len(first);
     assert!(first_sent < first.len() as u64);
+    assert_eq!(insert.sent_bytes(), first_sent);
     assert_eq!(insert.encoded_bytes(), first.len() as u64);
 
     // `send_compressed()` counts the size before compression as encoded bytes.
     let data = CompressedData::new(second, Compression::Lz4).unwrap();
     insert.send_compressed(data).await.unwrap();
 
-    assert!(insert.sent_bytes() > first_sent);
-    assert!(insert.sent_bytes() < TAXI_DATA_TSV.len() as u64);
+    assert_eq!(insert.sent_bytes(), first_sent + lz4_frame_len(second));
     assert_eq!(insert.encoded_bytes(), TAXI_DATA_TSV.len() as u64);
 
     insert.end().await.unwrap();
@@ -197,7 +197,10 @@ async fn insert_send_timeout() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let local_addr = listener.local_addr().unwrap();
 
-    let client = Client::default().with_url(format!("http://{local_addr}"));
+    let client = Client::default()
+        .with_url(format!("http://{local_addr}"))
+        // Without compression, the sent and encoded byte counts are equal.
+        .with_compression(Compression::None);
 
     let bytes = Bytes::from_static(TAXI_DATA_TSV);
 
@@ -207,6 +210,8 @@ async fn insert_send_timeout() {
         .insert_formatted_with("INSERT INTO nyc_taxi_trips_small FORMAT TabSeparated")
         .with_timeouts(Some(send_timeout), None);
 
+    let mut accepted = 0;
+
     for _ in 0..1024 {
         // First send actually initiates the request,
         // then it might take a few more sends to fill up the TCP send window.
@@ -215,8 +220,15 @@ async fn insert_send_timeout() {
                 matches!(e, Error::TimedOut),
                 "expected `Error::TimedOut`, got {e:?}"
             );
+
+            // The timeout aborts the `INSERT`, but the counts of the accepted chunks stay.
+            assert!(accepted > 0);
+            assert_eq!(insert.sent_bytes(), accepted);
+            assert_eq!(insert.encoded_bytes(), accepted);
             return;
         }
+
+        accepted += bytes.len() as u64;
     }
 
     unreachable!("BUG: `send_timeout` should have triggered by now!");

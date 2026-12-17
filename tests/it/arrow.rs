@@ -302,6 +302,56 @@ async fn insert_counts() {
 }
 
 #[tokio::test]
+#[cfg(feature = "lz4")]
+async fn insert_counts_compressed_lz4() {
+    use crate::lz4_frame_len;
+    use arrow::ipc::writer::StreamWriter;
+
+    let client = prepare_database!()
+        // `test-util` turns compression off
+        .with_compression(Compression::Lz4);
+
+    client
+        .query("CREATE TABLE arrow_insert_counts_lz4(bar Int32) ENGINE = MergeTree ORDER BY bar")
+        .execute()
+        .await
+        .unwrap();
+
+    // Zeros compress well, so the sent and encoded byte counts are different.
+    let batch = RecordBatch::try_new(
+        Schema::new(vec![Field::new("bar", DataType::Int32, false)]).into(),
+        vec![Arc::new(PrimitiveArray::<Int32Type>::from(vec![0; 4096]))],
+    )
+    .unwrap();
+
+    // The Arrow IPC stream that `ArrowInsert` writes before `end()`: the schema, then the batch.
+    let mut writer = StreamWriter::try_new(Vec::new(), &batch.schema()).unwrap();
+    writer.write(&batch).unwrap();
+    let stream = writer.get_ref().as_slice();
+
+    let mut insert = client.insert_arrow("arrow_insert_counts_lz4").unwrap();
+
+    insert.write(&batch).await.unwrap();
+    insert.flush().await.unwrap();
+
+    // The flush sends the buffer as one LZ4 frame.
+    assert_eq!(insert.sent_rows(), 4096);
+    assert_eq!(insert.sent_bytes(), lz4_frame_len(stream));
+    assert_eq!(insert.encoded_bytes(), stream.len() as u64);
+    assert!(insert.sent_bytes() < insert.encoded_bytes());
+
+    insert.end().await.unwrap();
+
+    let count = client
+        .query("SELECT count() FROM arrow_insert_counts_lz4")
+        .fetch_one::<u64>()
+        .await
+        .unwrap();
+
+    assert_eq!(count, 4096);
+}
+
+#[tokio::test]
 async fn query_empty_response() {
     let client = get_client();
 
