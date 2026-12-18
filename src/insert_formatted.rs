@@ -366,7 +366,7 @@ impl InsertFormatted {
                     ControlFlow::Break(Ok(())) => return Poll::Ready(Ok(())),
                     ControlFlow::Break(Err(_)) => {
                         // If the channel is closed, we should return the actual error
-                        return self.poll_wait_handle(cx);
+                        return self.poll_closed(cx);
                     }
                     ControlFlow::Continue(unsent) => {
                         data = unsent;
@@ -460,6 +460,12 @@ impl InsertFormatted {
     }
 
     pub(crate) fn poll_end(&mut self, cx: &mut Context<'_>) -> Poll<Result<()>> {
+        // If the request ended before `end()`, the server did not get all of the data:
+        // a send can have failed. Return an error, also if the response is a success.
+        if self.is_closed() {
+            return self.poll_closed(cx);
+        }
+
         self.state.terminated(&self.span);
         self.poll_wait_handle(cx)
     }
@@ -949,5 +955,84 @@ mod compression {
 
             self.send_inner(data.compressed, data.original_size).await
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::sync::oneshot;
+
+    /// Returns a started insert with its request body. The request ends successfully
+    /// when `respond` is sent. Drop the body to end the request before the end of the data,
+    /// as a server can do with an early response.
+    fn started_insert() -> (InsertFormatted, RequestBody, oneshot::Sender<()>) {
+        let client = Client::default();
+        let mut insert = InsertFormatted::new(&client, "INSERT INTO t FORMAT CSV".into(), None);
+
+        let (sender, body) = RequestBody::chunked();
+        let (respond, response) = oneshot::channel::<()>();
+        let handle = tokio::spawn(async move {
+            let _ = response.await;
+            Ok(())
+        });
+
+        insert.state = InsertState::Active {
+            sender,
+            handle,
+            sent_bytes: 0,
+            encoded_bytes: 0,
+        };
+
+        (insert, body, respond)
+    }
+
+    fn assert_channel_closed(res: Result<()>) {
+        assert!(
+            matches!(&res, Err(Error::Network(err)) if err.to_string() == "channel closed"),
+            "expected the network error, got {res:?}"
+        );
+    }
+
+    // The request ends with a successful response before it reads the last chunk.
+    // `end()` must not return the response as success.
+    #[tokio::test]
+    async fn buffered_end_fails_if_request_ended_before_end() {
+        let (insert, body, respond) = started_insert();
+        let mut insert = insert.buffered_with_capacity(1024);
+
+        insert.write_buffered(b"1\n");
+        insert.flush().await.unwrap();
+        drop(body);
+
+        let mut end = std::pin::pin!(insert.end());
+        // The first poll waits for the response.
+        let poll = std::future::poll_fn(|cx| Poll::Ready(end.as_mut().poll(cx))).await;
+        assert!(poll.is_pending(), "{poll:?}");
+
+        respond.send(()).unwrap();
+        assert_channel_closed(end.await);
+    }
+
+    #[tokio::test]
+    async fn end_fails_if_request_ended_before_end() {
+        let (mut insert, body, respond) = started_insert();
+
+        insert.send(Bytes::from_static(b"1\n")).await.unwrap();
+        drop(body);
+        respond.send(()).unwrap();
+
+        assert_channel_closed(insert.end().await);
+    }
+
+    // `send()` must not return the response as success if the chunk was not sent.
+    #[tokio::test]
+    async fn send_fails_if_request_ended() {
+        let (mut insert, body, respond) = started_insert();
+
+        drop(body);
+        respond.send(()).unwrap();
+
+        assert_channel_closed(insert.send(Bytes::from_static(b"1\n")).await);
     }
 }
