@@ -5,7 +5,7 @@
 async fn test_hybrid_key_exchange() {
     check_cloud_test_env!();
 
-    // `Client::default()` uses the aws-lc-rs provider when `rustls-tls-aws-lc` is enabled, else ring.
+    // `rustls::crypto::aws_lc_rs` and its X25519MLKEM768 exist only with `rustls-tls-aws-lc`.
     #[cfg(feature = "rustls-tls-aws-lc")]
     query_with_hybrid_key_exchange_only().await;
 
@@ -53,7 +53,7 @@ async fn query_with_hybrid_key_exchange_only() {
         .fetch_one::<u8>()
         .await
         .unwrap_or_else(|err| {
-            // The TLS error, for example "peer is incompatible: NoKxGroupsInCommon", is a source.
+            // The TLS error, for example "received fatal alert: HandshakeFailure", is a source.
             let mut message = err.to_string();
             let mut source = std::error::Error::source(&err);
             while let Some(cause) = source {
@@ -63,15 +63,20 @@ async fn query_with_hybrid_key_exchange_only() {
                 }
                 source = cause.source();
             }
-            // Errors such as a certificate error contain the host name in lower case, without a
-            // trailing dot.
-            let host = host.trim_end_matches('.');
-            panic!(
-                "query failed: {}",
-                message
-                    .replace(host, "<host>")
-                    .replace(&host.to_ascii_lowercase(), "<host>")
-            )
+            // Errors such as a certificate error contain the host name, without a trailing dot
+            // and in any case. ASCII lower case keeps the byte positions of `message`.
+            let host = host.trim_end_matches('.').to_ascii_lowercase();
+            let mut hidden = String::new();
+            let mut end = 0;
+            if !host.is_empty() {
+                for (start, _) in message.to_ascii_lowercase().match_indices(&host) {
+                    hidden.push_str(&message[end..start]);
+                    hidden.push_str("<host>");
+                    end = start + host.len();
+                }
+            }
+            hidden.push_str(&message[end..]);
+            panic!("query failed with only X25519MLKEM768 allowed: {hidden}")
         });
     assert_eq!(result, 1);
 }
