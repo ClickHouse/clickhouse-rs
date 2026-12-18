@@ -88,8 +88,9 @@ pub trait ArrowQueryExt {
     /// The resultset is streamed in the [`ArrowStream` format](https://clickhouse.com/docs/interfaces/formats/ArrowStream).
     ///
     /// The server compresses the stream with its `output_format_arrow_compression_method`
-    /// setting (default `lz4_frame`), and the client decodes it. The client does not send
-    /// this setting, so this method also works for users with `readonly = 1`.
+    /// setting (default `lz4_frame`; `zstd` is also supported), and the client decodes it.
+    /// The client does not send this setting, so this method also works for users with
+    /// `readonly = 1`.
     ///
     /// # Note: String Encodings
     /// ClickHouse's [`String`][ch-string] type is _customarily_ UTF-8,

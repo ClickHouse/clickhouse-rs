@@ -371,8 +371,15 @@ async fn query_non_utf8() {
 /// send the setting itself, and it must decode the server's compressed Arrow stream.
 #[tokio::test]
 async fn fetch_arrow_uses_server_default_compression() {
-    const STREAM: &[u8] = include_bytes!("fixtures/arrow_stream_lz4_frame.arrow");
+    assert_fetch_arrow_decodes(include_bytes!("fixtures/arrow_stream_lz4_frame.arrow")).await;
+}
 
+#[tokio::test]
+async fn fetch_arrow_decodes_zstd_compression() {
+    assert_fetch_arrow_decodes(include_bytes!("fixtures/arrow_stream_zstd.arrow")).await;
+}
+
+async fn assert_fetch_arrow_decodes(stream_bytes: &'static [u8]) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
 
@@ -382,10 +389,10 @@ async fn fetch_arrow_uses_server_default_compression() {
 
         let head = format!(
             "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-            STREAM.len()
+            stream_bytes.len()
         );
         stream.write_all(head.as_bytes()).await.unwrap();
-        stream.write_all(STREAM).await.unwrap();
+        stream.write_all(stream_bytes).await.unwrap();
         stream.shutdown().await.unwrap();
         request
     });
