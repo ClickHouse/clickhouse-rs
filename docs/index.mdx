@@ -29,22 +29,21 @@ To use the crate, add the following to your `Cargo.toml`:
 
 ```toml
 [dependencies]
-clickhouse = "0.12.2"
+clickhouse = "0.15.3"
 
 [dev-dependencies]
-clickhouse = { version = "0.12.2", features = ["test-util"] }
+clickhouse = { version = "0.15.3", features = ["test-util"] }
 ```
 
 See also: [crates.io page](https://crates.io/crates/clickhouse).
 
 ## Cargo features {#cargo-features}
 
-* `lz4` (enabled by default) — enables `Compression::Lz4` and `Compression::Lz4Hc(_)` variants. If enabled, `Compression::Lz4` is used by default for all queries except for `WATCH`.
+* `lz4` (enabled by default) — enables `Compression::Lz4` and `Compression::Lz4Hc(_)` variants. If enabled, `Compression::Lz4` is used by default for all queries.
 * `native-tls` — supports urls with the `HTTPS` schema via `hyper-tls`, which links against OpenSSL.
 * `rustls-tls` — supports urls with the `HTTPS` schema via `hyper-rustls`, which doesn't link against OpenSSL.
 * `inserter` — enables `client.inserter()`.
 * `test-util` — adds mocks. See [the example](https://github.com/ClickHouse/clickhouse-rs/tree/main/examples/mock.rs). Use it only in `dev-dependencies`.
-* `watch` — enables `client.watch` functionality. See the corresponding section for details.
 * `uuid` — adds `serde::uuid` to work with [uuid](https://docs.rs/uuid) crate.
 * `time` — adds `serde::time` to work with [time](https://docs.rs/time) crate.
 
@@ -160,7 +159,7 @@ struct MyRow {
     name: String,
 }
 
-let mut insert = client.insert("some")?;
+let mut insert = client.insert::<MyRow>("some").await?;
 insert.write(&MyRow { no: 0, name: "foo".into() }).await?;
 insert.write(&MyRow { no: 1, name: "bar".into() }).await?;
 insert.end().await?;
@@ -189,14 +188,14 @@ See also:
 Requires the `inserter` cargo feature.
 
 ```rust
-let mut inserter = client.inserter("some")?
+let mut inserter = client.inserter::<MyRow>("some")
     .with_timeouts(Some(Duration::from_secs(5)), Some(Duration::from_secs(20)))
     .with_max_bytes(50_000_000)
     .with_max_rows(750_000)
     .with_period(Some(Duration::from_secs(15)));
 
-inserter.write(&MyRow { no: 0, name: "foo".into() })?;
-inserter.write(&MyRow { no: 1, name: "bar".into() })?;
+inserter.write(&MyRow { no: 0, name: "foo".into() }).await?;
+inserter.write(&MyRow { no: 1, name: "bar".into() }).await?;
 let stats = inserter.commit().await?;
 if stats.rows > 0 {
     println!(
@@ -501,7 +500,7 @@ struct MyRow {
 * `Variant`, `Dynamic`, (new) `JSON` data types aren't supported yet.
 
 ## Mocking {#mocking}
-The crate provides utils for mocking CH server and testing DDL, `SELECT`, `INSERT` and `WATCH` queries. The functionality can be enabled with the `test-util` feature. Use it **only** as a dev-dependency.
+The crate provides utils for mocking CH server and testing DDL, `SELECT` and `INSERT` queries. The functionality can be enabled with the `test-util` feature. Use it **only** as a dev-dependency.
 
 See [the example](https://github.com/ClickHouse/clickhouse-rs/tree/main/examples/mock.rs).
 
