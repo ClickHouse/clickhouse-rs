@@ -397,6 +397,56 @@ async fn insert_with_role() {
     assert_eq!(ids, [2, 3]);
 }
 
+/// Starts an `INSERT` that ClickHouse rejects before it reads the whole body (#616).
+///
+/// After an error, ClickHouse reads the rest of the body only to keep the connection open.
+/// With `Connection: close`, it sends the exception at once and closes the connection.
+async fn start_early_error_insert(client: &Client) -> InsertFormatted {
+    let mut insert = client
+        .clone()
+        .with_header("Connection", "close")
+        .insert_formatted_with("INSERT INTO missing_table FORMAT CSV");
+
+    // To parse the query, ClickHouse reads up to `max_query_size` bytes (256 KiB by default)
+    // of the query and the body. Only then does it find that the table does not exist.
+    insert
+        .send(Bytes::from(vec![b'1'; 512 * 1024]))
+        .await
+        .unwrap();
+
+    // The server replies and closes the connection now. Send nothing at that time:
+    // when a write fails, hyper can return the write error instead of the reply.
+    tokio::time::sleep(Duration::from_secs(1)).await;
+
+    insert
+}
+
+fn assert_unknown_table(res: clickhouse::error::Result<()>) {
+    match res {
+        Err(Error::BadResponse(msg)) => assert!(msg.contains("UNKNOWN_TABLE"), "{msg}"),
+        other => panic!("expected the server exception, got {other:?}"),
+    }
+}
+
+// https://github.com/ClickHouse/clickhouse-rs/issues/616
+#[tokio::test]
+async fn insert_buffered_early_server_error() {
+    let client = prepare_database!();
+    let mut insert = start_early_error_insert(&client).await.buffered();
+
+    insert.write_buffered(b"1\n");
+    assert_unknown_table(insert.flush().await);
+}
+
+// The unbuffered path returned the server exception before the fix of #616 too.
+#[tokio::test]
+async fn insert_send_early_server_error() {
+    let client = prepare_database!();
+    let mut insert = start_early_error_insert(&client).await;
+
+    assert_unknown_table(insert.send(Bytes::from_static(b"1\n")).await);
+}
+
 async fn create_table(client: &Client) {
     client
         .query(
