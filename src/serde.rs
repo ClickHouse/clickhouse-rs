@@ -45,7 +45,7 @@ macro_rules! option {
 
 /// Generates a `vec` submodule that ser/de `Vec<T>` to/from `Array(_)`,
 /// reusing the parent module's `serialize` and `deserialize` for each element.
-#[cfg(any(feature = "chrono", feature = "time"))]
+#[cfg(any(feature = "chrono", feature = "jiff", feature = "time"))]
 macro_rules! array {
     ($name:ident, $doc:literal) => {
         #[doc = $doc]
@@ -674,6 +674,430 @@ pub mod chrono {
             {
                 let nanos: i64 = Deserialize::deserialize(deserializer)?;
                 Ok(Duration::nanoseconds(nanos))
+            }
+        }
+    }
+}
+
+/// Ser/de [`::jiff::Timestamp`], [`::jiff::civil::Date`] and [`::jiff::SignedDuration`].
+#[cfg(feature = "jiff")]
+pub mod jiff {
+    use ::jiff::{SignedDuration, Timestamp, civil::Date};
+    use serde::{de::Error as _, ser::Error as _};
+
+    use super::*;
+
+    /// Ser/de `jiff::Timestamp` to/from `DateTime`.
+    pub mod datetime {
+        use super::*;
+
+        option!(
+            Timestamp,
+            "Ser/de `Option<Timestamp>` to/from `Nullable(DateTime)`."
+        );
+        array!(
+            Timestamp,
+            "Ser/de `Vec<Timestamp>` to/from `Array(DateTime)`."
+        );
+
+        pub fn serialize<S>(ts: &Timestamp, serializer: S) -> Result<S::Ok, S::Error>
+        where
+            S: Serializer,
+        {
+            u32::try_from(ts.as_second())
+                .map_err(|_| S::Error::custom(format!("{ts} cannot be represented as DateTime")))?
+                .serialize(serializer)
+        }
+
+        pub fn deserialize<'de, D>(deserializer: D) -> Result<Timestamp, D::Error>
+        where
+            D: Deserializer<'de>,
+        {
+            let secs: u32 = Deserialize::deserialize(deserializer)?;
+            Timestamp::from_second(i64::from(secs))
+                .map_err(|_| D::Error::custom(format!("{secs} cannot be converted to Timestamp")))
+        }
+    }
+
+    /// Contains modules to ser/de `jiff::Timestamp` to/from `DateTime64(_)`.
+    pub mod datetime64 {
+        use super::*;
+
+        /// Ser/de `Timestamp` to/from `DateTime64(0)` (seconds).
+        pub mod secs {
+            use super::*;
+
+            option!(
+                Timestamp,
+                "Ser/de `Option<Timestamp>` to/from `Nullable(DateTime64(0))`."
+            );
+            array!(
+                Timestamp,
+                "Ser/de `Vec<Timestamp>` to/from `Array(DateTime64(0))`."
+            );
+
+            pub fn serialize<S>(ts: &Timestamp, serializer: S) -> Result<S::Ok, S::Error>
+            where
+                S: Serializer,
+            {
+                ts.as_second().serialize(serializer)
+            }
+
+            pub fn deserialize<'de, D>(deserializer: D) -> Result<Timestamp, D::Error>
+            where
+                D: Deserializer<'de>,
+            {
+                let secs: i64 = Deserialize::deserialize(deserializer)?;
+                Timestamp::from_second(secs)
+                    .map_err(|_| D::Error::custom(format!("Can't create Timestamp from {secs}")))
+            }
+        }
+
+        /// Ser/de `Timestamp` to/from `DateTime64(3)` (milliseconds).
+        pub mod millis {
+            use super::*;
+
+            option!(
+                Timestamp,
+                "Ser/de `Option<Timestamp>` to/from `Nullable(DateTime64(3))`."
+            );
+            array!(
+                Timestamp,
+                "Ser/de `Vec<Timestamp>` to/from `Array(DateTime64(3))`."
+            );
+
+            pub fn serialize<S>(ts: &Timestamp, serializer: S) -> Result<S::Ok, S::Error>
+            where
+                S: Serializer,
+            {
+                ts.as_millisecond().serialize(serializer)
+            }
+
+            pub fn deserialize<'de, D>(deserializer: D) -> Result<Timestamp, D::Error>
+            where
+                D: Deserializer<'de>,
+            {
+                let millis: i64 = Deserialize::deserialize(deserializer)?;
+                Timestamp::from_millisecond(millis)
+                    .map_err(|_| D::Error::custom(format!("Can't create Timestamp from {millis}")))
+            }
+        }
+
+        /// Ser/de `Timestamp` to/from `DateTime64(6)` (microseconds).
+        pub mod micros {
+            use super::*;
+
+            option!(
+                Timestamp,
+                "Ser/de `Option<Timestamp>` to/from `Nullable(DateTime64(6))`."
+            );
+            array!(
+                Timestamp,
+                "Ser/de `Vec<Timestamp>` to/from `Array(DateTime64(6))`."
+            );
+
+            pub fn serialize<S>(ts: &Timestamp, serializer: S) -> Result<S::Ok, S::Error>
+            where
+                S: Serializer,
+            {
+                ts.as_microsecond().serialize(serializer)
+            }
+
+            pub fn deserialize<'de, D>(deserializer: D) -> Result<Timestamp, D::Error>
+            where
+                D: Deserializer<'de>,
+            {
+                let micros: i64 = Deserialize::deserialize(deserializer)?;
+                Timestamp::from_microsecond(micros)
+                    .map_err(|_| D::Error::custom(format!("Can't create Timestamp from {micros}")))
+            }
+        }
+
+        /// Ser/de `Timestamp` to/from `DateTime64(9)` (nanoseconds).
+        pub mod nanos {
+            use super::*;
+
+            option!(
+                Timestamp,
+                "Ser/de `Option<Timestamp>` to/from `Nullable(DateTime64(9))`."
+            );
+            array!(
+                Timestamp,
+                "Ser/de `Vec<Timestamp>` to/from `Array(DateTime64(9))`."
+            );
+
+            pub fn serialize<S>(ts: &Timestamp, serializer: S) -> Result<S::Ok, S::Error>
+            where
+                S: Serializer,
+            {
+                i64::try_from(ts.as_nanosecond())
+                    .map_err(|_| {
+                        S::Error::custom(format!("{ts} cannot be represented as DateTime64(9)"))
+                    })?
+                    .serialize(serializer)
+            }
+
+            pub fn deserialize<'de, D>(deserializer: D) -> Result<Timestamp, D::Error>
+            where
+                D: Deserializer<'de>,
+            {
+                let nanos: i64 = Deserialize::deserialize(deserializer)?;
+                // cannot fail: the `i64` nanosecond range is inside the `Timestamp` range
+                Timestamp::from_nanosecond(i128::from(nanos))
+                    .map_err(|_| D::Error::custom(format!("Can't create Timestamp from {nanos}")))
+            }
+        }
+    }
+
+    /// The number of whole days from 1970-01-01 to `date`, negative before it.
+    fn days_since_epoch(date: &Date) -> i64 {
+        // A civil date has no time zone, so every day is exactly 24 hours long.
+        date.duration_since(EPOCH).as_secs() / 86_400
+    }
+
+    /// The date `days` days after 1970-01-01 (before it, if `days` is negative).
+    fn epoch_plus_days(days: i64) -> Result<Date, ::jiff::Error> {
+        // `days * 86_400` cannot overflow: `days` comes from an `i32` or a `u16`.
+        EPOCH.checked_add(SignedDuration::from_secs(days * 86_400))
+    }
+
+    const EPOCH: Date = Date::constant(1970, 1, 1);
+
+    /// Ser/de `jiff::civil::Date` to/from `Date`.
+    pub mod date {
+        use super::*;
+
+        option!(
+            Date,
+            "Ser/de `Option<jiff::civil::Date>` to/from `Nullable(Date)`."
+        );
+        array!(
+            Date,
+            "Ser/de `Vec<jiff::civil::Date>` to/from `Array(Date)`."
+        );
+
+        pub fn serialize<S>(date: &Date, serializer: S) -> Result<S::Ok, S::Error>
+        where
+            S: Serializer,
+        {
+            u16::try_from(days_since_epoch(date))
+                .map_err(|_| S::Error::custom(format!("{date} cannot be represented as Date")))?
+                .serialize(serializer)
+        }
+
+        pub fn deserialize<'de, D>(deserializer: D) -> Result<Date, D::Error>
+        where
+            D: Deserializer<'de>,
+        {
+            let days: u16 = Deserialize::deserialize(deserializer)?;
+            // cannot fail: `u16::MAX` days after 1970-01-01 is 2149-06-06
+            epoch_plus_days(i64::from(days))
+                .map_err(|_| D::Error::custom(format!("{days} cannot be converted to Date")))
+        }
+    }
+
+    /// Ser/de `jiff::civil::Date` to/from `Date32`.
+    pub mod date32 {
+        use super::*;
+
+        option!(
+            Date,
+            "Ser/de `Option<jiff::civil::Date>` to/from `Nullable(Date32)`."
+        );
+        array!(
+            Date,
+            "Ser/de `Vec<jiff::civil::Date>` to/from `Array(Date32)`."
+        );
+
+        // NOTE: actually, it's 1925 and 2283 with a tail for versions before 22.8-lts.
+        const MIN: Date = Date::constant(1900, 1, 1);
+        const MAX: Date = Date::constant(2299, 12, 31);
+
+        pub fn serialize<S>(date: &Date, serializer: S) -> Result<S::Ok, S::Error>
+        where
+            S: Serializer,
+        {
+            if *date < MIN || *date > MAX {
+                let msg = format!("{date} cannot be represented as Date32");
+                return Err(S::Error::custom(msg));
+            }
+
+            // cannot overflow: checked above
+            (days_since_epoch(date) as i32).serialize(serializer)
+        }
+
+        pub fn deserialize<'de, D>(deserializer: D) -> Result<Date, D::Error>
+        where
+            D: Deserializer<'de>,
+        {
+            let days: i32 = Deserialize::deserialize(deserializer)?;
+            // ClickHouse sends values in [1900-01-01, 2299-12-31],
+            // but an arbitrary `i32` can be outside the `jiff::civil::Date` range.
+            epoch_plus_days(i64::from(days))
+                .map_err(|_| D::Error::custom(format!("{days} cannot be converted to Date")))
+        }
+    }
+
+    /// Ser/de `jiff::SignedDuration` to/from `Time`.
+    pub mod time {
+        use super::*;
+
+        option!(
+            SignedDuration,
+            "Ser/de `Option<SignedDuration>` to/from `Nullable(Time)`."
+        );
+        array!(
+            SignedDuration,
+            "Ser/de `Vec<SignedDuration>` to/from `Array(Time)`."
+        );
+
+        pub fn serialize<S>(duration: &SignedDuration, serializer: S) -> Result<S::Ok, S::Error>
+        where
+            S: Serializer,
+        {
+            i32::try_from(duration.as_secs())
+                .map_err(|_| S::Error::custom(format!("{duration} cannot be represented as Time")))?
+                .serialize(serializer)
+        }
+
+        pub fn deserialize<'de, D>(deserializer: D) -> Result<SignedDuration, D::Error>
+        where
+            D: Deserializer<'de>,
+        {
+            let secs: i32 = Deserialize::deserialize(deserializer)?;
+            Ok(SignedDuration::from_secs(i64::from(secs)))
+        }
+    }
+
+    /// Contains modules to ser/de `jiff::SignedDuration` to/from `Time64(_)`.
+    pub mod time64 {
+        use super::*;
+
+        /// Ser/de `SignedDuration` to/from `Time64(0)` (seconds).
+        pub mod secs {
+            use super::*;
+
+            option!(
+                SignedDuration,
+                "Ser/de `Option<SignedDuration>` to/from `Nullable(Time64(0))`."
+            );
+            array!(
+                SignedDuration,
+                "Ser/de `Vec<SignedDuration>` to/from `Array(Time64(0))`."
+            );
+
+            pub fn serialize<S>(duration: &SignedDuration, serializer: S) -> Result<S::Ok, S::Error>
+            where
+                S: Serializer,
+            {
+                duration.as_secs().serialize(serializer)
+            }
+
+            pub fn deserialize<'de, D>(deserializer: D) -> Result<SignedDuration, D::Error>
+            where
+                D: Deserializer<'de>,
+            {
+                let secs: i64 = Deserialize::deserialize(deserializer)?;
+                Ok(SignedDuration::from_secs(secs))
+            }
+        }
+
+        /// Ser/de `SignedDuration` to/from `Time64(3)` (milliseconds).
+        pub mod millis {
+            use super::*;
+
+            option!(
+                SignedDuration,
+                "Ser/de `Option<SignedDuration>` to/from `Nullable(Time64(3))`."
+            );
+            array!(
+                SignedDuration,
+                "Ser/de `Vec<SignedDuration>` to/from `Array(Time64(3))`."
+            );
+
+            pub fn serialize<S>(duration: &SignedDuration, serializer: S) -> Result<S::Ok, S::Error>
+            where
+                S: Serializer,
+            {
+                i64::try_from(duration.as_millis())
+                    .map_err(|_| {
+                        S::Error::custom(format!("{duration} cannot be represented as Time64(3)"))
+                    })?
+                    .serialize(serializer)
+            }
+
+            pub fn deserialize<'de, D>(deserializer: D) -> Result<SignedDuration, D::Error>
+            where
+                D: Deserializer<'de>,
+            {
+                let millis: i64 = Deserialize::deserialize(deserializer)?;
+                Ok(SignedDuration::from_millis(millis))
+            }
+        }
+
+        /// Ser/de `SignedDuration` to/from `Time64(6)` (microseconds).
+        pub mod micros {
+            use super::*;
+
+            option!(
+                SignedDuration,
+                "Ser/de `Option<SignedDuration>` to/from `Nullable(Time64(6))`."
+            );
+            array!(
+                SignedDuration,
+                "Ser/de `Vec<SignedDuration>` to/from `Array(Time64(6))`."
+            );
+
+            pub fn serialize<S>(duration: &SignedDuration, serializer: S) -> Result<S::Ok, S::Error>
+            where
+                S: Serializer,
+            {
+                i64::try_from(duration.as_micros())
+                    .map_err(|_| {
+                        S::Error::custom(format!("{duration} cannot be represented as Time64(6)"))
+                    })?
+                    .serialize(serializer)
+            }
+
+            pub fn deserialize<'de, D>(deserializer: D) -> Result<SignedDuration, D::Error>
+            where
+                D: Deserializer<'de>,
+            {
+                let micros: i64 = Deserialize::deserialize(deserializer)?;
+                Ok(SignedDuration::from_micros(micros))
+            }
+        }
+
+        /// Ser/de `SignedDuration` to/from `Time64(9)` (nanoseconds).
+        pub mod nanos {
+            use super::*;
+
+            option!(
+                SignedDuration,
+                "Ser/de `Option<SignedDuration>` to/from `Nullable(Time64(9))`."
+            );
+            array!(
+                SignedDuration,
+                "Ser/de `Vec<SignedDuration>` to/from `Array(Time64(9))`."
+            );
+
+            pub fn serialize<S>(duration: &SignedDuration, serializer: S) -> Result<S::Ok, S::Error>
+            where
+                S: Serializer,
+            {
+                i64::try_from(duration.as_nanos())
+                    .map_err(|_| {
+                        S::Error::custom(format!("{duration} cannot be represented as Time64(9)"))
+                    })?
+                    .serialize(serializer)
+            }
+
+            pub fn deserialize<'de, D>(deserializer: D) -> Result<SignedDuration, D::Error>
+            where
+                D: Deserializer<'de>,
+            {
+                let nanos: i64 = Deserialize::deserialize(deserializer)?;
+                Ok(SignedDuration::from_nanos(nanos))
             }
         }
     }
