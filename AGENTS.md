@@ -12,11 +12,12 @@
 
 ## Tests
 
-- When you fix a bug, first try to reproduce it with a real ClickHouse server. Put the test in `tests/it/`. Run it against the server from `docker-compose.yml` (see `CONTRIBUTING.md`).
+- When you fix a bug in the communication with ClickHouse, first try to reproduce it with a real ClickHouse server. Put the test in `tests/it/`. Run it against the server from `docker-compose.yml` (see `CONTRIBUTING.md`).
 - Use queries and settings to make the server cause the bug. For example, `throwIf()` gives an error at a known row, and `sleepEachRow()` with `max_execution_time` gives a timeout. See `tests/it/cursor_error.rs`.
 - A mock server does only what you tell it to do. It does not show how ClickHouse operates. Thus a test with a mock server can pass while the bug is still there.
 - Use a mock server only if you cannot reproduce the bug with a real server after a reasonable effort. Tell why in the pull request description.
 - If you use a mock server, use `clickhouse::test::Mock` (feature `test-util`, see `tests/it/mock.rs`). Write your own mock server only if `clickhouse::test::Mock` cannot do what the test needs.
+- A bug in the compile-time checks of `#[derive(Row)]` does not need a server. Add a compile-fail test to `tests/ui/` (see `tests/ui.rs`).
 
 ## CHANGELOG
 
