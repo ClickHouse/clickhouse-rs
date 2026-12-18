@@ -180,7 +180,7 @@ criterion = "0.6"
 serde = { version = "1.0.106", features = ["derive"] }
 tokio = { version = "1.0.1", features = ["full", "test-util", "io-util"] }
 hyper = { version = "1.1", features = ["server"] }
-# Used by the TLS test in `src/http_client.rs`.
+# Used by the TLS test in `tests/it/cloud_tls.rs`.
 tower-service = "0.3"
 indexmap = { version = "2.10.0", features = ["serde"] }
 rustc-hash = "2"

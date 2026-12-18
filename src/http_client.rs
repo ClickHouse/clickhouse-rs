@@ -44,26 +44,6 @@ const TCP_KEEPALIVE: Duration = Duration::from_secs(60);
 const POOL_IDLE_TIMEOUT: Duration = Duration::from_secs(2);
 
 pub(crate) fn default() -> impl HttpClient {
-    HyperClient::builder(TokioExecutor::new())
-        .pool_idle_timeout(POOL_IDLE_TIMEOUT)
-        .build(default_connector())
-}
-
-#[cfg(feature = "native-tls")]
-type DefaultConnector = hyper_tls::HttpsConnector<HttpConnector>;
-
-#[cfg(not(feature = "native-tls"))]
-#[cfg(any(feature = "rustls-tls-aws-lc", feature = "rustls-tls-ring"))]
-type DefaultConnector = hyper_rustls::HttpsConnector<HttpConnector>;
-
-#[cfg(not(any(
-    feature = "native-tls",
-    feature = "rustls-tls-aws-lc",
-    feature = "rustls-tls-ring",
-)))]
-type DefaultConnector = HttpConnector;
-
-fn default_connector() -> DefaultConnector {
     let mut connector = HttpConnector::new();
 
     // TODO: make configurable in `Client::builder()`.
@@ -91,7 +71,9 @@ fn default_connector() -> DefaultConnector {
     let connector =
         prepare_hyper_rustls_connector(connector, rustls::crypto::ring::default_provider());
 
-    connector
+    HyperClient::builder(TokioExecutor::new())
+        .pool_idle_timeout(POOL_IDLE_TIMEOUT)
+        .build(connector)
 }
 
 #[cfg(not(feature = "native-tls"))]
@@ -128,61 +110,4 @@ fn prepare_hyper_rustls_connector(
 
 mod sealed {
     pub trait Sealed {}
-}
-
-#[cfg(test)]
-#[cfg(not(feature = "native-tls"))]
-#[cfg(any(feature = "rustls-tls-aws-lc", feature = "rustls-tls-ring"))]
-mod tests {
-    use hyper_rustls::MaybeHttpsStream;
-    use rustls::{NamedGroup, ProtocolVersion};
-    use tower_service::Service;
-
-    /// The TLS connection of the default connector to ClickHouse Cloud uses TLS 1.3 and the
-    /// hybrid post-quantum key exchange group X25519MLKEM768.
-    #[tokio::test]
-    async fn cloud_tls_key_exchange() {
-        if std::env::var("CLICKHOUSE_TEST_ENVIRONMENT").as_deref() != Ok("cloud") {
-            eprintln!("Skipping test as it is not Cloud only");
-            return;
-        }
-        if cfg!(not(feature = "rustls-tls-aws-lc")) {
-            eprintln!(
-                "Skipping test: X25519MLKEM768 needs the aws-lc-rs provider of rustls, \
-                 this build uses the ring provider"
-            );
-            return;
-        }
-
-        let host = std::env::var("CLICKHOUSE_CLOUD_HOST")
-            .expect("CLICKHOUSE_CLOUD_HOST environment variable is not set");
-        let uri: hyper::Uri = format!("https://{host}:8443").parse().unwrap();
-        let mut connector = super::default_connector();
-        std::future::poll_fn(|cx| connector.poll_ready(cx))
-            .await
-            .unwrap();
-        let stream = connector.call(uri).await.unwrap_or_else(|err| {
-            // Errors such as a certificate error contain the host name, without a trailing dot.
-            panic!(
-                "TLS connection failed: {}",
-                err.to_string()
-                    .replace(host.trim_end_matches('.'), "<host>")
-            )
-        });
-
-        let MaybeHttpsStream::Https(tls) = stream else {
-            panic!("not a TLS connection");
-        };
-        let (_, connection) = tls.inner().get_ref();
-        assert_eq!(
-            connection.protocol_version(),
-            Some(ProtocolVersion::TLSv1_3)
-        );
-        assert_eq!(
-            connection
-                .negotiated_key_exchange_group()
-                .map(|group| group.name()),
-            Some(NamedGroup::X25519MLKEM768)
-        );
-    }
 }
