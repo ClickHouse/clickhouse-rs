@@ -669,36 +669,60 @@ fn parse_decimal(input: &str) -> Result<DataTypeNode, TypesError> {
 }
 
 fn parse_datetime64(input: &str) -> Result<DataTypeNode, TypesError> {
-    if input.len() >= 13 {
-        let mut chars = input[11..input.len() - 1].chars();
-        let precision_char = chars.next().ok_or(TypesError::TypeParsingError(format!(
-            "Invalid DateTime64 precision, expected a positive number. Input: {input}"
-        )))?;
-        let precision = DateTimePrecision::new(precision_char)?;
-        let maybe_tz = match chars.as_str() {
-            str if str.len() > 2 => Some(str[3..str.len() - 1].to_string()),
-            _ => None,
-        };
-        return Ok(DataTypeNode::DateTime64(precision, maybe_tz));
-    }
-    Err(TypesError::TypeParsingError(format!(
-        "Invalid DateTime format, expected DateTime('timezone'), got {input}"
-    )))
+    let format_error = || {
+        TypesError::TypeParsingError(format!(
+            "Invalid DateTime64 format, expected DateTime64(precision, 'timezone'), got {input}"
+        ))
+    };
+    let params = input
+        .strip_prefix("DateTime64(")
+        .and_then(|params| params.strip_suffix(')'))
+        .ok_or_else(format_error)?;
+    let (precision_str, maybe_tz) = match params.split_once(',') {
+        Some((precision_str, tz)) => (precision_str, Some(tz)),
+        None => (params, None),
+    };
+    let precision = parse_precision(precision_str, "DateTime64", input)?;
+    let maybe_tz = maybe_tz
+        .map(|tz| {
+            tz.trim_start()
+                .strip_prefix('\'')
+                .and_then(|tz| tz.strip_suffix('\''))
+                .map(str::to_string)
+                .ok_or_else(format_error)
+        })
+        .transpose()?;
+    Ok(DataTypeNode::DateTime64(precision, maybe_tz))
 }
 
 fn parse_time64(input: &str) -> Result<DataTypeNode, TypesError> {
     if input.len() >= 8 {
-        let mut chars = input[7..input.len() - 1].chars();
-        let precision_char = chars.next().ok_or(TypesError::TypeParsingError(format!(
-            "Invalid Time64 precision, expected a positive number. Input: {input}"
-        )))?;
-        let precision = DateTimePrecision::new(precision_char)?;
+        let params = &input[7..input.len() - 1];
+        let precision_str = params.split_once(',').map_or(params, |(p, _)| p);
+        let precision = parse_precision(precision_str, "Time64", input)?;
 
         return Ok(DataTypeNode::Time64(precision));
     }
     Err(TypesError::TypeParsingError(format!(
         "Invalid Time64 format, expected Time64(precision, 'timezone'), got {input}"
     )))
+}
+
+/// Parses the precision parameter of `DateTime64` and `Time64`.
+/// The parameter must be one digit, so `DateTime64(10)` is an error
+/// and is not read as `DateTime64(1)`.
+fn parse_precision(
+    precision_str: &str,
+    type_name: &str,
+    input: &str,
+) -> Result<DateTimePrecision, TypesError> {
+    let mut chars = precision_str.chars();
+    match (chars.next(), chars.next()) {
+        (Some(precision_char), None) => DateTimePrecision::new(precision_char),
+        _ => Err(TypesError::TypeParsingError(format!(
+            "Invalid {type_name} precision, expected one digit within [0, 9] interval. Input: {input}"
+        ))),
+    }
 }
 
 fn parse_low_cardinality(input: &str) -> Result<DataTypeNode, TypesError> {
@@ -1441,6 +1465,19 @@ mod tests {
         );
         assert!(DataTypeNode::new("DateTime64()").is_err());
         assert!(DataTypeNode::new("DateTime64(x)").is_err());
+        assert!(DataTypeNode::new("DateTime64(10)").is_err());
+        assert!(DataTypeNode::new("DateTime64(31)").is_err());
+        assert!(DataTypeNode::new("DateTime64(10, 'UTC')").is_err());
+        assert!(DataTypeNode::new("DateTime64(1000)").is_err());
+        assert!(DataTypeNode::new("DateTime64(3x)").is_err());
+        // The delimiters are checked instead of cut at fixed offsets.
+        assert_eq!(
+            DataTypeNode::new("DateTime64(3,'UTC')").unwrap(),
+            DataTypeNode::DateTime64(DateTimePrecision::Precision3, Some("UTC".to_string()))
+        );
+        assert!(DataTypeNode::new("DateTime64(0, ')").is_err());
+        assert!(DataTypeNode::new("DateTime64(3, 'é").is_err());
+        assert!(DataTypeNode::new("DateTime64(3, é)").is_err());
     }
 
     #[test]
@@ -1517,6 +1554,8 @@ mod tests {
         );
         assert!(DataTypeNode::new("Time64()").is_err());
         assert!(DataTypeNode::new("Time64(x)").is_err());
+        assert!(DataTypeNode::new("Time64(10)").is_err());
+        assert!(DataTypeNode::new("Time64(3x)").is_err());
     }
 
     #[test]
