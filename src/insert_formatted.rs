@@ -394,12 +394,7 @@ impl InsertFormatted {
                 Timeout::reset_opt(self.send_timeout.as_mut());
                 Poll::Ready(Ok(()))
             }
-            Poll::Ready(false) => {
-                // The request has ended, e.g. the server replied with an error
-                // before it read the whole body. Return that error if there is one.
-                ready!(self.poll_wait_handle(cx))?;
-                Poll::Ready(Err(Error::Network("channel closed".into())))
-            }
+            Poll::Ready(false) => self.poll_closed(cx),
             Poll::Pending => {
                 ready!(Timeout::poll_opt(
                     self.send_timeout.as_mut(),
@@ -410,6 +405,20 @@ impl InsertFormatted {
                 Poll::Ready(Err(Error::TimedOut))
             }
         }
+    }
+
+    /// Returns `true` if the channel closed before [`Self::end()`].
+    #[inline(always)]
+    pub(crate) fn is_closed(&self) -> bool {
+        matches!(&self.state, InsertState::Active { sender, .. } if sender.is_closed())
+    }
+
+    /// Call when the channel is closed.
+    pub(crate) fn poll_closed(&mut self, cx: &mut Context<'_>) -> Poll<Result<()>> {
+        // The request has ended, e.g. the server replied with an error
+        // before it read the whole body. Return that error if there is one.
+        ready!(self.poll_wait_handle(cx))?;
+        Poll::Ready(Err(Error::Network("channel closed".into())))
     }
 
     #[inline(always)]
@@ -479,6 +488,8 @@ impl InsertFormatted {
             Err(err) => Err(Error::Custom(format!("unexpected error: {err}"))),
         };
 
+        // Records the byte counts if the request ended before `end()`.
+        self.state.terminated(&self.span);
         self.state = InsertState::Completed;
 
         tracing::trace!("finished insert");
@@ -668,7 +679,8 @@ impl BufInsertFormatted {
 
         // Capacity calculations change a little bit from those in, e.g., `tokio::io::BufWriter`
         // since we always need to copy into the buffer to send chunks on the connection.
-        if self.buffer.len() >= self.nominal_capacity {
+        // After the channel closed, the flush returns the error of the request.
+        if self.buffer.len() >= self.nominal_capacity || self.insert.is_closed() {
             ready!(self.poll_flush_inner(cx))?;
             debug_assert!(self.buffer.is_empty());
         }
@@ -699,7 +711,9 @@ impl BufInsertFormatted {
 
     #[inline(always)]
     fn poll_flush_inner(&mut self, cx: &mut Context<'_>) -> Poll<Result<()>> {
-        if self.buffer.is_empty() {
+        // If the channel is closed, an earlier poll can have taken the data from the buffer.
+        // Then wait for the response, also with an empty buffer.
+        if self.buffer.is_empty() && !self.insert.is_closed() {
             return Poll::Ready(Ok(()));
         }
 
@@ -719,6 +733,11 @@ impl BufInsertFormatted {
         let ControlFlow::Break(res) = self.insert.try_send(data, original_size) else {
             unreachable!("BUG: we just checked that `ChunkSender` was ready")
         };
+
+        if res.is_err() {
+            // The channel can close after `poll_ready()`, e.g. during the compression above.
+            return self.insert.poll_closed(cx);
+        }
 
         Poll::Ready(res)
     }

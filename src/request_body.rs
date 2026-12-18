@@ -82,6 +82,12 @@ impl ChunkSender {
         self.0.send(Message::Chunk(chunk)).await.is_ok()
     }
 
+    /// Returns `true` if the receiver has been dropped, e.g. because the request has ended.
+    #[inline(always)]
+    pub(crate) fn is_closed(&self) -> bool {
+        self.0.is_closed()
+    }
+
     #[inline(always)]
     pub(crate) fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<bool> {
         self.0.poll_ready(cx).map(|res| res.is_ok())
