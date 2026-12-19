@@ -904,7 +904,8 @@ fn parse_inner_types(input: &str) -> Result<Vec<DataTypeNode>, TypesError> {
     let input_bytes = input.as_bytes();
 
     let mut open_parens = 0;
-    let mut quote_open = false;
+    // The quote character of the open string literal or back-quoted name, if any.
+    let mut open_quote: Option<u8> = None;
     let mut char_escaped = false;
     let mut last_element_index = 0;
 
@@ -914,38 +915,51 @@ fn parse_inner_types(input: &str) -> Result<Vec<DataTypeNode>, TypesError> {
             char_escaped = false;
         } else if input_bytes[i] == b'\\' {
             char_escaped = true;
-        } else if input_bytes[i] == b'\'' {
-            quote_open = !quote_open; // unescaped quote
-        } else if !quote_open {
-            if input_bytes[i] == b'(' {
-                open_parens += 1;
-            } else if input_bytes[i] == b')' {
-                open_parens -= 1;
-            } else if input_bytes[i] == b',' && open_parens == 0 {
-                let data_type_str = String::from_utf8(input_bytes[last_element_index..i].to_vec())
-                    .map_err(|_| {
-                        TypesError::TypeParsingError(format!(
-                            "Invalid UTF-8 sequence in input for the inner data type: {}",
-                            &input[last_element_index..]
-                        ))
-                    })?;
-                let data_type = DataTypeNode::new(&data_type_str)?;
-                inner_types.push(data_type);
-                // Skip ', ' (comma and space)
-                if i + 2 <= input_bytes.len() && input_bytes[i + 1] == b' ' {
-                    i += 2;
-                } else {
-                    i += 1;
-                }
-                last_element_index = i;
-                continue; // Skip the normal increment at the end of the loop
+        } else if let Some(quote) = open_quote {
+            if input_bytes[i] == quote {
+                open_quote = None; // unescaped closing quote
             }
+        } else if input_bytes[i] == b'\'' || input_bytes[i] == b'`' {
+            open_quote = Some(input_bytes[i]);
+        } else if input_bytes[i] == b'(' {
+            open_parens += 1;
+        } else if input_bytes[i] == b')' {
+            if open_parens == 0 {
+                return Err(TypesError::TypeParsingError(format!(
+                    "Unmatched ')' in the inner data types: {input}"
+                )));
+            }
+            open_parens -= 1;
+        } else if input_bytes[i] == b',' && open_parens == 0 {
+            let data_type_str = String::from_utf8(input_bytes[last_element_index..i].to_vec())
+                .map_err(|_| {
+                    TypesError::TypeParsingError(format!(
+                        "Invalid UTF-8 sequence in input for the inner data type: {}",
+                        &input[last_element_index..]
+                    ))
+                })?;
+            let data_type = DataTypeNode::new(&data_type_str)?;
+            inner_types.push(data_type);
+            // Skip ', ' (comma and space)
+            if i + 2 <= input_bytes.len() && input_bytes[i + 1] == b' ' {
+                i += 2;
+            } else {
+                i += 1;
+            }
+            last_element_index = i;
+            continue; // Skip the normal increment at the end of the loop
         }
         i += 1;
     }
 
-    // Push the remaining part of the type if it seems to be valid (at least all parentheses are closed)
-    if open_parens == 0 && last_element_index < input_bytes.len() {
+    if open_parens != 0 || open_quote.is_some() {
+        return Err(TypesError::TypeParsingError(format!(
+            "Unmatched '(' or quote in the inner data types: {input}"
+        )));
+    }
+
+    // Push the remaining part of the type
+    if last_element_index < input_bytes.len() {
         let data_type_str =
             String::from_utf8(input_bytes[last_element_index..].to_vec()).map_err(|_| {
                 TypesError::TypeParsingError(format!(
@@ -1823,6 +1837,8 @@ mod tests {
             ])
         );
         assert!(DataTypeNode::new("Variant").is_err());
+        assert!(DataTypeNode::new("Variant(Int32, Array(String)").is_err());
+        assert!(DataTypeNode::new("Variant(Int32, String))").is_err());
     }
 
     #[test]
@@ -1864,6 +1880,32 @@ mod tests {
         );
         assert!(DataTypeNode::new("Tuple").is_err());
         assert!(DataTypeNode::new("Tuple(").is_err());
+
+        // Unbalanced parentheses in the last element are an error, not a shorter tuple.
+        for input in [
+            "Tuple(Int32, Array(Int32)",
+            "Tuple(Int32, String))",
+            "Array(Tuple(Int32, Array(Int32))",
+            "Tuple(Int32, Enum8('a' = 1)",
+        ] {
+            assert!(DataTypeNode::new(input).is_err(), "{input}");
+        }
+
+        // A parenthesis in a back-quoted JSON path name does not count.
+        assert_eq!(
+            DataTypeNode::new("Tuple(Int32, JSON(`a(b` Int32))").unwrap(),
+            DataTypeNode::Tuple(vec![
+                DataTypeNode::Int32,
+                DataTypeNode::new("JSON(`a(b` Int32)").unwrap()
+            ])
+        );
+        assert_eq!(
+            DataTypeNode::new("Tuple(JSON(`a)b` Int32), Int32)").unwrap(),
+            DataTypeNode::Tuple(vec![
+                DataTypeNode::new("JSON(`a)b` Int32)").unwrap(),
+                DataTypeNode::Int32
+            ])
+        );
         assert!(DataTypeNode::new("Tuple()").is_err());
         assert!(DataTypeNode::new("Tuple(,)").is_err());
         assert!(DataTypeNode::new("Tuple(X)").is_err());
