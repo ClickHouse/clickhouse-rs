@@ -46,7 +46,7 @@ struct TimeExampleChrono {
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let client = Client::default();
+    let client = Client::default().with_url("http://localhost:8123");
 
     let create_table_sql = r#"
         CREATE TABLE IF NOT EXISTS time_example (
