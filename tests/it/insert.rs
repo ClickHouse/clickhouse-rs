@@ -9,6 +9,39 @@ use serde_json::Value;
 use std::panic::AssertUnwindSafe;
 
 #[tokio::test]
+async fn insert_with_non_utf8_comment_and_default() {
+    #[derive(Row, Serialize, Deserialize, Debug, PartialEq)]
+    struct TestRow {
+        v: i8,
+    }
+
+    let client = prepare_database!();
+    for (table, columns) in [
+        ("with_comment", r"v Int8 COMMENT '\xff'"),
+        ("with_default", r"v Int8, s String DEFAULT '\xff'"),
+    ] {
+        client
+            .query(&format!(
+                "CREATE TABLE {table} ({columns}) ENGINE = MergeTree ORDER BY tuple()"
+            ))
+            .execute()
+            .await
+            .unwrap();
+
+        let mut insert = client.insert::<TestRow>(table).await.unwrap();
+        insert.write(&TestRow { v: 1 }).await.unwrap();
+        insert.end().await.unwrap();
+
+        let rows = client
+            .query(&format!("SELECT v FROM {table}"))
+            .fetch_all::<TestRow>()
+            .await
+            .unwrap();
+        assert_eq!(rows, vec![TestRow { v: 1 }]);
+    }
+}
+
+#[tokio::test]
 async fn keeps_client_settings() {
     let table_name = "insert_keeps_client_settings";
     let query_id = uuid::Uuid::new_v4().to_string();
