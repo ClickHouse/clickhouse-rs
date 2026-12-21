@@ -285,6 +285,11 @@ impl BlockReader {
                 })
             }
             DataTypeNode::Tuple(types) => {
+                if types.is_empty() {
+                    // The server writes one byte (`'0'`) for each value of an empty tuple.
+                    self.inner.read_bytes(num_values).await?;
+                }
+
                 let mut layouts = Vec::with_capacity(types.len());
 
                 for ty in types {
