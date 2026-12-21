@@ -234,6 +234,13 @@ where
         .unwrap()
 }
 
+/// Return the size of the LZ4 frame that the client sends for `data`:
+/// a 16-byte checksum, a 9-byte header and the compressed block.
+#[cfg(feature = "lz4")]
+pub(crate) fn lz4_frame_len(data: &[u8]) -> u64 {
+    (16 + 9 + lz4_flex::block::compress(data).len()) as u64
+}
+
 pub(crate) mod geo_types {
     // See https://clickhouse.com/docs/en/sql-reference/data-types/geo
     pub(crate) type Point = (f64, f64);

@@ -123,13 +123,84 @@ async fn insert_compressed_zstd() {
 }
 
 #[tokio::test]
+async fn insert_byte_counts() {
+    let client = prepare_database!()
+        // Separate test for compression
+        .with_compression(Compression::None);
+
+    create_table(&client).await;
+
+    let (first, second) = TAXI_DATA_TSV.split_at(TAXI_DATA_TSV.len() / 2);
+
+    let mut insert =
+        client.insert_formatted_with("INSERT INTO nyc_taxi_trips_small FORMAT TabSeparated");
+
+    assert_eq!(insert.sent_bytes(), 0);
+    assert_eq!(insert.encoded_bytes(), 0);
+
+    insert.send(Bytes::from_static(first)).await.unwrap();
+
+    assert_eq!(insert.sent_bytes(), first.len() as u64);
+    assert_eq!(insert.encoded_bytes(), first.len() as u64);
+
+    insert.send(Bytes::from_static(second)).await.unwrap();
+
+    assert_eq!(insert.sent_bytes(), TAXI_DATA_TSV.len() as u64);
+    assert_eq!(insert.encoded_bytes(), TAXI_DATA_TSV.len() as u64);
+
+    insert.end().await.unwrap();
+
+    verify_insert(&client).await;
+}
+
+#[tokio::test]
+#[cfg(feature = "lz4")]
+async fn insert_byte_counts_compressed_lz4() {
+    use crate::lz4_frame_len;
+    use clickhouse::insert_formatted::CompressedData;
+
+    let client = prepare_database!()
+        // `test-util` turns compression off
+        .with_compression(Compression::Lz4);
+
+    create_table(&client).await;
+
+    let (first, second) = TAXI_DATA_TSV.split_at(TAXI_DATA_TSV.len() / 2);
+
+    let mut insert =
+        client.insert_formatted_with("INSERT INTO nyc_taxi_trips_small FORMAT TabSeparated");
+
+    // `send()` compresses the data. Each sent chunk counts as one complete LZ4 frame.
+    insert.send(Bytes::from_static(first)).await.unwrap();
+
+    let first_sent = lz4_frame_len(first);
+    assert!(first_sent < first.len() as u64);
+    assert_eq!(insert.sent_bytes(), first_sent);
+    assert_eq!(insert.encoded_bytes(), first.len() as u64);
+
+    // `send_compressed()` counts the size before compression as encoded bytes.
+    let data = CompressedData::new(second, Compression::Lz4).unwrap();
+    insert.send_compressed(data).await.unwrap();
+
+    assert_eq!(insert.sent_bytes(), first_sent + lz4_frame_len(second));
+    assert_eq!(insert.encoded_bytes(), TAXI_DATA_TSV.len() as u64);
+
+    insert.end().await.unwrap();
+
+    verify_insert(&client).await;
+}
+
+#[tokio::test]
 async fn insert_send_timeout() {
     // Simulate a timeout by attempting to send a request to a server
     // that's listening but not answering.
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let local_addr = listener.local_addr().unwrap();
 
-    let client = Client::default().with_url(format!("http://{local_addr}"));
+    let client = Client::default()
+        .with_url(format!("http://{local_addr}"))
+        // Without compression, the sent and encoded byte counts are equal.
+        .with_compression(Compression::None);
 
     let bytes = Bytes::from_static(TAXI_DATA_TSV);
 
@@ -139,6 +210,8 @@ async fn insert_send_timeout() {
         .insert_formatted_with("INSERT INTO nyc_taxi_trips_small FORMAT TabSeparated")
         .with_timeouts(Some(send_timeout), None);
 
+    let mut accepted = 0;
+
     for _ in 0..1024 {
         // First send actually initiates the request,
         // then it might take a few more sends to fill up the TCP send window.
@@ -147,8 +220,15 @@ async fn insert_send_timeout() {
                 matches!(e, Error::TimedOut),
                 "expected `Error::TimedOut`, got {e:?}"
             );
+
+            // The timeout aborts the `INSERT`, but the counts of the accepted chunks stay.
+            assert!(accepted > 0);
+            assert_eq!(insert.sent_bytes(), accepted);
+            assert_eq!(insert.encoded_bytes(), accepted);
             return;
         }
+
+        accepted += bytes.len() as u64;
     }
 
     unreachable!("BUG: `send_timeout` should have triggered by now!");
@@ -327,6 +407,60 @@ async fn insert_buffered_async_write() {
 
     AsyncWriteExt::flush(&mut insert).await.unwrap();
     AsyncWriteExt::shutdown(&mut insert).await.unwrap();
+
+    verify_insert(&client).await;
+}
+
+#[tokio::test]
+async fn insert_buffered_byte_counts() {
+    let client = prepare_database!()
+        // Without compression, the sent and encoded byte counts are equal.
+        .with_compression(Compression::None);
+
+    create_table(&client).await;
+
+    let capacity = 8192;
+    let total_len = TAXI_DATA_TSV.len() as u64;
+
+    let mut insert = client
+        .insert_formatted_with("INSERT INTO nyc_taxi_trips_small FORMAT TabSeparated")
+        .buffered_with_capacity(capacity);
+
+    assert_eq!(insert.sent_bytes(), 0);
+    assert_eq!(insert.encoded_bytes(), 0);
+
+    let (head, mut data) = TAXI_DATA_TSV.split_at(100);
+
+    // Bytes in the buffer are not counted.
+    insert.write_buffered(head);
+
+    assert_eq!(insert.buf_len(), head.len());
+    assert_eq!(insert.sent_bytes(), 0);
+    assert_eq!(insert.encoded_bytes(), 0);
+
+    insert.flush().await.unwrap();
+
+    assert_eq!(insert.buf_len(), 0);
+    assert_eq!(insert.sent_bytes(), head.len() as u64);
+    assert_eq!(insert.encoded_bytes(), head.len() as u64);
+
+    while !data.is_empty() {
+        let written = insert.write(data).await.unwrap();
+        data = &data[written..];
+
+        // Each byte written so far is either sent or in the buffer.
+        assert_eq!(
+            insert.sent_bytes() + insert.buf_len() as u64,
+            total_len - data.len() as u64
+        );
+    }
+
+    insert.end().await.unwrap();
+
+    // `end()` flushes the buffer, and the counts stay available after it.
+    assert_eq!(insert.buf_len(), 0);
+    assert_eq!(insert.sent_bytes(), total_len);
+    assert_eq!(insert.encoded_bytes(), total_len);
 
     verify_insert(&client).await;
 }

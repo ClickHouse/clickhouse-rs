@@ -42,6 +42,9 @@ const BUFFER_SIZE: usize = 256 * 1024;
 #[must_use]
 pub struct InsertFormatted {
     state: InsertState,
+    // Outside of `InsertState`, so that the counts stay available after the `INSERT` ends.
+    sent_bytes: u64,
+    encoded_bytes: u64,
     #[cfg(any(feature = "lz4", feature = "zstd"))]
     compression: Compression,
     send_timeout: Option<Timeout>,
@@ -65,8 +68,6 @@ enum InsertState {
     Active {
         sender: ChunkSender,
         handle: JoinHandle<Result<()>>,
-        sent_bytes: u64,
-        encoded_bytes: u64,
     },
     Terminated {
         handle: JoinHandle<Result<()>>,
@@ -118,15 +119,10 @@ impl InsertState {
         client
     }
 
-    fn terminated(&mut self, span: &tracing::Span) {
+    fn terminated(&mut self, span: &tracing::Span, sent_bytes: u64, encoded_bytes: u64) {
         match mem::replace(self, InsertState::Completed) {
             InsertState::NotStarted { .. } | InsertState::Completed => (),
-            InsertState::Active {
-                handle,
-                sent_bytes,
-                encoded_bytes,
-                ..
-            } => {
+            InsertState::Active { handle, .. } => {
                 *self = InsertState::Terminated { handle };
 
                 tracing::record_all!(
@@ -176,6 +172,8 @@ impl InsertFormatted {
                 client: Box::new(client.clone()),
                 sql,
             },
+            sent_bytes: 0,
+            encoded_bytes: 0,
             #[cfg(any(feature = "lz4", feature = "zstd"))]
             compression: client.compression,
             send_timeout: None,
@@ -330,6 +328,28 @@ impl InsertFormatted {
         BufInsertFormatted::new(self, capacity)
     }
 
+    /// Return the number of bytes sent so far, after compression.
+    ///
+    /// This counts the data that [`Self::send()`] and [`Self::send_compressed()`]
+    /// put on the request body. Some of this data may not be written to the network yet.
+    ///
+    /// Without compression, this is equal to [`Self::encoded_bytes()`].
+    #[inline(always)]
+    pub fn sent_bytes(&self) -> u64 {
+        self.sent_bytes
+    }
+
+    /// Return the number of bytes sent so far, before compression.
+    ///
+    /// For data given to [`Self::send_compressed()`], this counts the size of the data
+    /// before it was compressed.
+    ///
+    /// Without compression, this is equal to [`Self::sent_bytes()`].
+    #[inline(always)]
+    pub fn encoded_bytes(&self) -> u64 {
+        self.encoded_bytes
+    }
+
     /// Send a chunk of data.
     ///
     /// If compression is enabled, the data is compressed first.
@@ -413,13 +433,7 @@ impl InsertFormatted {
         bytes: Bytes,
         original_size: u64,
     ) -> ControlFlow<Result<()>, Bytes> {
-        let InsertState::Active {
-            sender,
-            sent_bytes,
-            encoded_bytes,
-            ..
-        } = &mut self.state
-        else {
+        let InsertState::Active { sender, .. } = &mut self.state else {
             return ControlFlow::Break(Err(Error::Network("channel closed".into())));
         };
 
@@ -427,8 +441,8 @@ impl InsertFormatted {
 
         sender.try_send(bytes).map_break(|res| match res {
             Ok(()) => {
-                *sent_bytes += to_u64_saturating(send_size);
-                *encoded_bytes += original_size;
+                self.sent_bytes += to_u64_saturating(send_size);
+                self.encoded_bytes += original_size;
                 Ok(())
             }
             Err(e) => Err(Error::Network(e.into())),
@@ -446,7 +460,8 @@ impl InsertFormatted {
     }
 
     pub(crate) fn poll_end(&mut self, cx: &mut Context<'_>) -> Poll<Result<()>> {
-        self.state.terminated(&self.span);
+        self.state
+            .terminated(&self.span, self.sent_bytes, self.encoded_bytes);
         self.poll_wait_handle(cx)
     }
 
@@ -539,12 +554,7 @@ impl InsertFormatted {
         // TODO: introduce `Executor` to allow bookkeeping of spawned tasks.
         let handle = tokio::spawn(async move { response.finish().await });
 
-        self.state = InsertState::Active {
-            handle,
-            sender,
-            sent_bytes: 0,
-            encoded_bytes: 0,
-        };
+        self.state = InsertState::Active { handle, sender };
         Ok(())
     }
 
@@ -555,7 +565,8 @@ impl InsertFormatted {
             sender.abort();
         }
 
-        self.state.terminated(&self.span);
+        self.state
+            .terminated(&self.span, self.sent_bytes, self.encoded_bytes);
     }
 }
 
@@ -586,6 +597,28 @@ impl BufInsertFormatted {
     #[inline(always)]
     pub fn buf_len(&self) -> usize {
         self.buffer.len()
+    }
+
+    /// Return the number of bytes sent so far, after compression.
+    ///
+    /// Bytes in the buffer ([`Self::buf_len()`]) are not counted until the buffer is flushed.
+    /// The count stays available after [`Self::end()`].
+    ///
+    /// See [`InsertFormatted::sent_bytes()`] for details.
+    #[inline(always)]
+    pub fn sent_bytes(&self) -> u64 {
+        self.insert.sent_bytes()
+    }
+
+    /// Return the number of bytes sent so far, before compression.
+    ///
+    /// Bytes in the buffer ([`Self::buf_len()`]) are not counted until the buffer is flushed.
+    /// The count stays available after [`Self::end()`].
+    ///
+    /// See [`InsertFormatted::encoded_bytes()`] for details.
+    #[inline(always)]
+    pub fn encoded_bytes(&self) -> u64 {
+        self.insert.encoded_bytes()
     }
 
     /// Return the current capacity of the buffer.

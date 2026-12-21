@@ -219,6 +219,43 @@ impl ArrowInsert {
         self.state.writer().get_mut().insert.flush().await
     }
 
+    /// Return the number of rows written so far.
+    ///
+    /// This counts the rows of each [`RecordBatch`] that [`Self::write()`] accepted,
+    /// also the rows that are still in the buffer.
+    #[inline(always)]
+    pub fn sent_rows(&self) -> u64 {
+        self.sent_rows.0
+    }
+
+    /// Return the number of bytes sent so far, after compression.
+    ///
+    /// This counts the encoded Arrow IPC stream. Data in the buffer is not counted
+    /// until the buffer is flushed, by [`Self::write()`] when the buffer is full,
+    /// or by [`Self::flush()`].
+    ///
+    /// See [`InsertFormatted::sent_bytes()`][clickhouse::insert_formatted::InsertFormatted::sent_bytes]
+    /// for details.
+    pub fn sent_bytes(&self) -> u64 {
+        self.state
+            .insert()
+            .map_or(0, BufInsertFormatted::sent_bytes)
+    }
+
+    /// Return the number of bytes sent so far, before compression.
+    ///
+    /// This counts the encoded Arrow IPC stream. Data in the buffer is not counted
+    /// until the buffer is flushed, by [`Self::write()`] when the buffer is full,
+    /// or by [`Self::flush()`].
+    ///
+    /// See [`InsertFormatted::encoded_bytes()`][clickhouse::insert_formatted::InsertFormatted::encoded_bytes]
+    /// for details.
+    pub fn encoded_bytes(&self) -> u64 {
+        self.state
+            .insert()
+            .map_or(0, BufInsertFormatted::encoded_bytes)
+    }
+
     /// Flush the remaining data and finish the `INSERT` request.
     ///
     /// If no data has been written, no request will be sent.
@@ -326,6 +363,14 @@ impl InsertState {
         match self {
             Self::Started(writer) => writer,
             _ => panic!("BUG: invalid state for `ArrowInsert`"),
+        }
+    }
+
+    #[inline]
+    fn insert(&self) -> Option<&BufInsertFormatted> {
+        match self {
+            Self::Started(writer) => Some(&writer.get_ref().insert),
+            _ => None,
         }
     }
 }
