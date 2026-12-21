@@ -264,6 +264,51 @@ async fn insert_with_json_hint() {
     assert_eq!(rows[0].i, row.i)
 }
 
+// Issue #591: a `Dynamic(max_types=N)` column used to fail validation before
+// any row was sent, even when the row does not write that column.
+#[tokio::test]
+async fn insert_with_dynamic_max_types_column() {
+    #[derive(Serialize, Deserialize, Row, PartialEq, Debug)]
+    struct KeyRow {
+        k: u8,
+    }
+
+    let table_name = "insert_with_dynamic_max_types_column";
+    let client = prepare_database!();
+
+    client
+        .query(
+            "
+                CREATE TABLE ? (
+                    k UInt8,
+                    v Dynamic(max_types=4) DEFAULT 1
+                )
+                ENGINE = MergeTree
+                ORDER BY k
+            ",
+        )
+        .bind(Identifier(table_name))
+        .execute()
+        .await
+        .unwrap();
+
+    let mut insert = client.insert::<KeyRow>(table_name).await.unwrap();
+    insert.write(&KeyRow { k: 1 }).await.unwrap();
+    insert.end().await.unwrap();
+
+    let rows = client
+        .query("SELECT k, toString(v), toTypeName(v) FROM ? ORDER BY k")
+        .bind(Identifier(table_name))
+        .fetch_all::<(u8, String, String)>()
+        .await
+        .unwrap();
+
+    assert_eq!(
+        rows,
+        vec![(1, "1".to_string(), "Dynamic(max_types=4)".to_string())]
+    );
+}
+
 #[tokio::test]
 async fn insert_with_json_hint_and_quoted_paths() {
     #[derive(Serialize, Deserialize, Row, PartialEq)]
