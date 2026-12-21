@@ -698,7 +698,7 @@ async fn insert_with_role() {
             .unwrap(),
     )
     .await
-    .expect_err("user should be able to insert into `foo` now");
+    .expect("user should be able to insert into `foo` now");
 
     // Roles should not propagate back to the parent instance
     insert_foos(user_client.insert("foo").await.unwrap())
@@ -707,7 +707,7 @@ async fn insert_with_role() {
 
     insert_foos(user_client.insert("foo").await.unwrap().with_roles([&role]))
         .await
-        .expect_err("user should be able to insert into `foo` now");
+        .expect("user should be able to insert into `foo` now");
 
     // `with_default_roles` should clear the role
     insert_foos(
