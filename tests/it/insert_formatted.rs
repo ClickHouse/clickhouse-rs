@@ -1,7 +1,7 @@
 use crate::{SimpleRow, create_simple_table, fetch_rows};
 use bytes::{Buf, Bytes};
 use clickhouse::error::Error;
-use clickhouse::insert_formatted::InsertFormatted;
+use clickhouse::insert_formatted::{BufInsertFormatted, InsertFormatted};
 use clickhouse::sql::Identifier;
 use clickhouse::{Client, Compression};
 use clickhouse_macros::Row;
@@ -407,7 +407,7 @@ const EARLY_ERROR_DATA_SIZE: usize = 512 * 1024;
 ///
 /// After an error, ClickHouse reads the rest of the body only to keep the connection open.
 /// With `Connection: close`, it sends the exception at once and closes the connection.
-async fn start_early_error_insert(client: &Client) -> InsertFormatted {
+async fn start_early_error_insert(client: &Client) -> BufInsertFormatted {
     let mut insert = client
         .clone()
         .with_header("Connection", "close")
@@ -420,47 +420,44 @@ async fn start_early_error_insert(client: &Client) -> InsertFormatted {
         .await
         .unwrap();
 
-    // The server replies and closes the connection now. Send nothing at that time:
-    // when a write fails, hyper can return the write error instead of the reply.
-    tokio::time::sleep(Duration::from_secs(1)).await;
-
-    insert
+    insert.buffered()
 }
 
-fn assert_unknown_table(res: clickhouse::error::Result<()>) {
-    match res {
-        Err(Error::BadResponse(msg)) => assert!(msg.contains("UNKNOWN_TABLE"), "{msg}"),
+/// Writes small pieces of data until a write fails, and returns that error.
+///
+/// The writes only fill the buffer, so the client sends nothing when the server closes
+/// the connection: when a send fails, hyper can return the write error instead of the reply.
+/// A write fails when the client sees the end of the request, also if the reply is slow.
+async fn write_until_error(insert: &mut BufInsertFormatted) -> Error {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+
+    while tokio::time::Instant::now() < deadline {
+        if let Err(err) = insert.write(b"1\n").await {
+            return err;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    panic!("no write failed in 30 s");
+}
+
+fn assert_unknown_table(err: Error) {
+    match err {
+        Error::BadResponse(msg) => assert!(msg.contains("UNKNOWN_TABLE"), "{msg}"),
         other => panic!("expected the server exception, got {other:?}"),
     }
 }
 
 // https://github.com/ClickHouse/clickhouse-rs/issues/616
+// After an early reply, a buffered write returns the server exception, also if the buffer
+// has room. Then `end()` also fails.
 #[tokio::test]
 async fn insert_buffered_early_server_error() {
     let client = prepare_database!();
-    let mut insert = start_early_error_insert(&client).await.buffered();
-
-    insert.write_buffered(b"1\n");
-    assert_unknown_table(insert.flush().await);
-}
-
-// The unbuffered path returned the server exception before the fix of #616 too.
-#[tokio::test]
-async fn insert_send_early_server_error() {
-    let client = prepare_database!();
     let mut insert = start_early_error_insert(&client).await;
 
-    assert_unknown_table(insert.send(Bytes::from_static(b"1\n")).await);
-}
-
-// After an early reply, a buffered write also returns the server exception if the buffer
-// has room. A flush that an earlier poll emptied waits for the response in the same way.
-#[tokio::test]
-async fn insert_buffered_write_after_early_server_error() {
-    let client = prepare_database!();
-    let mut insert = start_early_error_insert(&client).await.buffered();
-
-    assert_unknown_table(insert.write(b"1\n").await.map(drop));
+    assert_unknown_table(write_until_error(&mut insert).await);
+    assert!(insert.end().await.is_err());
 }
 
 // The span of the insert records the byte counts also when the server replies early.
@@ -476,10 +473,9 @@ async fn insert_buffered_early_server_error_records_bytes() {
     let _second_dispatch = tracing::Dispatch::new(tracing_subscriber::registry());
 
     let client = prepare_database!();
-    let mut insert = start_early_error_insert(&client).await.buffered();
+    let mut insert = start_early_error_insert(&client).await;
 
-    insert.write_buffered(b"1\n");
-    assert_unknown_table(insert.flush().await);
+    assert_unknown_table(write_until_error(&mut insert).await);
     assert_eq!(
         *encoded_bytes.0.lock().unwrap(),
         Some(EARLY_ERROR_DATA_SIZE as u64)

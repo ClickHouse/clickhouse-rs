@@ -2,7 +2,7 @@ use crate::headers::{with_authentication, with_request_headers};
 use crate::{
     Client, Compression,
     error::{Error, Result},
-    request_body::{ChunkSender, RequestBody},
+    request_body::{ChunkSender, RequestBody, UnreadChunks},
     response::Response,
     settings,
 };
@@ -50,6 +50,10 @@ pub struct InsertFormatted {
     // Also, `tokio::time::timeout()` significantly increases a future's size.
     sleep: Option<Pin<Box<Sleep>>>,
     span: tracing::Span,
+    /// `true` if the server did not get all of the data: a chunk or a write could not be sent
+    /// because the request ended, or the server replied before it read a chunk.
+    /// Then [`InsertFormatted::end()`] fails, also if the server replied with a success.
+    incomplete: bool,
 }
 
 struct Timeout {
@@ -70,6 +74,7 @@ enum InsertState {
     },
     Terminated {
         handle: JoinHandle<Result<()>>,
+        unread: UnreadChunks,
     },
     Completed,
 }
@@ -89,7 +94,17 @@ impl InsertState {
 
     fn handle(&mut self) -> Option<&mut JoinHandle<Result<()>>> {
         match self {
-            InsertState::Active { handle, .. } | InsertState::Terminated { handle } => Some(handle),
+            InsertState::Active { handle, .. } | InsertState::Terminated { handle, .. } => {
+                Some(handle)
+            }
+            _ => None,
+        }
+    }
+
+    fn unread(&self) -> Option<&UnreadChunks> {
+        match self {
+            InsertState::Active { sender, .. } => Some(sender.unread()),
+            InsertState::Terminated { unread, .. } => Some(unread),
             _ => None,
         }
     }
@@ -123,11 +138,14 @@ impl InsertState {
             InsertState::NotStarted { .. } | InsertState::Completed => (),
             InsertState::Active {
                 handle,
+                sender,
                 sent_bytes,
                 encoded_bytes,
-                ..
             } => {
-                *self = InsertState::Terminated { handle };
+                *self = InsertState::Terminated {
+                    handle,
+                    unread: sender.unread().clone(),
+                };
 
                 tracing::record_all!(
                     span,
@@ -135,8 +153,8 @@ impl InsertState {
                     clickhouse.request.encoded_bytes = encoded_bytes,
                 );
             }
-            InsertState::Terminated { handle } => {
-                *self = InsertState::Terminated { handle };
+            InsertState::Terminated { handle, unread } => {
+                *self = InsertState::Terminated { handle, unread };
             }
         }
     }
@@ -181,6 +199,7 @@ impl InsertFormatted {
             send_timeout: None,
             end_timeout: None,
             sleep: None,
+            incomplete: false,
         }
     }
 
@@ -366,7 +385,7 @@ impl InsertFormatted {
                     ControlFlow::Break(Ok(())) => return Poll::Ready(Ok(())),
                     ControlFlow::Break(Err(_)) => {
                         // If the channel is closed, we should return the actual error
-                        return self.poll_closed(cx);
+                        return self.poll_closed(cx).map(Err);
                     }
                     ControlFlow::Continue(unsent) => {
                         data = unsent;
@@ -394,7 +413,7 @@ impl InsertFormatted {
                 Timeout::reset_opt(self.send_timeout.as_mut());
                 Poll::Ready(Ok(()))
             }
-            Poll::Ready(false) => self.poll_closed(cx),
+            Poll::Ready(false) => self.poll_closed(cx).map(Err),
             Poll::Pending => {
                 ready!(Timeout::poll_opt(
                     self.send_timeout.as_mut(),
@@ -407,18 +426,26 @@ impl InsertFormatted {
         }
     }
 
-    /// Returns `true` if the channel closed before [`Self::end()`].
+    /// Returns `true` if the channel closed before [`Self::end()`], or if the insert is incomplete.
     #[inline(always)]
     pub(crate) fn is_closed(&self) -> bool {
-        matches!(&self.state, InsertState::Active { sender, .. } if sender.is_closed())
+        self.incomplete
+            || matches!(&self.state, InsertState::Active { sender, .. } if sender.is_closed())
     }
 
-    /// Call when the channel is closed.
-    pub(crate) fn poll_closed(&mut self, cx: &mut Context<'_>) -> Poll<Result<()>> {
+    /// Call when data cannot be sent because the channel is closed.
+    ///
+    /// Returns the error of the response, or `Network("channel closed")` if the response
+    /// is a success. Then the insert is incomplete: also [`Self::end()`] returns an error.
+    pub(crate) fn poll_closed(&mut self, cx: &mut Context<'_>) -> Poll<Error> {
+        self.incomplete = true;
         // The request has ended, e.g. the server replied with an error
         // before it read the whole body. Return that error if there is one.
-        ready!(self.poll_wait_handle(cx))?;
-        Poll::Ready(Err(Error::Network("channel closed".into())))
+        let res = ready!(self.poll_wait_handle(cx));
+        Poll::Ready(
+            res.err()
+                .unwrap_or_else(|| Error::Network("channel closed".into())),
+        )
     }
 
     #[inline(always)]
@@ -460,10 +487,10 @@ impl InsertFormatted {
     }
 
     pub(crate) fn poll_end(&mut self, cx: &mut Context<'_>) -> Poll<Result<()>> {
-        // If the request ended before `end()`, the server did not get all of the data:
-        // a send can have failed. Return an error, also if the response is a success.
-        if self.is_closed() {
-            return self.poll_closed(cx);
+        // If data could not be sent, the server did not get all of the data.
+        // Return an error, also if the response is a success.
+        if self.incomplete {
+            return self.poll_closed(cx).map(Err);
         }
 
         self.state.terminated(&self.span);
@@ -492,6 +519,17 @@ impl InsertFormatted {
             Ok(res) => res,
             Err(err) if err.is_panic() => panic::resume_unwind(err.into_panic()),
             Err(err) => Err(Error::Custom(format!("unexpected error: {err}"))),
+        };
+
+        // The server can reply with a success before it reads the whole body, for example
+        // to `INSERT ... SELECT ... FROM input() LIMIT 1`. If it read all chunks that were sent,
+        // the success is the result. If a chunk stayed in the channel, it did not get to the server.
+        let res = match res {
+            Ok(()) if self.state.unread().is_some_and(|unread| !unread.is_empty()) => {
+                self.incomplete = true;
+                Err(Error::Network("channel closed".into()))
+            }
+            res => res,
         };
 
         // Records the byte counts if the request ended before `end()`.
@@ -683,10 +721,14 @@ impl BufInsertFormatted {
         // in the event of an error.
         self.init_request_if_required()?;
 
+        // After the request ended, the data cannot be sent. Return the error of the request.
+        if self.insert.is_closed() {
+            return self.insert.poll_closed(cx).map(Err);
+        }
+
         // Capacity calculations change a little bit from those in, e.g., `tokio::io::BufWriter`
         // since we always need to copy into the buffer to send chunks on the connection.
-        // After the channel closed, the flush returns the error of the request.
-        if self.buffer.len() >= self.nominal_capacity || self.insert.is_closed() {
+        if self.buffer.len() >= self.nominal_capacity {
             ready!(self.poll_flush_inner(cx))?;
             debug_assert!(self.buffer.is_empty());
         }
@@ -717,9 +759,9 @@ impl BufInsertFormatted {
 
     #[inline(always)]
     fn poll_flush_inner(&mut self, cx: &mut Context<'_>) -> Poll<Result<()>> {
-        // If the channel is closed, an earlier poll can have taken the data from the buffer.
-        // Then wait for the response, also with an empty buffer.
-        if self.buffer.is_empty() && !self.insert.is_closed() {
+        // If data could not be sent, an earlier poll can have taken it from the buffer.
+        // Then return the error, also with an empty buffer.
+        if self.buffer.is_empty() && !self.insert.incomplete {
             return Poll::Ready(Ok(()));
         }
 
@@ -742,7 +784,7 @@ impl BufInsertFormatted {
 
         if res.is_err() {
             // The channel can close after `poll_ready()`, e.g. during the compression above.
-            return self.insert.poll_closed(cx);
+            return self.insert.poll_closed(cx).map(Err);
         }
 
         Poll::Ready(res)
@@ -960,22 +1002,24 @@ mod compression {
 
 #[cfg(test)]
 mod tests {
+    // These tests do not use a ClickHouse server: they must end the request at a known point,
+    // before a given call. With a server, the client sees the reply at a time that a test cannot
+    // control. ClickHouse can end a successful insert early too (`input()` with `LIMIT`).
     use super::*;
+    use http_body_util::BodyExt;
     use tokio::sync::oneshot;
 
-    /// Returns a started insert with its request body. The request ends successfully
-    /// when `respond` is sent. Drop the body to end the request before the end of the data,
-    /// as a server can do with an early response.
-    fn started_insert() -> (InsertFormatted, RequestBody, oneshot::Sender<()>) {
+    /// Returns a started insert with its request body. The request ends with the response
+    /// that is sent with `respond`. Read chunks from the body as the server does, and drop
+    /// the body to end the request before the end of the data, as a server can do with
+    /// an early response.
+    fn started_insert() -> (InsertFormatted, RequestBody, oneshot::Sender<Result<()>>) {
         let client = Client::default();
         let mut insert = InsertFormatted::new(&client, "INSERT INTO t FORMAT CSV".into(), None);
 
         let (sender, body) = RequestBody::chunked();
-        let (respond, response) = oneshot::channel::<()>();
-        let handle = tokio::spawn(async move {
-            let _ = response.await;
-            Ok(())
-        });
+        let (respond, response) = oneshot::channel::<Result<()>>();
+        let handle = tokio::spawn(async move { response.await.unwrap_or(Ok(())) });
 
         insert.state = InsertState::Active {
             sender,
@@ -987,10 +1031,27 @@ mod tests {
         (insert, body, respond)
     }
 
-    fn assert_channel_closed(res: Result<()>) {
+    /// Reads one chunk from the request body, as the server does.
+    async fn read_chunk(body: &mut RequestBody) {
+        let frame = body.frame().await.unwrap().unwrap();
+        assert!(frame.is_data());
+    }
+
+    fn server_error() -> Result<()> {
+        Err(Error::BadResponse("Code: 60. missing table".into()))
+    }
+
+    fn assert_channel_closed<T: std::fmt::Debug>(res: Result<T>) {
         assert!(
             matches!(&res, Err(Error::Network(err)) if err.to_string() == "channel closed"),
             "expected the network error, got {res:?}"
+        );
+    }
+
+    fn assert_server_error<T: std::fmt::Debug>(res: Result<T>) {
+        assert!(
+            matches!(&res, Err(Error::BadResponse(msg)) if msg.starts_with("Code: 60.")),
+            "expected the server error, got {res:?}"
         );
     }
 
@@ -1010,7 +1071,7 @@ mod tests {
         let poll = std::future::poll_fn(|cx| Poll::Ready(end.as_mut().poll(cx))).await;
         assert!(poll.is_pending(), "{poll:?}");
 
-        respond.send(()).unwrap();
+        respond.send(Ok(())).unwrap();
         assert_channel_closed(end.await);
     }
 
@@ -1020,7 +1081,7 @@ mod tests {
 
         insert.send(Bytes::from_static(b"1\n")).await.unwrap();
         drop(body);
-        respond.send(()).unwrap();
+        respond.send(Ok(())).unwrap();
 
         assert_channel_closed(insert.end().await);
     }
@@ -1031,8 +1092,82 @@ mod tests {
         let (mut insert, body, respond) = started_insert();
 
         drop(body);
-        respond.send(()).unwrap();
+        respond.send(Ok(())).unwrap();
 
         assert_channel_closed(insert.send(Bytes::from_static(b"1\n")).await);
+    }
+
+    // The server read every chunk, committed the insert and ended the request before `end()`.
+    // `end()` must return the success: an error makes a retry insert the data twice.
+    #[tokio::test]
+    async fn end_succeeds_if_server_read_all_chunks() {
+        let (mut insert, mut body, respond) = started_insert();
+
+        insert.send(Bytes::from_static(b"1\n")).await.unwrap();
+        read_chunk(&mut body).await;
+        drop(body);
+        respond.send(Ok(())).unwrap();
+
+        insert.end().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn buffered_end_succeeds_if_server_read_all_chunks() {
+        let (insert, mut body, respond) = started_insert();
+        let mut insert = insert.buffered_with_capacity(1024);
+
+        insert.write_buffered(b"1\n");
+        insert.flush().await.unwrap();
+        read_chunk(&mut body).await;
+        drop(body);
+        respond.send(Ok(())).unwrap();
+
+        // A flush with an empty buffer sends nothing, so it does not fail.
+        insert.flush().await.unwrap();
+        insert.end().await.unwrap();
+    }
+
+    // After an early reply, a buffered flush returns the server error (#616).
+    #[tokio::test]
+    async fn buffered_flush_returns_server_error() {
+        let (insert, mut body, respond) = started_insert();
+        let mut insert = insert.buffered_with_capacity(1024);
+
+        insert.write_buffered(b"1\n");
+        insert.flush().await.unwrap();
+        read_chunk(&mut body).await;
+        drop(body);
+        respond.send(server_error()).unwrap();
+
+        insert.write_buffered(b"2\n");
+        assert_server_error(insert.flush().await);
+    }
+
+    // The unbuffered path returned the server error before the fix of #616 too.
+    #[tokio::test]
+    async fn send_returns_server_error() {
+        let (mut insert, body, respond) = started_insert();
+
+        drop(body);
+        respond.send(server_error()).unwrap();
+
+        assert_server_error(insert.send(Bytes::from_static(b"1\n")).await);
+    }
+
+    // A write that returned the server error leaves the insert failed:
+    // `end()` must not return `Ok(())` after it, also with an empty buffer.
+    #[tokio::test]
+    async fn buffered_end_fails_after_write_returned_server_error() {
+        let (mut insert, mut body, respond) = started_insert();
+
+        insert.send(Bytes::from_static(b"1\n")).await.unwrap();
+        read_chunk(&mut body).await;
+        drop(body);
+        respond.send(server_error()).unwrap();
+
+        let mut insert = insert.buffered_with_capacity(1024);
+        assert_server_error(insert.write(b"2\n").await);
+        assert_channel_closed(insert.write(b"2\n").await);
+        assert_channel_closed(insert.end().await);
     }
 }
