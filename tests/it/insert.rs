@@ -861,3 +861,36 @@ async fn insert_unvalidated() {
 
     insert.end().await.unwrap_err();
 }
+
+// See https://github.com/ClickHouse/clickhouse-rs/issues/610
+#[tokio::test]
+async fn insert_with_describe_settings() {
+    let client = prepare_database!();
+
+    // These settings change the columns or the rows of `DESCRIBE TABLE`.
+    // The internal `DESCRIBE TABLE` query of `insert()` must not depend on them.
+    for (i, setting) in [
+        "describe_compact_output",
+        "describe_include_virtual_columns",
+        "describe_include_subcolumns",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let table = format!("test_{setting}");
+        create_simple_table(&client, &table).await;
+
+        let row = SimpleRow::new(i as u64, setting);
+        let client_with_setting = client.clone().with_setting(setting, "1");
+
+        let mut insert = client_with_setting
+            .insert::<SimpleRow>(&table)
+            .await
+            .unwrap_or_else(|err| panic!("insert() failed with {setting}=1: {err}"));
+        insert.write(&row).await.unwrap();
+        insert.end().await.unwrap();
+
+        let rows = fetch_rows::<SimpleRow>(&client, &table).await;
+        assert_eq!(rows, vec![row], "{setting}");
+    }
+}
