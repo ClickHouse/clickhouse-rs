@@ -397,3 +397,57 @@ async fn mixed_types(num_rows: u64) {
         panic!("unexpected value {res:?}");
     }
 }
+
+#[tokio::test]
+async fn empty_tuples() {
+    let client = get_client_with_session();
+
+    client
+        .query(
+            "CREATE TEMPORARY TABLE foo(
+                empty Tuple(),
+                id UInt8,
+                empty_array Array(Tuple()),
+                nested Tuple(UInt8, Tuple()),
+                text String,
+            )",
+        )
+        .execute()
+        .await
+        .unwrap();
+
+    // No `Encode` type produces `Tuple()`, so write the blocks that `fetch_native()` reads.
+    // In the Native format, the server expects one byte for each value of an empty tuple.
+    let mut cursor = client
+        .query(
+            "SELECT
+                tuple() AS empty,
+                toUInt8(number) AS id,
+                arrayMap(x -> tuple(), range(number)) AS empty_array,
+                tuple(toUInt8(number), tuple()) AS nested,
+                toString(number) AS text
+            FROM numbers(5)
+            SETTINGS max_block_size = 2",
+        )
+        .fetch_native()
+        .unwrap();
+
+    let mut insert = client.insert_native("foo");
+
+    while let Some(block) = cursor.next().await.unwrap() {
+        insert.write(&block).await.unwrap();
+    }
+
+    insert.end().await.unwrap();
+
+    let rows = client
+        .query("SELECT id, length(empty_array), nested.1, text FROM foo ORDER BY id")
+        .fetch_all::<(u8, u64, u8, String)>()
+        .await
+        .unwrap();
+
+    let expected = (0..5)
+        .map(|i| (i, u64::from(i), i, i.to_string()))
+        .collect::<Vec<_>>();
+    assert_eq!(rows, expected);
+}
