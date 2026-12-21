@@ -83,11 +83,11 @@ mod native_framing {
     /// that `clickhouse-client` also uses. The server rejects a frame above 256 MiB uncompressed.
     pub(crate) const MAX_FRAME_SIZE: usize = 1024 * 1024;
 
-    /// Splits `uncompressed` into the parts compressed as separate frames:
-    /// at most `MAX_FRAME_SIZE` bytes each, or one empty part if `uncompressed` is empty.
+    /// Splits `uncompressed` into the parts compressed as separate frames, at most
+    /// `MAX_FRAME_SIZE` bytes each. An empty input gives no frame: the server rejects
+    /// a frame with an uncompressed size of 0.
     pub(crate) fn frames(uncompressed: &[u8]) -> impl Iterator<Item = &[u8]> {
-        let empty = uncompressed.is_empty().then_some(uncompressed);
-        uncompressed.chunks(MAX_FRAME_SIZE).chain(empty)
+        uncompressed.chunks(MAX_FRAME_SIZE)
     }
 
     pub(crate) fn write_meta(
@@ -125,7 +125,7 @@ mod native_framing {
         Ok(())
     }
 
-    fn calc_checksum(buffer: &[u8]) -> u128 {
+    pub(crate) fn calc_checksum(buffer: &[u8]) -> u128 {
         let hash = cityhash_rs::cityhash_102_128(buffer);
         hash.rotate_right(64)
     }
@@ -152,10 +152,11 @@ mod test_util {
             S: Stream<Item = Result<Bytes, Error>> + Unpin;
     }
 
-    /// Splits ClickHouse's native compression framing into `(uncompressed size, payload)` per frame.
+    /// Splits ClickHouse's native compression framing into `(uncompressed size, payload)` per frame,
+    /// checking the checksum of each frame.
     #[cfg(any(feature = "lz4", feature = "zstd"))]
     pub(super) fn split_frames(mut compressed: &[u8], magic_byte: u8) -> Vec<(usize, &[u8])> {
-        use super::native_framing::{CHECKSUM_SIZE, META_SIZE};
+        use super::native_framing::{CHECKSUM_SIZE, META_SIZE, calc_checksum};
 
         let mut frames = Vec::new();
         while !compressed.is_empty() {
@@ -164,6 +165,11 @@ mod test_util {
                 u32::from_le_bytes(compressed[offset..offset + 4].try_into().unwrap()) as usize
             };
             let frame_end = CHECKSUM_SIZE + size(CHECKSUM_SIZE + 1);
+            let checksum = u128::from_le_bytes(compressed[..CHECKSUM_SIZE].try_into().unwrap());
+            assert_eq!(
+                checksum,
+                calc_checksum(&compressed[CHECKSUM_SIZE..frame_end])
+            );
             frames.push((size(CHECKSUM_SIZE + 5), &compressed[META_SIZE..frame_end]));
             compressed = &compressed[frame_end..];
         }

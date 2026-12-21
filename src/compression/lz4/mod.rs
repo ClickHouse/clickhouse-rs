@@ -347,4 +347,9 @@ mod tests {
         }
         assert_eq!(decompressed, source);
     }
+
+    #[test]
+    fn it_compresses_empty_input_into_no_frame() {
+        assert!(compress(&[]).unwrap().is_empty());
+    }
 }
