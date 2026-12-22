@@ -398,6 +398,8 @@ where
 ///
 /// The prefix holds complete rows the server had not flushed before appending the exception
 /// text, so it must still be handed to the caller instead of being dropped with the exception.
+/// It does not include the `__exception__\r\n` marker that pre-25.11 servers write before an
+/// old-format exception.
 fn extract_exception(chunk: &[u8], tag: Option<&[u8]>) -> Option<(usize, Error)> {
     // 25.11 introduced a new exception tagging format that's incompatible with the previous
     // https://github.com/ClickHouse/clickhouse-rs/issues/359
@@ -425,7 +427,14 @@ fn extract_exception(chunk: &[u8], tag: Option<&[u8]>) -> Option<(usize, Error)>
             return None;
         }
 
-        extract_exception_old(chunk)
+        let (index, err) = extract_exception_old(chunk)?;
+        // Pre-25.11 servers write `__exception__\r\n` before an old-format exception and do not
+        // send an exception tag. The marker belongs to the exception, so it must not be returned
+        // as data.
+        let data_len = chunk[..index]
+            .strip_suffix(b"__exception__\r\n")
+            .map_or(index, <[u8]>::len);
+        Some((data_len, err))
     }
 }
 
@@ -754,6 +763,112 @@ fn detect_db_exception_streams_data_before_an_old_exception_without_a_newline() 
         };
         assert_eq!(err.to_string(), format!("bad response: {error}"));
 
+        assert!(stream.next().await.is_none());
+    });
+}
+
+#[test]
+fn it_strips_the_25_8_exception_marker_from_the_data_prefix() {
+    // Pre-25.11 servers (for example 25.8) write `__exception__\r\n` before an old-format
+    // exception and do not send `X-ClickHouse-Exception-Tag`. The marker is part of the
+    // exception, so it must not be returned as data: `fetch::<u64>()` would decode it as an
+    // extra row.
+    let error = "Code: 395. DB::Exception: boom (FUNCTION_THROW_IF_VALUE_IS_NON_ZERO) (version 25.8.33.6 (official build))";
+
+    let mut chunk = b"__exception__\r\n".to_vec();
+    chunk.extend_from_slice(error.as_bytes());
+    chunk.push(b'\n');
+
+    let (data_len, err) = extract_exception(&chunk, None).expect("failed to extract exception");
+    assert_eq!(data_len, 0);
+    assert_eq!(err.to_string(), format!("bad response: {error}"));
+
+    // Only the marker is removed from the prefix; complete rows before it must stay.
+    let data = b"\x05hello\x06world";
+    let mut chunk = data.to_vec();
+    chunk.extend_from_slice(b"__exception__\r\n");
+    chunk.extend_from_slice(error.as_bytes());
+    chunk.push(b'\n');
+
+    let (data_len, err) = extract_exception(&chunk, None).expect("failed to extract exception");
+    assert_eq!(data_len, data.len());
+    assert_eq!(&chunk[..data_len], data);
+    assert_eq!(err.to_string(), format!("bad response: {error}"));
+}
+
+#[test]
+fn it_detects_an_old_exception_that_contains_code_colon_in_the_message() {
+    // `throwIf(number = 500000, 'Code: none')` on 25.8: the last `Code:` in the chunk is
+    // inside the message and has no `DB::` after it. The parser must skip it and find `Code: 395.`.
+    let error = "Code: 395. DB::Exception: Code: none: while executing 'FUNCTION throwIf(equals(__table1.number, 500000_UInt32) :: 0, 'Code: none'_String :: 2) -> throwIf(equals(__table1.number, 500000_UInt32), 'Code: none'_String) UInt8 : 1'. (FUNCTION_THROW_IF_VALUE_IS_NON_ZERO) (version 25.8.33.6 (official build))";
+    let data = b"\x05hello\x06world";
+    let mut chunk = data.to_vec();
+    chunk.extend_from_slice(b"__exception__\r\n");
+    chunk.extend_from_slice(error.as_bytes());
+    chunk.push(b'\n');
+
+    let (data_len, err) = extract_exception(&chunk, None).expect("failed to extract exception");
+    assert_eq!(data_len, data.len());
+    assert_eq!(err.to_string(), format!("bad response: {error}"));
+}
+
+#[test]
+fn it_recognizes_only_structured_exception_code_prefixes() {
+    assert!(is_exception_code_prefix(b"Code: 395. DB::Exception: boom"));
+    assert!(is_exception_code_prefix(b"Code:395. DB::Exception: boom"));
+    assert!(is_exception_code_prefix(b"Code: 0. DB::Exception: boom"));
+    assert!(!is_exception_code_prefix(b"Code: none. DB::"));
+    assert!(!is_exception_code_prefix(b"Code: none"));
+    assert!(!is_exception_code_prefix(b"Code: . DB::"));
+    assert!(!is_exception_code_prefix(b"Code: 395 DB::"));
+    assert!(!is_exception_code_prefix(b"Code: 395x. DB::"));
+    assert!(!is_exception_code_prefix(b"Code:"));
+}
+
+#[test]
+fn it_does_not_treat_data_containing_code_colon_as_an_exception() {
+    // A successful chunk that ends with `))` and contains `Code:` text is not an exception.
+    let mut chunk = b"\x05hello\x06world".to_vec();
+    chunk.extend_from_slice(b"Code: 123. not a DB exception))");
+    assert!(extract_exception(&chunk, None).is_none());
+
+    // A `Code:` without a numeric code is never an exception marker, even when the text after
+    // it looks like the rest of an exception message.
+    let mut chunk = b"\x05hello".to_vec();
+    chunk.extend_from_slice(b"Code: none DB::Exception: not a server prefix))");
+    assert!(extract_exception(&chunk, None).is_none());
+}
+
+#[test]
+fn detect_db_exception_does_not_emit_the_25_8_exception_marker_as_data() {
+    use futures_util::StreamExt as _;
+
+    let error = "Code: 395. DB::Exception: boom (FUNCTION_THROW_IF_VALUE_IS_NON_ZERO) (version 25.8.33.6 (official build))";
+    let mut bytes = b"__exception__\r\n".to_vec();
+    bytes.extend_from_slice(error.as_bytes());
+    bytes.push(b'\n');
+    let net_size = bytes.len();
+
+    let stream = DetectDbException {
+        stream: stream::iter(vec![Ok(Chunk {
+            data: Bytes::from(bytes),
+            net_size,
+        })]),
+        exception_tag: None,
+        pending_error: None,
+    };
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .expect("failed to build the runtime");
+    rt.block_on(async {
+        let mut stream = Box::pin(stream);
+
+        let err = match stream.next().await {
+            Some(Err(err)) => err,
+            _ => panic!("expected the exception without a preliminary data chunk"),
+        };
+        assert_eq!(err.to_string(), format!("bad response: {error}"));
         assert!(stream.next().await.is_none());
     });
 }
