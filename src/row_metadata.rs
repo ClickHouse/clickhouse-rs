@@ -288,3 +288,74 @@ fn join_panic_schema_hint<T: Display>(col: impl IntoIterator<Item = T>) -> Strin
         .collect::<Vec<String>>()
         .join("\n")
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::rowbinary::serialize_with_validation;
+    use clickhouse_types::DataTypeNode;
+    use serde::Serialize;
+
+    #[derive(clickhouse_macros::Row, Serialize)]
+    #[clickhouse(crate = "crate")]
+    struct OnlyKey {
+        k: u8,
+    }
+
+    #[derive(clickhouse_macros::Row, Serialize)]
+    #[clickhouse(crate = "crate")]
+    struct KeyAndState {
+        k: u8,
+        s: u64,
+    }
+
+    /// The metadata of `DESCRIBE TABLE` for
+    /// `(k UInt8, s <state_type> DEFAULT initializeAggregation(...))`,
+    /// built as `Client::get_insert_metadata()` builds it.
+    fn insert_metadata(state_type: &str) -> InsertMetadata {
+        let columns = vec![
+            Column::new("k".to_string(), DataTypeNode::new("UInt8").unwrap()),
+            Column::new("s".to_string(), DataTypeNode::new(state_type).unwrap()),
+        ];
+        InsertMetadata {
+            column_lookup: HashMap::from([("k".to_string(), 0), ("s".to_string(), 1)]),
+            column_default_kinds: vec![ColumnDefaultKind::Unset, ColumnDefaultKind::Default],
+            row_metadata: RowMetadata {
+                columns,
+                access_type: AccessType::WithSeqAccess,
+            },
+        }
+    }
+
+    #[test]
+    fn unwritten_aggregate_function_column_is_accepted() {
+        for state_type in [
+            "AggregateFunction(sum, UInt64)",
+            "AggregateFunction(1, uniq, UInt64)",
+            "AggregateFunction(quantiles(0.5, 0.9), Float64)",
+        ] {
+            let row = insert_metadata(state_type).to_row::<OnlyKey>().unwrap();
+            assert_eq!(row.columns.len(), 1);
+            assert_eq!(row.columns[0].name, "k");
+
+            let mut buffer = Vec::new();
+            serialize_with_validation(&mut buffer, &OnlyKey { k: 1 }, &row).unwrap();
+            assert_eq!(buffer, [1]);
+        }
+    }
+
+    #[test]
+    fn written_aggregate_function_column_is_a_schema_mismatch() {
+        let metadata = insert_metadata("AggregateFunction(sum, UInt64)");
+        let row = metadata.to_row::<KeyAndState>().unwrap();
+        assert_eq!(row.columns.len(), 2);
+
+        let err =
+            serialize_with_validation(Vec::new(), &KeyAndState { k: 1, s: 2 }, &row).unwrap_err();
+        assert!(
+            matches!(&err, Error::SchemaMismatch(msg)
+                if msg.contains("KeyAndState.s") && msg.contains("AggregateFunction(sum, UInt64)")),
+            "{err}"
+        );
+    }
+}

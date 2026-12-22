@@ -87,7 +87,9 @@ pub enum DataTypeNode {
     /// Key-Value pairs are defined as an array, so it can be used as a slice
     Map([Box<DataTypeNode>; 2]),
 
-    /// Function name and its arguments
+    /// Everything before the argument types, as the server writes it: the function name
+    /// with its parameters and an optional leading state version,
+    /// e.g. `"sum"`, `"quantiles(0.5, 0.9)"` or `"1, uniq"`, and the argument types.
     AggregateFunction(String, Vec<DataTypeNode>),
 
     /// Function name and the inner type.
@@ -166,6 +168,8 @@ impl DataTypeNode {
             str if str.starts_with("Map") => parse_map(str),
             str if str.starts_with("Tuple") => parse_tuple(str),
             str if str.starts_with("Variant") => parse_variant(str),
+
+            str if str.starts_with("AggregateFunction(") => parse_aggregate_function(str),
 
             str if str.starts_with("SimpleAggregateFunction(") => {
                 parse_simple_aggregate_function(str)
@@ -338,12 +342,9 @@ impl Display for DataTypeNode {
                 write!(f, ")")
             }
             AggregateFunction(func_name, args) => {
-                write!(f, "AggregateFunction({func_name}, ")?;
-                for (i, element) in args.iter().enumerate() {
-                    if i > 0 {
-                        write!(f, ", ")?;
-                    }
-                    write!(f, "{element}")?;
+                write!(f, "AggregateFunction({func_name}")?;
+                for element in args {
+                    write!(f, ", {element}")?;
                 }
                 write!(f, ")")
             }
@@ -712,6 +713,53 @@ fn parse_low_cardinality(input: &str) -> Result<DataTypeNode, TypesError> {
     )))
 }
 
+/// `AggregateFunction([version, ] name[(params)], ArgType, ...)`.
+/// The version and the parameters stay a part of the name.
+fn parse_aggregate_function(input: &str) -> Result<DataTypeNode, TypesError> {
+    let invalid = || {
+        TypesError::TypeParsingError(format!(
+            "Invalid AggregateFunction format, expected \
+             AggregateFunction([version, ]name[(params)], ArgType, ...), got {input}"
+        ))
+    };
+    let body = input
+        .strip_prefix("AggregateFunction(")
+        .and_then(|body| body.strip_suffix(')'))
+        .ok_or_else(invalid)?;
+
+    let mut parts = Vec::new();
+    let mut start = 0;
+    for comma in top_level_positions(body, b',') {
+        parts.push(body[start..comma].trim());
+        start = comma + 1;
+    }
+    parts.push(body[start..].trim());
+
+    let mut parts = parts.into_iter();
+    let mut name = parts.next().ok_or_else(invalid)?;
+    let mut head = name.to_string();
+    // A state version comes first, the function name follows it.
+    if !name.is_empty() && name.bytes().all(|b| b.is_ascii_digit()) {
+        name = parts.next().ok_or_else(invalid)?;
+        head = format!("{head}, {name}");
+    }
+
+    let (ident, params) = name.split_at(name.find('(').unwrap_or(name.len()));
+    if ident.is_empty()
+        || !ident
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+        || !(params.is_empty() || params.ends_with(')'))
+    {
+        return Err(invalid());
+    }
+
+    let args = parts
+        .map(DataTypeNode::new)
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(DataTypeNode::AggregateFunction(head, args))
+}
+
 /// `SimpleAggregateFunction(func_name, InnerType)` is a transparent wrapper.
 /// The wire format is identical to `InnerType`; the function name is
 /// metadata for the MergeTree engine, not the client protocol.
@@ -815,7 +863,7 @@ fn parse_json(input: &str) -> Result<DataTypeNode, TypesError> {
 }
 
 /// Yields the indices of every `separator` byte in `input` that is neither inside
-/// a quoted span nor inside parentheses. A JSON path name is back-quoted by the
+/// a quoted span nor inside parentheses or square brackets. A JSON path name is back-quoted by the
 /// server when it contains a character that requires quoting, a hint type can
 /// have its own arguments, and a `SKIP REGEXP` pattern is a string literal, so
 /// both the separator between the hints and the one between a path and its type
@@ -840,9 +888,9 @@ fn top_level_positions(input: &str, separator: u8) -> impl Iterator<Item = usize
             }
         } else if byte == b'`' || byte == b'\'' {
             open_quote = Some(byte);
-        } else if byte == b'(' {
+        } else if byte == b'(' || byte == b'[' {
             open_parens += 1;
-        } else if byte == b')' {
+        } else if byte == b')' || byte == b']' {
             open_parens -= 1;
         } else if byte == separator && open_parens == 0 {
             return Some(i);
@@ -1105,6 +1153,88 @@ fn parse_enum_values_map(input: &str) -> Result<HashMap<i16, String>, TypesError
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn aggregate_function_roundtrip() {
+        for input in [
+            "AggregateFunction(sum, UInt64)",
+            "AggregateFunction(count)",
+            "AggregateFunction(1, uniq, UInt64)",
+            "AggregateFunction(quantiles(0.5, 0.9), Float64)",
+            "AggregateFunction(2, quantilesGK(10, 0.5), Nullable(Float64))",
+            "AggregateFunction(sumMapFiltered([1, 2, 3]), Array(UInt8), Array(UInt64))",
+            "AggregateFunction(sequenceMatch('(?1),(?2)'), DateTime, UInt8, UInt8)",
+            "AggregateFunction(argMax, String, DateTime('Europe/Berlin'))",
+            "AggregateFunction(groupArray, Tuple(Int32, Map(String, Array(UInt8))))",
+            "AggregateFunction(sum, Enum8('a,b' = 1, ')' = 2))",
+            "AggregateFunction(max, AggregateFunction(sum, UInt64))",
+            "Array(AggregateFunction(uniq, String))",
+            "Nullable(Tuple(AggregateFunction(sum, UInt64), UInt8))",
+        ] {
+            let parsed = DataTypeNode::new(input).unwrap_or_else(|e| panic!("{input}: {e}"));
+            assert_eq!(parsed.to_string(), input);
+        }
+    }
+
+    #[test]
+    fn aggregate_function_parts() {
+        assert_eq!(
+            DataTypeNode::new("AggregateFunction(sum, UInt64)").unwrap(),
+            DataTypeNode::AggregateFunction("sum".into(), vec![DataTypeNode::UInt64])
+        );
+        assert_eq!(
+            DataTypeNode::new("AggregateFunction(count)").unwrap(),
+            DataTypeNode::AggregateFunction("count".into(), vec![])
+        );
+        assert_eq!(
+            DataTypeNode::new("AggregateFunction(1, uniq, UInt64)").unwrap(),
+            DataTypeNode::AggregateFunction("1, uniq".into(), vec![DataTypeNode::UInt64])
+        );
+        assert_eq!(
+            DataTypeNode::new("AggregateFunction(quantiles(0.5, 0.9), Float64)").unwrap(),
+            DataTypeNode::AggregateFunction(
+                "quantiles(0.5, 0.9)".into(),
+                vec![DataTypeNode::Float64]
+            )
+        );
+        assert_eq!(
+            DataTypeNode::new("AggregateFunction(argMax, String, Tuple(UInt8, UInt16))").unwrap(),
+            DataTypeNode::AggregateFunction(
+                "argMax".into(),
+                vec![
+                    DataTypeNode::String,
+                    DataTypeNode::Tuple(vec![DataTypeNode::UInt8, DataTypeNode::UInt16])
+                ]
+            )
+        );
+    }
+
+    #[test]
+    fn aggregate_function_invalid() {
+        for input in [
+            "AggregateFunction(",
+            "AggregateFunction()",
+            "AggregateFunction(sum, UInt64",
+            "AggregateFunction(1)",
+            "AggregateFunction(1, )",
+            "AggregateFunction(sum, NotAType)",
+            "AggregateFunction(sum, )",
+            "AggregateFunction(sum,, UInt64)",
+            "AggregateFunction(quantiles(0.5, UInt64)",
+            "AggregateFunction(quantiles(0.5, 0.9, Float64)",
+            "AggregateFunction(su m, UInt64)",
+            "AggregateFunction((0.5), UInt64)",
+            "AggregateFunction('sum', UInt64)",
+        ] {
+            assert!(
+                matches!(
+                    DataTypeNode::new(input),
+                    Err(TypesError::TypeParsingError(_))
+                ),
+                "{input} must be a parse error"
+            );
+        }
+    }
 
     #[test]
     fn test_aggregate_function_display() {
