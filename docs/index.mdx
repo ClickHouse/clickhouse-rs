@@ -342,7 +342,7 @@ See also the additional examples:
 </Info>
 
 * `(U)Int(8|16|32|64|128)` maps to/from corresponding `(u|i)(8|16|32|64|128)` types or newtypes around them.
-* `(U)Int256` aren't supported directly, but there is [a workaround for it](https://github.com/ClickHouse/clickhouse-rs/issues/48).
+* `(U)Int256` are supported with convenience wrappers over `[u8; 32]`: `clickhouse::types::Int256` and `clickhouse::types::UInt256`. See the [derive example](https://github.com/ClickHouse/clickhouse-rs/blob/main/examples/data_types_derive_simple.rs).
 * `Float(32|64)` maps to/from corresponding `f(32|64)` or newtypes around them.
 * `Decimal(32|64|128)` maps to/from corresponding `i(32|64|128)` or newtypes around them. It's more convenient to use [`fixnum`](https://github.com/loyd/fixnum) or another implementation of signed fixed-point numbers.
 * `Boolean` maps to/from `bool` or newtypes around it.
@@ -437,7 +437,7 @@ struct MyRow {
 }
 ```
 
-* `DateTime64(_)` maps to/from `i32` or a newtype around it and represents a time elapsed since UNIX epoch. Also, [`time::OffsetDateTime`](https://docs.rs/time/latest/time/struct.OffsetDateTime.html) is supported by using `serde::time::datetime64::*`, that requires the `time` feature.
+* `DateTime64(_)` maps to/from `i64` or a newtype around it and represents a time elapsed since UNIX epoch. Also, [`time::OffsetDateTime`](https://docs.rs/time/latest/time/struct.OffsetDateTime.html) is supported by using `serde::time::datetime64::*`, that requires the `time` feature.
 
 ```rust
 #[derive(Row, Serialize, Deserialize)]
@@ -498,7 +498,27 @@ struct MyRow {
 }
 ```
 
-* `Variant`, `Dynamic`, (new) `JSON` data types aren't supported yet.
+* `Variant` data type is supported as a Rust enum. As the inner Variant types are _always_ sorted alphabetically, Rust enum variants should be defined in the _exactly_ same order as it is in the data type; their names are irrelevant, only the order of the types matters. See the [Variant example](https://github.com/ClickHouse/clickhouse-rs/blob/main/examples/data_types_variant.rs).
+
+```rust
+use clickhouse::Row;
+use serde::{Deserialize, Serialize};
+
+#[derive(Serialize, Deserialize)]
+enum MyRowVariant {
+    String(String),
+    UInt32(u32),
+}
+
+#[derive(Row, Serialize, Deserialize)]
+struct MyRow {
+    id: u64,
+    var: MyRowVariant, // Variant(String, UInt32)
+}
+```
+
+* [New `JSON` data type](https://clickhouse.com/docs/en/sql-reference/data-types/newjson) is supported as a `String` field when using ClickHouse 24.10+. Set `input_format_binary_read_json_as_string=1` for `insert()` and `output_format_binary_write_json_as_string=1` for `fetch*()`; both settings are off by default. See the [JSON example](https://github.com/ClickHouse/clickhouse-rs/blob/main/examples/data_types_new_json.rs).
+* `Dynamic` data type is not supported yet.
 
 ## Mocking {#mocking}
 The crate provides utils for mocking CH server and testing DDL, `SELECT`, `INSERT` and `WATCH` queries. The functionality can be enabled with the `test-util` feature. Use it **only** as a dev-dependency.
@@ -545,7 +565,7 @@ struct EventLog {
 
 ## Known limitations {#known-limitations}
 
-* `Variant`, `Dynamic`, (new) `JSON` data types aren't supported yet.
+* `Dynamic` data type is not supported yet.
 
 ## Contact us {#contact-us}
 

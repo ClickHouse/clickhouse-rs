@@ -623,7 +623,7 @@ Usage of all mentioned data types are covered in the following examples:
     }
     ```
     </details>
-* [New `JSON` data type](https://clickhouse.com/docs/en/sql-reference/data-types/newjson) is currently supported as a string when using ClickHouse 24.10+. 
+* [New `JSON` data type](https://clickhouse.com/docs/en/sql-reference/data-types/newjson) is supported as a `String` field when using ClickHouse 24.10+. Set `input_format_binary_read_json_as_string=1` for `insert()` and `output_format_binary_write_json_as_string=1` for `fetch*()`; both settings are off by default. See the [JSON data type example](examples/data_types_new_json.rs).
 * `Dynamic` data type is not supported for now.
 
 ## Mocking
