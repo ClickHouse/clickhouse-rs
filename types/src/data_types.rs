@@ -191,11 +191,16 @@ impl DataTypeNode {
     /// The wire format of a `SimpleAggregateFunction` column is identical to
     /// its inner type. This method strips the wrapper so that (de)serialization
     /// validation can treat it as the inner type.
+    ///
+    /// Nested wrappers are stripped as well, e.g.
+    /// `SimpleAggregateFunction(max, SimpleAggregateFunction(max, Int64)) -> Int64`.
+    /// A `-SimpleState` combinator over a `SimpleAggregateFunction` column produces such types.
     pub fn remove_simple_aggregate_function(&self) -> &DataTypeNode {
-        match self {
-            DataTypeNode::SimpleAggregateFunction(_, inner) => inner,
-            _ => self,
+        let mut data_type = self;
+        while let DataTypeNode::SimpleAggregateFunction(_, inner) = data_type {
+            data_type = inner;
         }
+        data_type
     }
 
     /// Remove wrapper types that are semantically identical from a data consumer's perspective.
@@ -206,11 +211,12 @@ impl DataTypeNode {
     ///
     /// Current types covered:
     /// * `LowCardinality`
-    /// * `SimpleAggregateFunction`
+    /// * `SimpleAggregateFunction`, including nested levels
+    ///   (e.g. `SimpleAggregateFunction(max, SimpleAggregateFunction(max, Int64))`)
     pub fn remove_compatible_wrappers(&self) -> &DataTypeNode {
         match self {
-            DataTypeNode::LowCardinality(inner)
-            | DataTypeNode::SimpleAggregateFunction(_, inner) => inner,
+            DataTypeNode::LowCardinality(inner) => inner,
+            DataTypeNode::SimpleAggregateFunction(..) => self.remove_simple_aggregate_function(),
             _ => self,
         }
     }
@@ -2375,5 +2381,35 @@ mod tests {
             *dt2.remove_simple_aggregate_function(),
             DataTypeNode::UInt64
         );
+    }
+
+    #[test]
+    fn nested_simple_aggregate_function_remove() {
+        let dt = DataTypeNode::new(
+            "SimpleAggregateFunction(max, SimpleAggregateFunction(max, SimpleAggregateFunction(max, Int64)))",
+        )
+        .unwrap();
+        assert_eq!(*dt.remove_simple_aggregate_function(), DataTypeNode::Int64);
+        assert_eq!(*dt.remove_compatible_wrappers(), DataTypeNode::Int64);
+
+        let dt = DataTypeNode::new(
+            "SimpleAggregateFunction(anyLast, SimpleAggregateFunction(anyLast, String))",
+        )
+        .unwrap();
+        assert_eq!(*dt.remove_simple_aggregate_function(), DataTypeNode::String);
+        assert_eq!(*dt.remove_compatible_wrappers(), DataTypeNode::String);
+
+        // Only `SimpleAggregateFunction` levels are removed.
+        let dt = DataTypeNode::new(
+            "SimpleAggregateFunction(max, SimpleAggregateFunction(max, Nullable(Int64)))",
+        )
+        .unwrap();
+        assert_eq!(
+            *dt.remove_simple_aggregate_function(),
+            DataTypeNode::Nullable(Box::new(DataTypeNode::Int64))
+        );
+
+        let dt = DataTypeNode::new("LowCardinality(String)").unwrap();
+        assert_eq!(*dt.remove_compatible_wrappers(), DataTypeNode::String);
     }
 }
