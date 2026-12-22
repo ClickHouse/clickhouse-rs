@@ -614,6 +614,11 @@ impl BufInsertFormatted {
         &mut self.buffer
     }
 
+    #[inline(always)]
+    pub(crate) fn is_not_started(&self) -> bool {
+        self.insert.state.is_not_started()
+    }
+
     pub(crate) fn expect_client_mut(&mut self) -> &mut Client {
         self.insert.state.expect_client_mut()
     }
