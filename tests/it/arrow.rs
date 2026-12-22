@@ -6,13 +6,11 @@ use arrow::array::{
 use arrow::datatypes::{DataType, Field, Schema};
 use arrow_schema::ArrowError;
 use clickhouse::error::Error;
-use clickhouse::{Client, Compression};
+use clickhouse::query::Query;
 use clickhouse_ext_arrow::_priv::CARGO_PKG_VERSION as ARROW_EXT_VER;
 use clickhouse_ext_arrow::{ArrowClientExt, ArrowQueryExt};
 use std::env::consts::OS;
 use std::sync::Arc;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{TcpListener, TcpStream};
 
 use crate::user_agent::{PKG_VER, RUST_VER};
 
@@ -367,45 +365,30 @@ async fn query_non_utf8() {
 }
 
 /// The server default for `output_format_arrow_compression_method` is `lz4_frame`,
-/// and a `readonly = 1` user cannot change that setting. `fetch_arrow()` must not
-/// send the setting itself, and it must decode the server's compressed Arrow stream.
+/// and a `readonly = 1` user cannot change that setting (#594).
 #[tokio::test]
-async fn fetch_arrow_uses_server_default_compression() {
-    assert_fetch_arrow_decodes(include_bytes!("fixtures/arrow_stream_lz4_frame.arrow")).await;
+async fn fetch_arrow_readonly_user() {
+    let database = test_database_name!();
+    let client = crate::_priv::prepare_database(&database).await;
+    let client = crate::create_readonly_user(&client, &database).await;
+
+    assert_fetch_arrow_decodes(client.query(COMPRESSIBLE_QUERY)).await;
 }
 
 #[tokio::test]
 async fn fetch_arrow_decodes_zstd_compression() {
-    assert_fetch_arrow_decodes(include_bytes!("fixtures/arrow_stream_zstd.arrow")).await;
+    let query = get_client()
+        .query(COMPRESSIBLE_QUERY)
+        .with_setting("output_format_arrow_compression_method", "zstd");
+
+    assert_fetch_arrow_decodes(query).await;
 }
 
-async fn assert_fetch_arrow_decodes(stream_bytes: &'static [u8]) {
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
+const COMPRESSIBLE_QUERY: &str =
+    "SELECT number::UInt32 AS id, 'repeat' AS name FROM numbers(10000)";
 
-    let server = tokio::spawn(async move {
-        let (mut stream, _) = listener.accept().await.unwrap();
-        let request = read_request(&mut stream).await;
-
-        let head = format!(
-            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-            stream_bytes.len()
-        );
-        stream.write_all(head.as_bytes()).await.unwrap();
-        stream.write_all(stream_bytes).await.unwrap();
-        stream.shutdown().await.unwrap();
-        request
-    });
-
-    let client = Client::default()
-        .with_url(format!("http://{addr}"))
-        .with_compression(Compression::None);
-    let mut cursor = client
-        .query("SELECT id, name FROM t ORDER BY id")
-        .fetch_arrow()
-        .unwrap();
-    let actual = cursor.collect_merged().await.unwrap();
-    let request = server.await.unwrap();
+async fn assert_fetch_arrow_decodes(query: Query) {
+    let actual = query.fetch_arrow().unwrap().collect_merged().await.unwrap();
 
     let expected = RecordBatch::try_new(
         Schema::new(vec![
@@ -421,37 +404,4 @@ async fn assert_fetch_arrow_decodes(stream_bytes: &'static [u8]) {
     .unwrap();
 
     assert_eq!(actual, expected);
-    assert!(
-        !request.contains("output_format_arrow_compression_method"),
-        "fetch_arrow() must not send output_format_arrow_compression_method: {request}"
-    );
-}
-
-/// Reads one HTTP request and returns its head and body as text.
-async fn read_request(stream: &mut TcpStream) -> String {
-    let mut request = Vec::new();
-    let mut buf = [0; 1024];
-
-    loop {
-        let read = stream.read(&mut buf).await.unwrap();
-        assert_ne!(read, 0, "the client closed the connection");
-        request.extend_from_slice(&buf[..read]);
-
-        let Some(head_len) = request.windows(4).position(|w| w == b"\r\n\r\n") else {
-            continue;
-        };
-        let head = String::from_utf8_lossy(&request[..head_len]).to_ascii_lowercase();
-        let body_len: usize = head
-            .lines()
-            .find_map(|line| {
-                let (name, value) = line.split_once(':')?;
-                name.eq_ignore_ascii_case("content-length")
-                    .then(|| value.trim().parse().unwrap())
-            })
-            .unwrap_or(0);
-
-        if request.len() >= head_len + 4 + body_len {
-            return String::from_utf8_lossy(&request).into_owned();
-        }
-    }
 }
