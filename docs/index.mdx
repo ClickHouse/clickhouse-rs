@@ -498,7 +498,7 @@ struct MyRow {
 }
 ```
 
-* `Variant` data type is supported as a Rust enum. As the inner Variant types are _always_ sorted alphabetically, Rust enum variants should be defined in the _exactly_ same order as it is in the data type; their names are irrelevant, only the order of the types matters. See the [Variant example](https://github.com/ClickHouse/clickhouse-rs/blob/main/examples/data_types_variant.rs).
+* `Variant` data type is supported as a Rust enum. As the inner Variant types are _always_ sorted alphabetically, Rust enum variants should be defined in the _exact_ same order as it is in the data type; their names are irrelevant, only the order of the types matters. See the [Variant example](https://github.com/ClickHouse/clickhouse-rs/blob/main/examples/data_types_variant.rs).
 
 ```rust
 use clickhouse::Row;
