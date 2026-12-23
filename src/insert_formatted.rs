@@ -54,6 +54,8 @@ pub struct InsertFormatted {
     /// the request ended, or the request ended before the request body read a chunk.
     /// Then [`InsertFormatted::end()`] fails, also if the server replied with a success.
     incomplete: bool,
+    /// `true` after the first poll of `end()`.
+    end_started: bool,
 }
 
 struct Timeout {
@@ -200,6 +202,7 @@ impl InsertFormatted {
             end_timeout: None,
             sleep: None,
             incomplete: false,
+            end_started: false,
         }
     }
 
@@ -380,8 +383,9 @@ impl InsertFormatted {
 
         // Without data, there is nothing to send and nothing that can get lost:
         // `end()` returns the result of the insert. hyper also does not send an empty chunk.
+        // After the request ended, return its error, if there is one.
         if original_size == 0 {
-            return Ok(());
+            return std::future::poll_fn(|cx| self.poll_empty_send(cx)).await;
         }
 
         std::future::poll_fn(move |cx| {
@@ -402,6 +406,23 @@ impl InsertFormatted {
             }
         })
         .await
+    }
+
+    /// Sends nothing. After the request ended, returns the error of the response.
+    /// A success of the response stays the result of [`Self::end()`].
+    fn poll_empty_send(&mut self, cx: &mut Context<'_>) -> Poll<Result<()>> {
+        if self.incomplete {
+            return self.poll_closed(cx).map(Err);
+        }
+
+        if !self.is_closed() {
+            return Poll::Ready(Ok(()));
+        }
+
+        let res = ready!(self.poll_wait_handle(cx));
+        // `poll_wait_handle()` took the response, so `end()` cannot return its error again.
+        self.incomplete |= res.is_err();
+        Poll::Ready(res)
     }
 
     #[inline]
@@ -489,12 +510,20 @@ impl InsertFormatted {
     /// Succeeds if the server returns 200, that means the `INSERT` was handled
     /// successfully, including all materialized views and quorum writes.
     ///
+    /// The server can return 200 before it reads all of the data, for example to
+    /// `INSERT ... SELECT ... FROM input() LIMIT 1`. Then this returns `Network("channel closed")`
+    /// if a chunk did not leave the client's channel, or if a write or send failed because
+    /// the request ended. The client cannot know if the server got all bytes of a chunk
+    /// that left the channel.
+    ///
     /// NOTE: If this isn't called, the whole `INSERT` is aborted.
     pub async fn end(mut self) -> Result<()> {
         std::future::poll_fn(|cx| self.poll_end(cx)).await
     }
 
     pub(crate) fn poll_end(&mut self, cx: &mut Context<'_>) -> Poll<Result<()>> {
+        self.start_end();
+
         // If data could not be sent, the server did not get all of the data.
         // Return an error, also if the response is a success.
         if self.incomplete {
@@ -503,6 +532,16 @@ impl InsertFormatted {
 
         self.state.terminated(&self.span);
         self.poll_wait_handle(cx)
+    }
+
+    /// Starts `end_timeout` at the first poll of `end()`.
+    fn start_end(&mut self) {
+        if !self.end_started {
+            self.end_started = true;
+            // A write or send that waited for the response can have started the timer,
+            // and then the caller dropped it.
+            Timeout::reset_opt(self.end_timeout.as_mut());
+        }
     }
 
     fn poll_wait_handle(&mut self, cx: &mut Context<'_>) -> Poll<Result<()>> {
@@ -777,7 +816,11 @@ impl BufInsertFormatted {
         }
 
         ready!(self.insert.poll_ready(cx))?;
+        self.poll_send_buffer(cx)
+    }
 
+    /// Sends the buffer as one chunk. Call only after `poll_ready()` returned `Ready(Ok(()))`.
+    fn poll_send_buffer(&mut self, cx: &mut Context<'_>) -> Poll<Result<()>> {
         let data = self.buffer.split().freeze();
 
         let original_size: u64 = data.len().try_into().unwrap_or(u64::MAX);
@@ -814,6 +857,9 @@ impl BufInsertFormatted {
 
     #[inline(always)]
     fn poll_end(&mut self, cx: &mut Context<'_>) -> Poll<Result<()>> {
+        // Before the flush, because the flush can wait for the response.
+        self.insert.start_end();
+
         if !self.buffer.is_empty() {
             ready!(self.poll_flush_inner(cx))?;
             debug_assert!(self.buffer.is_empty());
@@ -1214,6 +1260,22 @@ mod tests {
         insert.end().await.unwrap();
     }
 
+    // After the server rejected the insert, an empty send returns the server error,
+    // as on `main`. Then `end()` fails too.
+    #[tokio::test]
+    async fn empty_send_returns_server_error() {
+        let (mut insert, mut body, respond) = started_insert();
+
+        insert.send(Bytes::from_static(b"1\n")).await.unwrap();
+        read_chunk(&mut body).await;
+        drop(body);
+        respond.send(server_error()).unwrap();
+
+        assert_server_error(insert.send(Bytes::new()).await);
+        assert_channel_closed(insert.send(Bytes::new()).await);
+        assert_channel_closed(insert.end().await);
+    }
+
     // The request ends before the request body reads the empty chunk.
     #[tokio::test]
     async fn empty_send_before_commit_succeeds() {
@@ -1293,5 +1355,83 @@ mod tests {
 
         respond.send(Ok(())).unwrap();
         assert_channel_closed(insert.end().await);
+    }
+
+    // The channel closes after `poll_ready()` and before the send, e.g. while the flush
+    // compresses the buffer. The data has left the buffer, so `end()` fails, also if the caller
+    // dropped the flush and the server replied with a success.
+    #[tokio::test]
+    async fn buffered_end_fails_if_channel_closes_before_send() {
+        let (insert, mut body, respond) = started_insert();
+        let mut insert = insert.buffered_with_capacity(1024);
+
+        insert.write_buffered(b"1\n");
+        insert.flush().await.unwrap();
+        read_chunk(&mut body).await;
+
+        insert.write_buffered(b"2\n");
+        std::future::poll_fn(|cx| insert.insert.poll_ready(cx))
+            .await
+            .unwrap();
+        drop(body);
+        // The send fails, and the flush waits for the response.
+        let poll = std::future::poll_fn(|cx| Poll::Ready(insert.poll_send_buffer(cx))).await;
+        assert!(poll.is_pending(), "{poll:?}");
+        assert_eq!(insert.buf_len(), 0);
+
+        respond.send(Ok(())).unwrap();
+        assert_channel_closed(insert.end().await);
+    }
+
+    /// Returns a buffered insert with an `end_timeout` of 10 s, after a write that waited for
+    /// the response and that the caller dropped. The write started the timer 20 s before.
+    async fn insert_after_cancelled_write() -> (BufInsertFormatted, oneshot::Sender<Result<()>>) {
+        let (insert, mut body, respond) = started_insert();
+        let mut insert = insert
+            .with_timeouts(None, Some(Duration::from_secs(10)))
+            .buffered_with_capacity(1024);
+
+        insert.write_buffered(b"1\n");
+        insert.flush().await.unwrap();
+        read_chunk(&mut body).await;
+        drop(body);
+
+        {
+            let mut write = std::pin::pin!(insert.write(b"2\n"));
+            // The write waits for the response.
+            let poll = std::future::poll_fn(|cx| Poll::Ready(write.as_mut().poll(cx))).await;
+            assert!(poll.is_pending(), "{poll:?}");
+        }
+        tokio::time::advance(Duration::from_secs(20)).await;
+
+        (insert, respond)
+    }
+
+    // `end()` starts the timer of `end_timeout` again, so it waits for the response.
+    #[tokio::test(start_paused = true)]
+    async fn end_timeout_starts_with_end_after_cancelled_write() {
+        let (mut insert, respond) = insert_after_cancelled_write().await;
+
+        let mut end = std::pin::pin!(insert.end());
+        let poll = std::future::poll_fn(|cx| Poll::Ready(end.as_mut().poll(cx))).await;
+        assert!(poll.is_pending(), "{poll:?}");
+
+        respond.send(Ok(())).unwrap();
+        end.await.unwrap();
+    }
+
+    // The same before the flush in `end()`, because the flush also waits for the response.
+    #[tokio::test(start_paused = true)]
+    async fn end_timeout_starts_before_flush_after_cancelled_write() {
+        let (mut insert, respond) = insert_after_cancelled_write().await;
+        insert.write_buffered(b"3\n");
+
+        let mut end = std::pin::pin!(insert.end());
+        let poll = std::future::poll_fn(|cx| Poll::Ready(end.as_mut().poll(cx))).await;
+        assert!(poll.is_pending(), "{poll:?}");
+
+        respond.send(Ok(())).unwrap();
+        // The data of the flush could not be sent.
+        assert_channel_closed(end.await);
     }
 }

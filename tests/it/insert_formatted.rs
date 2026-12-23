@@ -408,13 +408,15 @@ const EARLY_ERROR_DATA_SIZE: usize = 512 * 1024;
 /// After an error, ClickHouse reads the rest of the body only to keep the connection open.
 /// With `Connection: close`, it sends the exception at once and closes the connection.
 async fn start_early_error_insert(client: &Client) -> BufInsertFormatted {
+    // To parse the query, ClickHouse reads up to `max_query_size` bytes (256 KiB by default)
+    // of the query and the body. Only then does it find that the table does not exist.
+    // The setting makes sure that the data is larger, also if the server has another default.
     let mut insert = client
         .clone()
         .with_header("Connection", "close")
-        .insert_formatted_with("INSERT INTO missing_table FORMAT CSV");
+        .insert_formatted_with("INSERT INTO missing_table FORMAT CSV")
+        .with_setting("max_query_size", (EARLY_ERROR_DATA_SIZE / 2).to_string());
 
-    // To parse the query, ClickHouse reads up to `max_query_size` bytes (256 KiB by default)
-    // of the query and the body. Only then does it find that the table does not exist.
     insert
         .send(Bytes::from(vec![b'1'; EARLY_ERROR_DATA_SIZE]))
         .await
