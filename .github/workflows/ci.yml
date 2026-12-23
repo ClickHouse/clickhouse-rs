@@ -145,7 +145,7 @@ jobs:
         id: gen-jwt
         run: |
           # Neither the private key or the JWT should appear in the logs
-          JWT = $(${{ secrets.CLICKHOUSE_CLOUD_JWT_PRIVATE_KEY }} | cargo run -p test-jwt -- sign-jwt -)
+          JWT = $(echo "${{ secrets.CLICKHOUSE_CLOUD_JWT_PRIVATE_KEY }}" | cargo run -p test-jwt -- sign-jwt -)
           echo "::add-mask::$JWT"
           echo "jwt=$JWT" >> "$GITHUB_OUTPUT"
 
