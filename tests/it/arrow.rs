@@ -1,9 +1,12 @@
 use crate::get_client;
 use arrow::array::types::Int32Type;
-use arrow::array::{PrimitiveArray, RecordBatch, StringArray, create_array, record_batch};
+use arrow::array::{
+    PrimitiveArray, RecordBatch, StringArray, UInt32Array, create_array, record_batch,
+};
 use arrow::datatypes::{DataType, Field, Schema};
 use arrow_schema::ArrowError;
 use clickhouse::error::Error;
+use clickhouse::query::Query;
 use clickhouse_ext_arrow::_priv::CARGO_PKG_VERSION as ARROW_EXT_VER;
 use clickhouse_ext_arrow::{ArrowClientExt, ArrowQueryExt};
 use std::env::consts::OS;
@@ -359,4 +362,46 @@ async fn query_non_utf8() {
         matches!(*e, ArrowError::InvalidArgumentError(_)),
         "unexpected ArrowError kind: {e:?}"
     );
+}
+
+/// The server default for `output_format_arrow_compression_method` is `lz4_frame`,
+/// and a `readonly = 1` user cannot change that setting (#594).
+#[tokio::test]
+async fn fetch_arrow_readonly_user() {
+    let database = test_database_name!();
+    let client = crate::_priv::prepare_database(&database).await;
+    let client = crate::create_readonly_user(&client, &database).await;
+
+    assert_fetch_arrow_decodes(client.query(COMPRESSIBLE_QUERY)).await;
+}
+
+#[tokio::test]
+async fn fetch_arrow_decodes_zstd_compression() {
+    let query = get_client()
+        .query(COMPRESSIBLE_QUERY)
+        .with_setting("output_format_arrow_compression_method", "zstd");
+
+    assert_fetch_arrow_decodes(query).await;
+}
+
+const COMPRESSIBLE_QUERY: &str =
+    "SELECT number::UInt32 AS id, 'repeat' AS name FROM numbers(10000)";
+
+async fn assert_fetch_arrow_decodes(query: Query) {
+    let actual = query.fetch_arrow().unwrap().collect_merged().await.unwrap();
+
+    let expected = RecordBatch::try_new(
+        Schema::new(vec![
+            Field::new("id", DataType::UInt32, false),
+            Field::new("name", DataType::Utf8, false),
+        ])
+        .into(),
+        vec![
+            Arc::new((0..10_000u32).collect::<UInt32Array>()),
+            Arc::new(StringArray::from(vec!["repeat".to_string(); 10_000])),
+        ],
+    )
+    .unwrap();
+
+    assert_eq!(actual, expected);
 }
