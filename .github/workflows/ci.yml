@@ -141,12 +141,20 @@ jobs:
 
       - uses: taiki-e/install-action@cargo-llvm-cov
 
+      - name: Generate Cloud JWT
+        id: gen-jwt
+        run: |
+          # Neither the private key or the JWT should appear in the logs
+          JWT = (${{ secrets.CLICKHOUSE_CLOUD_JWT_PRIVATE_KEY }} | cargo run -p test-jwt -- sign-jwt -)
+          "::add-mask::$JWT"
+          echo "jwt=$JWT" >> "$GITHUB_OUTPUT"
+
       - name: Run Cloud tests
         env:
           CLICKHOUSE_TEST_ENVIRONMENT: cloud
           CLICKHOUSE_CLOUD_HOST: ${{ secrets.CLICKHOUSE_CLOUD_HOST }}
           CLICKHOUSE_CLOUD_PASSWORD: ${{ secrets.CLICKHOUSE_CLOUD_PASSWORD }}
-          CLICKHOUSE_CLOUD_JWT_ACCESS_TOKEN: ${{ secrets.INTEGRATIONS_TEAM_TESTS_CLOUD_JWT_DESERT_VM_43 }}
+          CLICKHOUSE_CLOUD_JWT_ACCESS_TOKEN: ${{ steps.gen-jwt.outputs.jwt }}
         run: |
           cargo llvm-cov test cloud_ --no-report --features rustls-tls -- --nocapture
           cargo llvm-cov test https_errors --no-report -- --nocapture
