@@ -27,25 +27,42 @@ jobs:
     needs: upstream-sql-tests
     # The token of a pull request from a fork cannot write. Remove the label
     # by hand there.
-    #
-    # When a maintainer removes the label and adds it again during a run, the
-    # new run cancels the tests of this run (the concurrency group of
-    # upstream-sql-tests.yml). The label then belongs to the new run, so this
-    # job does not run when the tests were cancelled.
     if: >-
-      always() && needs.upstream-sql-tests.result != 'cancelled' &&
-      github.event.label.name == 'tests:run-core-sql' &&
+      always() && github.event.label.name == 'tests:run-core-sql' &&
       github.event.pull_request.head.repo.full_name == github.repository
     runs-on: ubuntu-latest
     timeout-minutes: 5
     # A separate job, so that the pull request code in upstream-sql-tests
-    # never gets a token that can write.
+    # never gets a token that can write. The job reads the creation time of
+    # this run with actions: read.
     permissions:
+      actions: read
       pull-requests: write
     steps:
+      # When a maintainer removes the label and adds it again during a run, a
+      # new run starts. It cancels the tests of the old run (the concurrency
+      # group of upstream-sql-tests.yml), and the label belongs to it. So a
+      # run does not remove the label when a newer run for the label exists.
+      - name: Look for a newer run for the label
+        id: newer
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          NUMBER: ${{ github.event.pull_request.number }}
+          RUN_ID: ${{ github.run_id }}
+        run: |
+          created=$(gh api "repos/$REPO/actions/runs/$RUN_ID" --jq .created_at)
+          events=$(gh api --paginate "repos/$REPO/issues/$NUMBER/events")
+          count=$(jq -s --arg created "$created" '[.[][] | select(.event == "labeled" and .label.name == "tests:run-core-sql" and .created_at > $created)] | length' <<< "$events")
+          echo "count=$count" >> "$GITHUB_OUTPUT"
+          if [[ "$count" != 0 ]]; then
+            echo "The label was added again after this run started. The newer run removes it."
+          fi
+
       # A label that is already gone, for example removed by hand, is not an
       # error. Any other error fails the job, so a label that stays is seen.
       - name: Remove the label
+        if: steps.newer.outputs.count == '0'
         env:
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}

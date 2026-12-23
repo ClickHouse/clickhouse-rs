@@ -474,10 +474,9 @@ the `tests:run-core-sql` label. The workflow
 then tests the pull request as it is when the label is added, and removes
 the label when it ends. To test a later push, add the label again. The token
 of a pull request from a fork cannot remove the label, so remove it by hand
-before you add it again. A run whose tests are cancelled does not remove the
-label. For example, when you remove the label and add it again during a run,
-the new run cancels the tests of the old run. The new run then removes the
-label when it ends. After you cancel a run by hand, remove the label by hand.
+before you add it again. When you remove the label and add it again during a
+run, the new run cancels the tests of the old run. Only the new run removes
+the label.
 
 - The `lint` job runs `cargo fmt -- --check`, `cargo clippy --all-targets --
   -D warnings` and the unit tests of the program. The `ci.yml` workflow does
