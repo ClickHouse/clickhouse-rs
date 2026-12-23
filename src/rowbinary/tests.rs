@@ -697,3 +697,121 @@ mod time_vec_option {
         assert_eq!(actual, sample());
     }
 }
+
+mod fixed_width_validation {
+    use crate::Row;
+    use crate::error::Error;
+    use crate::row::RowKind;
+    use crate::row_metadata::RowMetadata;
+    use crate::rowbinary::{deserialize_row, serialize_with_validation};
+    use crate::types::{BFloat16, Int256, UInt256};
+    use clickhouse_types::data_types::{Column, DataTypeNode};
+    use serde::{Deserialize, Serialize};
+
+    #[derive(Serialize, Deserialize)]
+    struct OneField<T> {
+        v: T,
+    }
+
+    impl<T> Row for OneField<T> {
+        const NAME: &'static str = "OneField";
+        const COLUMN_NAMES: &'static [&'static str] = &["v"];
+        const COLUMN_COUNT: usize = 1;
+        const KIND: RowKind = RowKind::Struct;
+        type Value<'a> = OneField<T>;
+    }
+
+    #[derive(Serialize)]
+    struct BytesField {
+        #[serde(with = "serde_bytes")]
+        v: Vec<u8>,
+    }
+
+    impl Row for BytesField {
+        const NAME: &'static str = "BytesField";
+        const COLUMN_NAMES: &'static [&'static str] = &["v"];
+        const COLUMN_COUNT: usize = 1;
+        const KIND: RowKind = RowKind::Struct;
+        type Value<'a> = BytesField;
+    }
+
+    fn metadata<R: Row>(data_type: DataTypeNode) -> RowMetadata {
+        RowMetadata::new_for_cursor::<R>(vec![Column::new("v".to_string(), data_type)]).unwrap()
+    }
+
+    fn serialize<R: Row + Serialize>(
+        row: &R,
+        data_type: DataTypeNode,
+    ) -> crate::error::Result<Vec<u8>> {
+        let mut buf = Vec::new();
+        serialize_with_validation(&mut buf, row, &metadata::<R>(data_type))?;
+        Ok(buf)
+    }
+
+    #[test]
+    fn int256_and_uint256_match_only_their_own_column_type() {
+        let i = OneField {
+            v: Int256::from_le_bytes([1; 32]),
+        };
+        let u = OneField {
+            v: UInt256::from_le_bytes([1; 32]),
+        };
+        assert_eq!(serialize(&i, DataTypeNode::Int256).unwrap().len(), 32);
+        assert_eq!(serialize(&u, DataTypeNode::UInt256).unwrap().len(), 32);
+        assert!(matches!(
+            serialize(&i, DataTypeNode::UInt256),
+            Err(Error::SchemaMismatch(_))
+        ));
+        assert!(matches!(
+            serialize(&u, DataTypeNode::Int256),
+            Err(Error::SchemaMismatch(_))
+        ));
+    }
+
+    #[test]
+    fn bytes_are_rejected_for_fixed_width_columns() {
+        for (len, data_type) in [
+            (32, DataTypeNode::Int256),
+            (32, DataTypeNode::UInt256),
+            (2, DataTypeNode::BFloat16),
+        ] {
+            let row = BytesField { v: vec![0; len] };
+            assert!(matches!(
+                serialize(&row, data_type),
+                Err(Error::SchemaMismatch(_))
+            ));
+        }
+    }
+
+    #[test]
+    fn fixed_width_types_are_rejected_for_string_columns() {
+        let i = OneField { v: Int256::ZERO };
+        let u = OneField { v: UInt256::ZERO };
+        let b = OneField { v: BFloat16::ZERO };
+        assert!(matches!(
+            serialize(&i, DataTypeNode::String),
+            Err(Error::SchemaMismatch(_))
+        ));
+        assert!(matches!(
+            serialize(&u, DataTypeNode::String),
+            Err(Error::SchemaMismatch(_))
+        ));
+        assert!(matches!(
+            serialize(&b, DataTypeNode::String),
+            Err(Error::SchemaMismatch(_))
+        ));
+    }
+
+    #[test]
+    fn uint256_cannot_be_read_from_an_int256_column() {
+        let input = [0xff; 32];
+        let md = metadata::<OneField<UInt256>>(DataTypeNode::Int256);
+        let res: crate::error::Result<OneField<UInt256>> =
+            deserialize_row(&mut input.as_slice(), Some(&md));
+        assert!(matches!(res, Err(Error::SchemaMismatch(_))));
+        let md = metadata::<OneField<Int256>>(DataTypeNode::Int256);
+        let res: crate::error::Result<OneField<Int256>> =
+            deserialize_row(&mut input.as_slice(), Some(&md));
+        assert!(res.is_ok());
+    }
+}

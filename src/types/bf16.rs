@@ -26,7 +26,6 @@ pub struct BFloat16 {
     bits: u16,
 }
 
-pub(crate) const MODULE_PATH: &str = module_path!();
 pub(crate) const BYTE_LEN: usize = 2;
 
 impl BFloat16 {
@@ -215,13 +214,6 @@ mod tests {
         assert!(BFloat16::NEG_INFINITY.is_infinite());
         assert!(BFloat16::MAX.to_f32() > 0.0);
         assert!(BFloat16::MIN.to_f32() < 0.0);
-
-        assert!(
-            BFloat16::SERDE_NAME.starts_with(super::MODULE_PATH),
-            "expected `BFloat16::SERDE_NAME` ({:?}) to start with `super::MODULE_PATH` ({:?})",
-            BFloat16::SERDE_NAME,
-            super::MODULE_PATH,
-        );
     }
 
     #[test]

@@ -318,17 +318,16 @@ where
         name: &str,
         visitor: V,
     ) -> Result<V::Value> {
-        const FIXED_BYTES: &[(&str, usize)] = &[
-            (int256::MODULE_PATH, int256::BYTE_LEN),
-            (bf16::MODULE_PATH, bf16::BYTE_LEN),
-        ];
+        let fixed = match name {
+            int256::Int256::SERDE_NAME => Some((SerdeType::I256, int256::BYTE_LEN)),
+            int256::UInt256::SERDE_NAME => Some((SerdeType::U256, int256::BYTE_LEN)),
+            bf16::BFloat16::SERDE_NAME => Some((SerdeType::BF16, bf16::BYTE_LEN)),
+            _ => None,
+        };
 
-        match FIXED_BYTES
-            .iter()
-            .find(|(prefix, _)| name.starts_with(prefix))
-        {
-            Some(&(_, len)) => {
-                self.validator.validate(SerdeType::Bytes(len))?;
+        match fixed {
+            Some((serde_type, len)) => {
+                self.validator.validate(serde_type)?;
                 let slice = self.read_slice(len)?;
                 BytesDeserializer::new(slice).deserialize_bytes(visitor)
             }
