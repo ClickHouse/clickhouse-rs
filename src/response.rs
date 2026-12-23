@@ -165,6 +165,21 @@ async fn collect_bad_response(
         }
     };
 
+    // The server can send result rows before it discovers an exception. Such a body is not
+    // valid UTF-8 for binary formats, and starts with rows for text formats. Extract the
+    // exception from the end before falling back to the whole body.
+    let tag = headers
+        .get("X-ClickHouse-Exception-Tag")
+        .map(|value| value.as_bytes());
+    // An error response uses the old exception text format even when the tag header is
+    // present: the server appends the tagged format only after it has sent the headers
+    // (HTTP 200). Try the tagged format as a fallback anyway.
+    if let Some(error) = extract_exception(&bytes, None)
+        .or_else(|| tag.and_then(|tag| extract_exception(&bytes, Some(tag))))
+    {
+        return error;
+    }
+
     let reason = String::from_utf8(bytes.into())
         .map(|reason| reason.trim().into())
         // If we have a unreadable response, return standardised reason for the status code.
@@ -592,4 +607,101 @@ fn it_ignores_old_exception_text_when_tagged() {
 
     assert!(extract_exception(chunk, Some(b"rnywyenlaeqynhmu")).is_none());
     assert!(extract_exception(chunk, None).is_some());
+}
+
+#[cfg(feature = "lz4")]
+#[tokio::test]
+async fn it_extracts_the_exception_from_a_compressed_error_body_with_rows() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    // A query that fails while streaming can return HTTP 500 with the rows that were already
+    // produced, followed by the exception text. For a binary format such a body is not UTF-8.
+    let error = "Code: 395. DB::Exception: failure at row 2: boom. (FUNCTION_THROW_IF_VALUE_IS_NON_ZERO) (version 26.10.4.207 (official build))";
+    let mut raw = Vec::new();
+    raw.extend_from_slice(&[1, 6]);
+    raw.extend_from_slice(b"number");
+    raw.push(6);
+    raw.extend_from_slice(b"UInt64");
+    raw.extend_from_slice(&0x8000_0000_0000_0001_u64.to_le_bytes());
+    raw.extend_from_slice(error.as_bytes());
+    raw.push(b'\n');
+
+    // One LZ4 frame (HTTP content-encoding) with one uncompressed block.
+    let flags = 0x40_u8;
+    let block_size = 0x40_u8;
+    let descriptor = [flags, block_size];
+    let mut compressed = vec![0x04, 0x22, 0x4d, 0x18, flags, block_size];
+    compressed.push((twox_hash::XxHash32::oneshot(0, &descriptor) >> 8) as u8);
+    let block_len = u32::try_from(raw.len()).unwrap() | 0x8000_0000;
+    compressed.extend_from_slice(&block_len.to_le_bytes());
+    compressed.extend_from_slice(&raw);
+    compressed.extend_from_slice(&0_u32.to_le_bytes());
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let mut request = [0_u8; 4096];
+        let _ = socket.read(&mut request).await;
+        // Like the server, an error response also carries the exception tag header even though
+        // the exception in the body uses the old text format.
+        let head = format!(
+            "HTTP/1.1 500 Internal Server Error\r\nContent-Encoding: lz4\r\nX-ClickHouse-Exception-Code: 395\r\nX-ClickHouse-Exception-Tag: rnywyenlaeqynhmu\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            compressed.len()
+        );
+        socket.write_all(head.as_bytes()).await.unwrap();
+        socket.write_all(&compressed).await.unwrap();
+        socket.shutdown().await.unwrap();
+    });
+
+    let client = crate::Client::default().with_url(format!("http://{addr}"));
+    let err = client
+        .query("SELECT number FROM numbers(3)")
+        .fetch::<u64>()
+        .unwrap()
+        .next()
+        .await
+        .expect_err("the server returned an error");
+    server.await.unwrap();
+
+    assert_eq!(err.to_string(), format!("bad response: {error}"));
+}
+
+#[tokio::test]
+async fn it_extracts_the_exception_from_a_text_error_body_with_rows() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    // With a text format the error body is valid UTF-8, so the rows must not become the message.
+    let error = "Code: 395. DB::Exception: boom: while executing. (FUNCTION_THROW_IF_VALUE_IS_NON_ZERO) (version 26.10.4.207 (official build))";
+    let mut body = b"0,0\n1,0\n".to_vec();
+    body.extend_from_slice(error.as_bytes());
+    body.push(b'\n');
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let mut request = [0_u8; 4096];
+        let _ = socket.read(&mut request).await;
+        let head = format!(
+            "HTTP/1.1 500 Internal Server Error\r\nX-ClickHouse-Exception-Code: 395\r\nX-ClickHouse-Exception-Tag: rnywyenlaeqynhmu\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            body.len()
+        );
+        socket.write_all(head.as_bytes()).await.unwrap();
+        socket.write_all(&body).await.unwrap();
+        socket.shutdown().await.unwrap();
+    });
+
+    let client = crate::Client::default().with_url(format!("http://{addr}"));
+    let mut cursor = client
+        .query("SELECT number, throwIf(number = 1, 'boom') FROM numbers(2)")
+        .fetch_bytes("CSV")
+        .unwrap();
+    let err = cursor
+        .next()
+        .await
+        .expect_err("the server returned an error");
+    server.await.unwrap();
+
+    assert_eq!(err.to_string(), format!("bad response: {error}"));
 }
