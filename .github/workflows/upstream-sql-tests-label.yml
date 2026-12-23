@@ -42,7 +42,8 @@ jobs:
       # When a maintainer removes the label and adds it again during a run, a
       # new run starts. It cancels the tests of the old run (the concurrency
       # group of upstream-sql-tests.yml), and the label belongs to it. So a
-      # run does not remove the label when a newer run for the label exists.
+      # run does not remove the label when the label was added again after
+      # this run was created.
       - name: Look for a newer run for the label
         id: newer
         env:
@@ -56,7 +57,7 @@ jobs:
           count=$(jq -s --arg created "$created" '[.[][] | select(.event == "labeled" and .label.name == "tests:run-core-sql" and .created_at > $created)] | length' <<< "$events")
           echo "count=$count" >> "$GITHUB_OUTPUT"
           if [[ "$count" != 0 ]]; then
-            echo "The label was added again after this run started. The newer run removes it."
+            echo "::notice::The label was added again after this run was created, so this run keeps it."
           fi
 
       # A label that is already gone, for example removed by hand, is not an

@@ -476,7 +476,9 @@ the label when it ends. To test a later push, add the label again. The token
 of a pull request from a fork cannot remove the label, so remove it by hand
 before you add it again. When you remove the label and add it again during a
 run, the new run cancels the tests of the old run. Only the new run removes
-the label.
+the label. GitHub starts no run while the pull request has a merge conflict.
+A label that you add then stays on, so remove it by hand, and add it again
+after you resolve the conflict.
 
 - The `lint` job runs `cargo fmt -- --check`, `cargo clippy --all-targets --
   -D warnings` and the unit tests of the program. The `ci.yml` workflow does
