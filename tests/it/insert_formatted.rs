@@ -123,6 +123,76 @@ async fn insert_compressed_zstd() {
 }
 
 #[tokio::test]
+#[cfg(feature = "lz4")]
+async fn insert_compressed_empty_chunk_lz4() {
+    let client = prepare_database!().with_compression(Compression::Lz4);
+    check_compressed_empty_chunk(client).await;
+}
+
+#[tokio::test]
+#[cfg(feature = "zstd")]
+async fn insert_compressed_empty_chunk_zstd() {
+    let client = prepare_database!().with_compression(Compression::zstd());
+    check_compressed_empty_chunk(client).await;
+}
+
+#[cfg(any(feature = "lz4", feature = "zstd"))]
+async fn check_compressed_empty_chunk(client: Client) {
+    let table_name = "insert_compressed_empty_chunk";
+    create_simple_table(&client, table_name).await;
+
+    let mut insert =
+        client.insert_formatted_with(format!("INSERT INTO {table_name} FORMAT TabSeparated"));
+
+    insert.send(Bytes::new()).await.unwrap();
+    insert.send(Bytes::from_static(b"1\tfoo\n")).await.unwrap();
+    insert.send(Bytes::new()).await.unwrap();
+
+    insert.end().await.unwrap();
+
+    let rows = fetch_rows::<SimpleRow>(&client, table_name).await;
+    assert_eq!(rows, [SimpleRow::new(1, "foo")]);
+}
+
+#[tokio::test]
+#[cfg(feature = "lz4")]
+async fn insert_compressed_large_chunk_lz4() {
+    let client = prepare_database!().with_compression(Compression::Lz4);
+    check_compressed_large_chunk(client).await;
+}
+
+#[tokio::test]
+#[cfg(feature = "zstd")]
+async fn insert_compressed_large_chunk_zstd() {
+    let client = prepare_database!().with_compression(Compression::zstd());
+    check_compressed_large_chunk(client).await;
+}
+
+/// Sends a chunk that is compressed into several frames, with a value that crosses a frame boundary.
+#[cfg(any(feature = "lz4", feature = "zstd"))]
+async fn check_compressed_large_chunk(client: Client) {
+    let table_name = "insert_compressed_large_chunk";
+    create_simple_table(&client, table_name).await;
+
+    let data: String = (0..3 * 1024 * 1024)
+        .map(|i| char::from(b'a' + (i % 26) as u8))
+        .collect();
+
+    let mut insert =
+        client.insert_formatted_with(format!("INSERT INTO {table_name} FORMAT TabSeparated"));
+
+    insert
+        .send(Bytes::from(format!("1\t{data}\n")))
+        .await
+        .unwrap();
+
+    insert.end().await.unwrap();
+
+    let rows = fetch_rows::<SimpleRow>(&client, table_name).await;
+    assert!(rows == [SimpleRow::new(1, &data)]);
+}
+
+#[tokio::test]
 async fn insert_send_timeout() {
     // Simulate a timeout by attempting to send a request to a server
     // that's listening but not answering.
