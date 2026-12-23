@@ -1,3 +1,4 @@
+use std::cell::RefCell;
 use std::pin::Pin;
 use std::task::{Context, Poll, ready};
 
@@ -13,6 +14,12 @@ const OUTPUT_BUFFER_SIZE: usize = 64 * 1024;
 // ClickHouse native compression framing.
 const ZSTD_MAGIC: u8 = 0x90;
 
+// 每线程复用一个 CCtx,避免每个压缩块都 ZSTD_createCCtx/freeCCtx
+thread_local! {
+    static ZSTD_CCX: RefCell<zstd::zstd_safe::CCtx<'static>> =
+        RefCell::new(zstd::zstd_safe::CCtx::create());
+}
+
 pub(crate) fn compress(uncompressed: &[u8], level: Option<i32>) -> Result<Bytes> {
     let level = level.unwrap_or(zstd::DEFAULT_COMPRESSION_LEVEL);
     let max_compressed_size = zstd::zstd_safe::compress_bound(uncompressed.len());
@@ -20,12 +27,15 @@ pub(crate) fn compress(uncompressed: &[u8], level: Option<i32>) -> Result<Bytes>
     let mut buffer = BytesMut::new();
     buffer.resize(native_framing::META_SIZE + max_compressed_size, 0);
 
-    let compressed_data_size = zstd::zstd_safe::compress(
-        &mut buffer[native_framing::META_SIZE..],
-        uncompressed,
-        level,
-    )
-    .map_err(|code| Error::Compression(zstd::zstd_safe::get_error_name(code).into()))?;
+    let compressed_data_size = ZSTD_CCX
+        .with(|ctx| {
+            ctx.borrow_mut().compress(
+                &mut buffer[native_framing::META_SIZE..],
+                uncompressed,
+                level,
+            )
+        })
+        .map_err(|code| Error::Compression(zstd::zstd_safe::get_error_name(code).into()))?;
 
     buffer.truncate(native_framing::META_SIZE + compressed_data_size);
 
