@@ -293,8 +293,9 @@ where
     /// To check the limits and send the data to ClickHouse, call
     /// [`Inserter::commit()`].
     ///
-    /// # Panics
-    /// If called after the previous call that returned an error.
+    /// An error aborts the current `INSERT`: the server doesn't store its rows.
+    /// Each next call returns an error until [`Inserter::commit()`] or
+    /// [`Inserter::force_commit()`] discards the aborted `INSERT`.
     #[inline]
     pub async fn write(&mut self, row: &T::Value<'_>) -> Result<()>
     where
@@ -324,8 +325,13 @@ where
     }
 
     /// Checks limits and ends the current `INSERT` if they are reached.
+    ///
+    /// If an error has aborted the current `INSERT`, this ends it regardless
+    /// of the limits and returns an error.
     pub async fn commit(&mut self) -> Result<Quantities> {
-        if !self.limits_reached() {
+        let aborted = self.insert.as_ref().is_some_and(Insert::is_aborted);
+
+        if !aborted && !self.limits_reached() {
             self.in_transaction = false;
             return Ok(Quantities::ZERO);
         }
