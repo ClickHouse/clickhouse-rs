@@ -50,4 +50,11 @@ jobs:
             if [[ "$out" != *"(HTTP 404)"* ]]; then
               exit 1
             fi
+            # A 404 does not tell which part of the path was not found.
+            # Check that the label is not on the pull request.
+            labels=$(gh api --paginate "repos/$REPO/issues/$NUMBER/labels" --jq '.[].name')
+            if grep -qxF 'tests:run-core-sql' <<< "$labels"; then
+              echo "::error::The tests:run-core-sql label is still on the pull request."
+              exit 1
+            fi
           fi
