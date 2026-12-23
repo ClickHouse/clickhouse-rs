@@ -807,10 +807,10 @@ impl Client {
             name: String,
             r#type: String,
             default_type: String,
-            default_expression: String,
-            comment: String,
-            codec_expression: String,
-            ttl_expression: String,
+            default_expression: bytes::Bytes,
+            comment: bytes::Bytes,
+            codec_expression: bytes::Bytes,
+            ttl_expression: bytes::Bytes,
         }
 
         let entry = self.insert_metadata_cache.entry(raw_table_name).await;
