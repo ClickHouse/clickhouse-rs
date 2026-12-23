@@ -842,7 +842,9 @@ pub mod time {
         where
             S: Serializer,
         {
-            let ts = dt.unix_timestamp_nanos() / div;
+            // Floor toward negative infinity so that pre-epoch values agree
+            // with chrono and ClickHouse DateTime64 parsing.
+            let ts = dt.unix_timestamp_nanos().div_euclid(div);
 
             i64::try_from(ts)
                 .map_err(|_| S::Error::custom(format!("{dt} cannot be represented as DateTime64")))?
@@ -1114,5 +1116,126 @@ pub mod time {
                 Ok(Duration::nanoseconds(nanos))
             }
         }
+    }
+}
+
+#[cfg(all(test, feature = "time"))]
+mod time_datetime64_tests {
+    use serde::Serialize;
+    use serde_json::{Value, json};
+    use time::{OffsetDateTime, macros::datetime};
+
+    #[derive(Serialize)]
+    struct Core {
+        #[serde(with = "crate::serde::time::datetime64::secs")]
+        secs: OffsetDateTime,
+        #[serde(with = "crate::serde::time::datetime64::millis")]
+        millis: OffsetDateTime,
+        #[serde(with = "crate::serde::time::datetime64::micros")]
+        micros: OffsetDateTime,
+        #[serde(with = "crate::serde::time::datetime64::nanos")]
+        nanos: OffsetDateTime,
+    }
+
+    #[derive(Serialize)]
+    struct Wrappers {
+        #[serde(with = "crate::serde::time::datetime64::millis::option")]
+        opt: Option<OffsetDateTime>,
+        #[serde(with = "crate::serde::time::datetime64::millis::vec")]
+        vec: Vec<OffsetDateTime>,
+    }
+
+    fn core(dt: OffsetDateTime) -> Value {
+        serde_json::to_value(Core {
+            secs: dt,
+            millis: dt,
+            micros: dt,
+            nanos: dt,
+        })
+        .unwrap()
+    }
+
+    #[test]
+    fn floors_values_before_the_epoch() {
+        let before_epoch = datetime!(1969-12-31 23:59:59.999999999 UTC);
+        assert_eq!(
+            core(before_epoch),
+            json!({
+                "secs": -1,
+                "millis": -1,
+                "micros": -1,
+                "nanos": -1,
+            })
+        );
+        assert_eq!(
+            serde_json::to_value(Wrappers {
+                opt: Some(before_epoch),
+                vec: vec![before_epoch],
+            })
+            .unwrap(),
+            json!({
+                "opt": -1,
+                "vec": [-1],
+            })
+        );
+    }
+
+    #[test]
+    fn preserves_exact_negative_and_positive_values() {
+        let exact_negative = datetime!(1969-12-31 23:59:59 UTC);
+        assert_eq!(
+            core(exact_negative),
+            json!({
+                "secs": -1,
+                "millis": -1000,
+                "micros": -1000000,
+                "nanos": -1000000000,
+            })
+        );
+
+        let negative_fraction = datetime!(1969-12-31 23:59:59.5 UTC);
+        assert_eq!(
+            core(negative_fraction),
+            json!({
+                "secs": -1,
+                "millis": -500,
+                "micros": -500000,
+                "nanos": -500000000,
+            })
+        );
+
+        let positive_fraction = datetime!(1970-01-01 00:00:01.5 UTC);
+        assert_eq!(
+            core(positive_fraction),
+            json!({
+                "secs": 1,
+                "millis": 1500,
+                "micros": 1500000,
+                "nanos": 1500000000,
+            })
+        );
+    }
+
+    #[cfg(feature = "chrono")]
+    #[test]
+    fn matches_chrono_for_values_before_the_epoch() {
+        let time_dt = datetime!(1969-12-31 23:59:59.999999999 UTC);
+        let chrono_dt = chrono::DateTime::from_timestamp_nanos(-1);
+
+        #[derive(Serialize)]
+        struct TimeMillis {
+            #[serde(with = "crate::serde::time::datetime64::millis")]
+            value: OffsetDateTime,
+        }
+        #[derive(Serialize)]
+        struct ChronoMillis {
+            #[serde(with = "crate::serde::chrono::datetime64::millis")]
+            value: chrono::DateTime<chrono::Utc>,
+        }
+
+        let time_value = serde_json::to_value(TimeMillis { value: time_dt }).unwrap();
+        let chrono_value = serde_json::to_value(ChronoMillis { value: chrono_dt }).unwrap();
+        assert_eq!(time_value, chrono_value);
+        assert_eq!(time_value, json!({ "value": -1 }));
     }
 }
