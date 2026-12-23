@@ -27,8 +27,14 @@ jobs:
     needs: upstream-sql-tests
     # The token of a pull request from a fork cannot write. Remove the label
     # by hand there.
+    #
+    # When a maintainer removes the label and adds it again during a run, the
+    # new run cancels the tests of this run (the concurrency group of
+    # upstream-sql-tests.yml). The label then belongs to the new run, so this
+    # job does not run when the tests were cancelled.
     if: >-
-      always() && github.event.label.name == 'tests:run-core-sql' &&
+      always() && needs.upstream-sql-tests.result != 'cancelled' &&
+      github.event.label.name == 'tests:run-core-sql' &&
       github.event.pull_request.head.repo.full_name == github.repository
     runs-on: ubuntu-latest
     timeout-minutes: 5
