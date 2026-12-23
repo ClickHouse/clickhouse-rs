@@ -468,6 +468,14 @@ current counts.
 runs the allowlist nightly, manually, on pushes to `main` and on pull
 requests that change this directory or the workflow.
 
+To run it on another pull request, for example the fix of a client bug, add
+the `tests:run-core-sql` label. The workflow
+[`upstream-sql-tests-label.yml`](../../.github/workflows/upstream-sql-tests-label.yml)
+then tests the pull request as it is when the label is added, and removes
+the label when it ends. To test a later push, add the label again. The token
+of a pull request from a fork cannot remove the label, so remove it by hand
+before you add it again.
+
 - The `lint` job runs `cargo fmt -- --check`, `cargo clippy --all-targets --
   -D warnings` and the unit tests of the program. The `ci.yml` workflow does
   not build this package, because it is not a member of the root workspace.
