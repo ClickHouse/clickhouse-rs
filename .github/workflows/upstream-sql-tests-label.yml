@@ -1,0 +1,84 @@
+name: Upstream SQL tests by label
+
+# Runs upstream-sql-tests.yml on a pull request when a maintainer adds the
+# tests:run-core-sql label. Use it for a pull request that does not start
+# that workflow itself, for example the fix of a client bug. The run removes
+# the label when it ends, so to run the tests again, add the label again.
+on:
+  # Not pull_request_target: the tests need no secrets, and pull_request runs
+  # the code of a fork with a read-only token. The `paths` filter of the
+  # pull_request trigger in upstream-sql-tests.yml also applies to a
+  # `labeled` event, so the label needs this workflow of its own.
+  pull_request:
+    types: [labeled]
+
+permissions: {}
+
+jobs:
+  upstream-sql-tests:
+    name: Upstream SQL tests
+    if: github.event.label.name == 'tests:run-core-sql'
+    uses: ./.github/workflows/upstream-sql-tests.yml
+    permissions:
+      contents: read
+
+  remove-label:
+    name: Remove the tests:run-core-sql label
+    needs: upstream-sql-tests
+    # The token of a pull request from a fork cannot write. Remove the label
+    # by hand there.
+    if: >-
+      always() && github.event.label.name == 'tests:run-core-sql' &&
+      github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    # A separate job, so that the pull request code in upstream-sql-tests
+    # never gets a token that can write. The job reads the creation time of
+    # this run with actions: read.
+    permissions:
+      actions: read
+      pull-requests: write
+    steps:
+      # When a maintainer removes the label and adds it again during a run, a
+      # new run starts. It cancels the tests of the old run (the concurrency
+      # group of upstream-sql-tests.yml), and the label belongs to it. So a
+      # run does not remove the label when the label was added again after
+      # this run was created.
+      - name: Look for a newer run for the label
+        id: newer
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          NUMBER: ${{ github.event.pull_request.number }}
+          RUN_ID: ${{ github.run_id }}
+        run: |
+          created=$(gh api "repos/$REPO/actions/runs/$RUN_ID" --jq .created_at)
+          events=$(gh api --paginate "repos/$REPO/issues/$NUMBER/events")
+          count=$(jq -s --arg created "$created" '[.[][] | select(.event == "labeled" and .label.name == "tests:run-core-sql" and .created_at > $created)] | length' <<< "$events")
+          echo "count=$count" >> "$GITHUB_OUTPUT"
+          if [[ "$count" != 0 ]]; then
+            echo "::notice::The label was added again after this run was created, so this run keeps it."
+          fi
+
+      # A label that is already gone, for example removed by hand, is not an
+      # error. Any other error fails the job, so a label that stays is seen.
+      - name: Remove the label
+        if: steps.newer.outputs.count == '0'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          if ! out=$(gh api -X DELETE "repos/$REPO/issues/$NUMBER/labels/tests%3Arun-core-sql" 2>&1); then
+            echo "$out"
+            if [[ "$out" != *"(HTTP 404)"* ]]; then
+              exit 1
+            fi
+            # A 404 does not tell which part of the path was not found.
+            # Check that the label is not on the pull request.
+            labels=$(gh api --paginate "repos/$REPO/issues/$NUMBER/labels" --jq '.[].name')
+            if grep -qxF 'tests:run-core-sql' <<< "$labels"; then
+              echo "::error::The tests:run-core-sql label is still on the pull request."
+              exit 1
+            fi
+          fi

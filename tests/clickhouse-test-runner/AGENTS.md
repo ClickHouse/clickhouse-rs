@@ -21,7 +21,10 @@ goal. A failed test is information. Do not hide it.
      [Environment causes](#environment-causes)).
 2. **Do not fix a client bug in a harness change.** Report it with a small
    reproduction, and fix it in a pull request of its own, with a test in
-   `tests/it/`. Then enable the tests of its group.
+   `tests/it/`. Then enable the tests of its group. A pull request that
+   changes only the client does not start the workflow of the harness. To
+   check that the fix breaks no test of the allowlist, add the
+   `tests:run-core-sql` label (see [CI](README.md#ci) in the README).
 3. **The default for a shim bug is a fix in the shim.** Make the shim copy
    `clickhouse-client` more exactly. Do not change the shim to hide a client
    bug, for example with another decode path or a workaround for a wrong
