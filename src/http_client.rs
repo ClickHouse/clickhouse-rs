@@ -62,6 +62,7 @@ pub(crate) fn default() -> impl HttpClient {
     let connector =
         prepare_hyper_rustls_connector(connector, rustls::crypto::aws_lc_rs::default_provider());
 
+    #[allow(deprecated)]
     #[cfg(all(
         feature = "rustls-tls-ring",
         not(feature = "rustls-tls-aws-lc"),

@@ -1,6 +1,8 @@
 use crate::{SimpleRow, create_simple_table, fetch_rows};
 use bytes::{Buf, Bytes};
 use clickhouse::error::Error;
+use clickhouse::insert_formatted::InsertFormatted;
+use clickhouse::sql::Identifier;
 use clickhouse::{Client, Compression};
 use clickhouse_macros::Row;
 use serde::Deserialize;
@@ -118,6 +120,76 @@ async fn insert_compressed_zstd() {
     insert.end().await.unwrap();
 
     verify_insert(&client).await;
+}
+
+#[tokio::test]
+#[cfg(feature = "lz4")]
+async fn insert_compressed_empty_chunk_lz4() {
+    let client = prepare_database!().with_compression(Compression::Lz4);
+    check_compressed_empty_chunk(client).await;
+}
+
+#[tokio::test]
+#[cfg(feature = "zstd")]
+async fn insert_compressed_empty_chunk_zstd() {
+    let client = prepare_database!().with_compression(Compression::zstd());
+    check_compressed_empty_chunk(client).await;
+}
+
+#[cfg(any(feature = "lz4", feature = "zstd"))]
+async fn check_compressed_empty_chunk(client: Client) {
+    let table_name = "insert_compressed_empty_chunk";
+    create_simple_table(&client, table_name).await;
+
+    let mut insert =
+        client.insert_formatted_with(format!("INSERT INTO {table_name} FORMAT TabSeparated"));
+
+    insert.send(Bytes::new()).await.unwrap();
+    insert.send(Bytes::from_static(b"1\tfoo\n")).await.unwrap();
+    insert.send(Bytes::new()).await.unwrap();
+
+    insert.end().await.unwrap();
+
+    let rows = fetch_rows::<SimpleRow>(&client, table_name).await;
+    assert_eq!(rows, [SimpleRow::new(1, "foo")]);
+}
+
+#[tokio::test]
+#[cfg(feature = "lz4")]
+async fn insert_compressed_large_chunk_lz4() {
+    let client = prepare_database!().with_compression(Compression::Lz4);
+    check_compressed_large_chunk(client).await;
+}
+
+#[tokio::test]
+#[cfg(feature = "zstd")]
+async fn insert_compressed_large_chunk_zstd() {
+    let client = prepare_database!().with_compression(Compression::zstd());
+    check_compressed_large_chunk(client).await;
+}
+
+/// Sends a chunk that is compressed into several frames, with a value that crosses a frame boundary.
+#[cfg(any(feature = "lz4", feature = "zstd"))]
+async fn check_compressed_large_chunk(client: Client) {
+    let table_name = "insert_compressed_large_chunk";
+    create_simple_table(&client, table_name).await;
+
+    let data: String = (0..3 * 1024 * 1024)
+        .map(|i| char::from(b'a' + (i % 26) as u8))
+        .collect();
+
+    let mut insert =
+        client.insert_formatted_with(format!("INSERT INTO {table_name} FORMAT TabSeparated"));
+
+    insert
+        .send(Bytes::from(format!("1\t{data}\n")))
+        .await
+        .unwrap();
+
+    insert.end().await.unwrap();
+
+    let rows = fetch_rows::<SimpleRow>(&client, table_name).await;
+    assert!(rows == [SimpleRow::new(1, &data)]);
 }
 
 #[tokio::test]
@@ -327,6 +399,72 @@ async fn insert_buffered_async_write() {
     AsyncWriteExt::shutdown(&mut insert).await.unwrap();
 
     verify_insert(&client).await;
+}
+
+#[tokio::test]
+async fn insert_with_role() {
+    let table_name = "insert_with_role";
+    let db_name = test_database_name!();
+
+    let admin_client = crate::_priv::prepare_database(&db_name).await;
+    create_simple_table(&admin_client, table_name).await;
+
+    let (user_client, role) = crate::create_user_and_role(&admin_client, &db_name).await;
+
+    admin_client
+        .query("GRANT INSERT ON ?.? TO ?")
+        .bind(Identifier(&db_name))
+        .bind(Identifier(table_name))
+        .bind(Identifier(&role))
+        .execute()
+        .await
+        .unwrap();
+
+    let sql = format!("INSERT INTO {table_name} FORMAT TabSeparated");
+    let insert_row = async |mut insert: InsertFormatted, id: u64| {
+        insert.send(Bytes::from(format!("{id}\tfoo\n"))).await?;
+        insert.end().await
+    };
+
+    // We haven't set the role yet
+    insert_row(user_client.insert_formatted_with(&sql), 1)
+        .await
+        .expect_err("user should not be able to insert without the role");
+
+    insert_row(
+        user_client
+            .clone()
+            .with_roles([&role])
+            .insert_formatted_with(&sql),
+        2,
+    )
+    .await
+    .expect("user should be able to insert with the role set on the client");
+
+    insert_row(
+        user_client.insert_formatted_with(&sql).with_roles([&role]),
+        3,
+    )
+    .await
+    .expect("user should be able to insert with the role set on the insert");
+
+    // `with_default_roles` should clear the role
+    insert_row(
+        user_client
+            .clone()
+            .with_roles([&role])
+            .insert_formatted_with(&sql)
+            .with_default_roles(),
+        4,
+    )
+    .await
+    .expect_err("user should not be able to insert with the default roles");
+
+    let rows = fetch_rows::<SimpleRow>(&admin_client, table_name).await;
+    let mut ids = rows.iter().map(|row| row.id).collect::<Vec<_>>();
+    // The two inserts make two parts, so the read order is not fixed.
+    ids.sort_unstable();
+    assert_eq!(ids, [2, 3]);
 }
 
 async fn create_table(client: &Client) {
