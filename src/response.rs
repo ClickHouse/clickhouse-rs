@@ -869,7 +869,12 @@ fn it_returns_held_data_before_exception_new() {
     let block = b"\r\n__exception__\r\nrnywyenlaeqynhmu\r\nCode: 395.\n11 rnywyenlaeqynhmu\r\n__exception__\r\n";
 
     // The first chunk ends with bytes that can begin the opening marker, but they are data.
-    for first in [&b"\x01\x02\r"[..], b"\x01\x02\r\n", b"\x01\x02\r\n__exc", b"\r"] {
+    for first in [
+        &b"\x01\x02\r"[..],
+        b"\x01\x02\r\n",
+        b"\x01\x02\r\n__exc",
+        b"\r",
+    ] {
         for second in [&b""[..], b"\x03\x04"] {
             let second = [second, block].concat();
             let (data, err) = detect_exception_in_chunks(&[first, &second], tag);
