@@ -424,6 +424,8 @@ struct TaggedState {
     held_net_size: usize,
     /// Whether the opening marker has been found and the rest of the block is being collected.
     in_exception: bool,
+    /// The error to return after the data that precedes it.
+    pending_err: Option<Error>,
     /// Whether the inner stream has ended, but the held bytes have been returned.
     finished: bool,
 }
@@ -438,6 +440,7 @@ impl<S> DetectDbException<S> {
                 held: BytesMut::new(),
                 held_net_size: 0,
                 in_exception: false,
+                pending_err: None,
                 finished: false,
             })
         });
@@ -470,6 +473,11 @@ where
         };
 
         loop {
+            if let Some(err) = state.pending_err.take() {
+                err.record_in_current_span("response error");
+                return Poll::Ready(Some(Err(err)));
+            }
+
             if state.finished {
                 return Poll::Ready(None);
             }
@@ -512,6 +520,7 @@ impl TaggedState {
             return self.take_exception().map(Err);
         }
 
+        let prev_len = self.held.len();
         let data = if self.held.is_empty() {
             chunk.data
         } else {
@@ -524,8 +533,15 @@ impl TaggedState {
             self.held.extend_from_slice(&data[start..]);
 
             if let Some(err) = self.take_exception() {
-                // Like before, data in the same chunk as the exception is discarded.
-                return Some(Err(err));
+                // Like before, data in the same chunk as the exception is discarded. The held
+                // bytes that turned out to be data are from a previous chunk, thus return them.
+                let rows = data.slice(..start.min(prev_len));
+                if rows.is_empty() {
+                    return Some(Err(err));
+                }
+
+                self.pending_err = Some(err);
+                return Some(Ok(self.make_chunk(rows)));
             }
 
             return (start > 0).then(|| Ok(self.make_chunk(data.slice(..start))));
@@ -845,6 +861,23 @@ fn it_extracts_exception_new_split_across_chunks() {
     let (data, err) = detect_exception_in_chunks(&chunks, tag);
     assert_eq!(err.unwrap().to_string(), format!("bad response: {error}"));
     assert_eq!(data, rows);
+}
+
+#[test]
+fn it_returns_held_data_before_exception_new() {
+    let tag = b"rnywyenlaeqynhmu";
+    let block = b"\r\n__exception__\r\nrnywyenlaeqynhmu\r\nCode: 395.\n11 rnywyenlaeqynhmu\r\n__exception__\r\n";
+
+    // The first chunk ends with bytes that can begin the opening marker, but they are data.
+    for first in [&b"\x01\x02\r"[..], b"\x01\x02\r\n", b"\x01\x02\r\n__exc", b"\r"] {
+        for second in [&b""[..], b"\x03\x04"] {
+            let second = [second, block].concat();
+            let (data, err) = detect_exception_in_chunks(&[first, &second], tag);
+
+            assert_eq!(data, first);
+            assert_eq!(err.unwrap().to_string(), "bad response: Code: 395.");
+        }
+    }
 }
 
 #[test]
