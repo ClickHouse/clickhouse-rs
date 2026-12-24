@@ -697,3 +697,280 @@ mod time_vec_option {
         assert_eq!(actual, sample());
     }
 }
+
+#[cfg(feature = "jiff")]
+mod jiff_vec {
+    use super::*;
+    use ::jiff::{SignedDuration, Timestamp, civil::Date};
+
+    #[derive(Debug, PartialEq, Serialize, Deserialize)]
+    struct JiffVecs {
+        #[serde(with = "crate::serde::jiff::date32::vec")]
+        date32: Vec<Date>,
+        #[serde(with = "crate::serde::jiff::date::vec")]
+        date: Vec<Date>,
+        #[serde(with = "crate::serde::jiff::datetime::vec")]
+        datetime: Vec<Timestamp>,
+        #[serde(with = "crate::serde::jiff::datetime64::millis::vec")]
+        datetime64_millis: Vec<Timestamp>,
+        #[serde(with = "crate::serde::jiff::datetime64::nanos::vec")]
+        datetime64_nanos: Vec<Timestamp>,
+        #[serde(with = "crate::serde::jiff::time64::micros::vec")]
+        time64_micros: Vec<SignedDuration>,
+    }
+
+    // clickhouse_macros is not working here
+    impl Row for JiffVecs {
+        const NAME: &'static str = "JiffVecs";
+        const COLUMN_NAMES: &'static [&'static str] = &[
+            "date32",
+            "date",
+            "datetime",
+            "datetime64_millis",
+            "datetime64_nanos",
+            "time64_micros",
+        ];
+        const COLUMN_COUNT: usize = 6;
+        const KIND: crate::row::RowKind = crate::row::RowKind::Struct;
+
+        type Value<'a> = JiffVecs;
+    }
+
+    fn sample() -> JiffVecs {
+        let ts = Timestamp::from_second(1_672_617_600).unwrap(); // 2023-01-02
+        JiffVecs {
+            date32: vec![Date::constant(2023, 1, 2), Date::constant(2023, 1, 3)],
+            date: vec![Date::constant(2023, 1, 2)],
+            datetime: vec![ts, ts + SignedDuration::from_secs(1)],
+            datetime64_millis: vec![ts + SignedDuration::from_millis(123)],
+            datetime64_nanos: vec![ts + SignedDuration::from_nanos(123_456_789)],
+            time64_micros: vec![SignedDuration::from_micros(42_000_000_123)],
+        }
+    }
+
+    #[test]
+    fn it_serializes_vec_helpers() {
+        let mut actual = Vec::new();
+        super::super::serialize_row_binary(&mut actual, &sample()).unwrap();
+
+        // [Array(Date32)] length 2, then days since 1970-01-01 as i32
+        let mut expected = vec![2];
+        expected.extend_from_slice(&19359_i32.to_le_bytes());
+        expected.extend_from_slice(&19360_i32.to_le_bytes());
+        // [Array(Date)] length 1, then days since 1970-01-01 as u16
+        expected.push(1);
+        expected.extend_from_slice(&19359_u16.to_le_bytes());
+        // [Array(DateTime)] length 2, then seconds as u32
+        expected.push(2);
+        expected.extend_from_slice(&1_672_617_600_u32.to_le_bytes());
+        expected.extend_from_slice(&1_672_617_601_u32.to_le_bytes());
+        // [Array(DateTime64(3))] length 1, then millis as i64
+        expected.push(1);
+        expected.extend_from_slice(&1_672_617_600_123_i64.to_le_bytes());
+        // [Array(DateTime64(9))] length 1, then nanos as i64
+        expected.push(1);
+        expected.extend_from_slice(&1_672_617_600_123_456_789_i64.to_le_bytes());
+        // [Array(Time64(6))] length 1, then micros as i64
+        expected.push(1);
+        expected.extend_from_slice(&42_000_000_123_i64.to_le_bytes());
+
+        assert_eq!(actual, expected);
+    }
+
+    #[test]
+    fn it_round_trips_vec_helpers() {
+        let mut bytes = Vec::new();
+        super::super::serialize_row_binary(&mut bytes, &sample()).unwrap();
+
+        let actual: JiffVecs = super::super::deserialize_row(&mut bytes.as_slice(), None).unwrap();
+        assert_eq!(actual, sample());
+    }
+
+    #[test]
+    fn it_round_trips_empty_vec_helpers() {
+        let empty = JiffVecs {
+            date32: vec![],
+            date: vec![],
+            datetime: vec![],
+            datetime64_millis: vec![],
+            datetime64_nanos: vec![],
+            time64_micros: vec![],
+        };
+
+        let mut bytes = Vec::new();
+        super::super::serialize_row_binary(&mut bytes, &empty).unwrap();
+        assert_eq!(bytes, [0; 6]);
+
+        let actual: JiffVecs = super::super::deserialize_row(&mut bytes.as_slice(), None).unwrap();
+        assert_eq!(actual, empty);
+    }
+
+    #[test]
+    fn it_propagates_vec_element_errors() {
+        let mut row = sample();
+        row.date = vec![Date::constant(2023, 1, 2), Date::constant(1960, 1, 1)];
+
+        let mut bytes = Vec::new();
+        let err = super::super::serialize_row_binary(&mut bytes, &row)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("cannot be represented as Date"),
+            "Unexpected error message: {err}"
+        );
+    }
+}
+
+#[cfg(feature = "jiff")]
+mod jiff_vec_option {
+    use super::*;
+    use ::jiff::{SignedDuration, Timestamp, civil::Date};
+
+    #[derive(Debug, PartialEq, Serialize, Deserialize)]
+    struct JiffNullableVecs {
+        #[serde(with = "crate::serde::jiff::date32::vec::option")]
+        date32: Vec<Option<Date>>,
+        #[serde(with = "crate::serde::jiff::datetime64::millis::vec::option")]
+        datetime64_millis: Vec<Option<Timestamp>>,
+    }
+
+    // clickhouse_macros is not working here
+    impl Row for JiffNullableVecs {
+        const NAME: &'static str = "JiffNullableVecs";
+        const COLUMN_NAMES: &'static [&'static str] = &["date32", "datetime64_millis"];
+        const COLUMN_COUNT: usize = 2;
+        const KIND: crate::row::RowKind = crate::row::RowKind::Struct;
+
+        type Value<'a> = JiffNullableVecs;
+    }
+
+    fn sample() -> JiffNullableVecs {
+        let ts = Timestamp::from_second(1_672_617_600).unwrap(); // 2023-01-02
+        JiffNullableVecs {
+            date32: vec![Some(Date::constant(2023, 1, 2)), None],
+            datetime64_millis: vec![None, Some(ts + SignedDuration::from_millis(123))],
+        }
+    }
+
+    #[test]
+    fn it_serializes_vec_option_helpers() {
+        let mut actual = Vec::new();
+        super::super::serialize_row_binary(&mut actual, &sample()).unwrap();
+
+        // [Array(Nullable(Date32))] length 2, a value as i32 days, then NULL
+        let mut expected = vec![2, 0];
+        expected.extend_from_slice(&19359_i32.to_le_bytes());
+        expected.push(1);
+        // [Array(Nullable(DateTime64(3)))] length 2, NULL, then millis as i64
+        expected.extend_from_slice(&[2, 1, 0]);
+        expected.extend_from_slice(&1_672_617_600_123_i64.to_le_bytes());
+
+        assert_eq!(actual, expected);
+    }
+
+    #[test]
+    fn it_round_trips_vec_option_helpers() {
+        let mut bytes = Vec::new();
+        super::super::serialize_row_binary(&mut bytes, &sample()).unwrap();
+
+        let actual: JiffNullableVecs =
+            super::super::deserialize_row(&mut bytes.as_slice(), None).unwrap();
+        assert_eq!(actual, sample());
+    }
+}
+
+#[cfg(feature = "jiff")]
+mod jiff_edge_cases {
+    use crate::serde::jiff::{date, date32, datetime, datetime64, time, time64};
+    use ::jiff::{SignedDuration, Timestamp, civil::Date};
+    use serde::de::IntoDeserializer;
+    use serde::de::value::Error;
+
+    fn err_text<T: std::fmt::Debug>(result: Result<T, serde_json::Error>) -> String {
+        result.unwrap_err().to_string()
+    }
+
+    #[test]
+    fn it_converts_dates_before_the_epoch() {
+        let date = Date::constant(1900, 1, 1);
+        let days = date32::serialize(&date, serde_json::value::Serializer).unwrap();
+        assert_eq!(days, serde_json::json!(-25567));
+
+        let back = date32::deserialize(IntoDeserializer::<Error>::into_deserializer(-25567_i32));
+        assert_eq!(back.unwrap(), date);
+    }
+
+    #[test]
+    fn it_converts_the_date_range_limits() {
+        // `Date` covers [1970-01-01, 2149-06-06], all of `u16`.
+        for (date, days) in [
+            (Date::constant(1970, 1, 1), 0_u16),
+            (Date::constant(2149, 6, 6), u16::MAX),
+        ] {
+            let ser = date::serialize(&date, serde_json::value::Serializer).unwrap();
+            assert_eq!(ser, serde_json::json!(days));
+            let de = date::deserialize(IntoDeserializer::<Error>::into_deserializer(days));
+            assert_eq!(de.unwrap(), date);
+        }
+    }
+
+    #[test]
+    fn it_rejects_dates_out_of_range() {
+        let before = Date::constant(1969, 12, 31);
+        let after = Date::constant(2149, 6, 7);
+        for d in [before, after] {
+            let err = err_text(date::serialize(&d, serde_json::value::Serializer));
+            assert!(err.contains("cannot be represented as Date"), "{err}");
+        }
+
+        let before = Date::constant(1899, 12, 31);
+        let after = Date::constant(2300, 1, 1);
+        for d in [before, after] {
+            let err = err_text(date32::serialize(&d, serde_json::value::Serializer));
+            assert!(err.contains("cannot be represented as Date32"), "{err}");
+        }
+    }
+
+    #[test]
+    fn it_rejects_date32_values_outside_the_jiff_range() {
+        // Not a value ClickHouse sends, but the conversion must fail, not panic.
+        let result = date32::deserialize(IntoDeserializer::<Error>::into_deserializer(i32::MAX));
+        let err = result.unwrap_err().to_string();
+        assert!(err.contains("cannot be converted to Date"), "{err}");
+    }
+
+    #[test]
+    fn it_rejects_datetime_before_the_epoch() {
+        let ts = Timestamp::from_second(-1).unwrap();
+        let err = err_text(datetime::serialize(&ts, serde_json::value::Serializer));
+        assert!(err.contains("cannot be represented as DateTime"), "{err}");
+    }
+
+    #[test]
+    fn it_rejects_datetime64_nanos_out_of_range() {
+        // `i64` nanoseconds end at 2262-04-11T23:47:16.854775807Z.
+        let ts = Timestamp::from_second(i64::MAX / 1_000_000_000 + 1).unwrap();
+        let err = err_text(datetime64::nanos::serialize(
+            &ts,
+            serde_json::value::Serializer,
+        ));
+        assert!(
+            err.contains("cannot be represented as DateTime64(9)"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn it_rejects_time_out_of_range() {
+        let d = SignedDuration::from_secs(i64::from(i32::MAX) + 1);
+        let err = err_text(time::serialize(&d, serde_json::value::Serializer));
+        assert!(err.contains("cannot be represented as Time"), "{err}");
+    }
+
+    #[test]
+    fn it_rejects_time64_nanos_out_of_range() {
+        let d = SignedDuration::from_secs(i64::MAX / 1_000_000_000 + 1);
+        let err = err_text(time64::nanos::serialize(&d, serde_json::value::Serializer));
+        assert!(err.contains("cannot be represented as Time64(9)"), "{err}");
+    }
+}
