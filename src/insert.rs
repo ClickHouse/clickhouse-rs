@@ -225,6 +225,8 @@ impl<T> Insert<T> {
     ///
     /// Succeeds if the server returns 200, that means the `INSERT` was handled
     /// successfully, including all materialized views and quorum writes.
+    /// After the server returned 200 before it read all of the data, this can fail:
+    /// see [`InsertFormatted::end()`].
     ///
     /// NOTE: If it isn't called, the whole `INSERT` is aborted.
     pub async fn end(mut self) -> Result<()> {

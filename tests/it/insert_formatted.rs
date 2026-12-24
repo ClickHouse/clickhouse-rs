@@ -1,15 +1,18 @@
 use crate::{SimpleRow, create_simple_table, fetch_rows};
 use bytes::{Buf, Bytes};
 use clickhouse::error::Error;
-use clickhouse::insert_formatted::InsertFormatted;
+use clickhouse::insert_formatted::{BufInsertFormatted, InsertFormatted};
 use clickhouse::sql::Identifier;
 use clickhouse::{Client, Compression};
 use clickhouse_macros::Row;
 use serde::Deserialize;
 use std::cmp;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::io::AsyncWriteExt;
 use tokio::net::TcpListener;
+use tracing_subscriber::layer::SubscriberExt;
+use tracing_subscriber::util::SubscriberInitExt;
 
 /// First 1000 records of the [NYC taxi dataset] in `TabSeparated` format.
 ///
@@ -465,6 +468,115 @@ async fn insert_with_role() {
     // The two inserts make two parts, so the read order is not fixed.
     ids.sort_unstable();
     assert_eq!(ids, [2, 3]);
+}
+
+/// The size of the data that [`start_early_error_insert()`] sends.
+const EARLY_ERROR_DATA_SIZE: usize = 512 * 1024;
+
+/// Starts an `INSERT` that ClickHouse rejects before it reads the whole body (#616).
+///
+/// After an error, ClickHouse reads the rest of the body only to keep the connection open.
+/// With `Connection: close`, it sends the exception at once and closes the connection.
+async fn start_early_error_insert(client: &Client) -> BufInsertFormatted {
+    // To parse the query, ClickHouse reads up to `max_query_size` bytes (256 KiB by default)
+    // of the query and the body. Only then does it find that the table does not exist.
+    // The setting makes sure that the data is larger, also if the server has another default.
+    let mut insert = client
+        .clone()
+        .with_header("Connection", "close")
+        .insert_formatted_with("INSERT INTO missing_table FORMAT CSV")
+        .with_setting("max_query_size", (EARLY_ERROR_DATA_SIZE / 2).to_string());
+
+    insert
+        .send(Bytes::from(vec![b'1'; EARLY_ERROR_DATA_SIZE]))
+        .await
+        .unwrap();
+
+    insert.buffered()
+}
+
+/// Writes small pieces of data until a write fails, and returns that error.
+///
+/// The writes only fill the buffer, so the client sends nothing when the server closes
+/// the connection: when a send fails, hyper can return the write error instead of the reply.
+/// A write fails when the client sees the end of the request, also if the reply is slow.
+async fn write_until_error(insert: &mut BufInsertFormatted) -> Error {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+
+    while tokio::time::Instant::now() < deadline {
+        if let Err(err) = insert.write(b"1\n").await {
+            return err;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    panic!("no write failed in 30 s");
+}
+
+fn assert_unknown_table(err: Error) {
+    match err {
+        Error::BadResponse(msg) => assert!(msg.contains("UNKNOWN_TABLE"), "{msg}"),
+        other => panic!("expected the server exception, got {other:?}"),
+    }
+}
+
+// https://github.com/ClickHouse/clickhouse-rs/issues/616
+// After an early reply, a buffered write returns the server exception, also if the buffer
+// has room. Then `end()` also fails.
+#[tokio::test]
+async fn insert_buffered_early_server_error() {
+    let client = prepare_database!();
+    let mut insert = start_early_error_insert(&client).await;
+
+    assert_unknown_table(write_until_error(&mut insert).await);
+    assert!(insert.end().await.is_err());
+}
+
+// The span of the insert records the byte counts also when the server replies early.
+#[tokio::test]
+async fn insert_buffered_early_server_error_records_bytes() {
+    let encoded_bytes = EncodedBytes::default();
+    let _guard = tracing_subscriber::registry()
+        .with(encoded_bytes.clone())
+        .set_default();
+    // While only one dispatcher exists, `tracing` takes the interest of a callsite from the
+    // default dispatcher of the thread that uses the callsite first, which can be another test.
+    // Then the span of this insert is disabled. With a second dispatcher, it asks all of them.
+    let _second_dispatch = tracing::Dispatch::new(tracing_subscriber::registry());
+
+    let client = prepare_database!();
+    let mut insert = start_early_error_insert(&client).await;
+
+    assert_unknown_table(write_until_error(&mut insert).await);
+    assert_eq!(
+        *encoded_bytes.0.lock().unwrap(),
+        Some(EARLY_ERROR_DATA_SIZE as u64)
+    );
+}
+
+/// Keeps the last value of `clickhouse.request.encoded_bytes` that a span records.
+#[derive(Clone, Default)]
+struct EncodedBytes(Arc<Mutex<Option<u64>>>);
+
+impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for EncodedBytes {
+    fn on_record(
+        &self,
+        _span: &tracing::span::Id,
+        values: &tracing::span::Record<'_>,
+        _ctx: tracing_subscriber::layer::Context<'_, S>,
+    ) {
+        values.record(&mut &*self);
+    }
+}
+
+impl tracing::field::Visit for &EncodedBytes {
+    fn record_u64(&mut self, field: &tracing::field::Field, value: u64) {
+        if field.name() == "clickhouse.request.encoded_bytes" {
+            *self.0.lock().unwrap() = Some(value);
+        }
+    }
+
+    fn record_debug(&mut self, _field: &tracing::field::Field, _value: &dyn std::fmt::Debug) {}
 }
 
 async fn create_table(client: &Client) {
