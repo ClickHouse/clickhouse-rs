@@ -529,3 +529,55 @@ async fn fixed_width_tuples() {
         .unwrap();
     assert_eq!(tuple_arrays, [vec![], vec![(0, 1)], vec![(0, 1), (1, 2)]]);
 }
+
+/// An Enum label can contain any bytes, so a type name is not always valid UTF-8.
+#[tokio::test]
+async fn enum_label_not_utf8() {
+    let client = get_client();
+
+    let mut cursor = client
+        .query(
+            r"SELECT
+                CAST(number % 2 + 1, 'Enum8(\'\xff\' = 1, \'other\' = 2)') AS enum8,
+                CAST(number % 2 + 1, 'Enum16(\'\xff\' = 1, \'\xfe\' = 2)') AS enum16,
+                toNullable(enum8) AS nullable,
+                [enum8] AS array,
+                tuple(enum8, number) AS tuple,
+                map('key', enum8) AS map,
+                number + 1 AS after
+            FROM numbers(3)",
+        )
+        .fetch_native()
+        .unwrap();
+
+    let block = cursor.next().await.unwrap().expect("expected one block");
+
+    let types: Vec<_> = block
+        .columns()
+        .iter()
+        .map(|column| column.data_type().to_string())
+        .collect();
+
+    let enum8 = "Enum8('\u{FFFD}' = 1, 'other' = 2)";
+
+    assert_eq!(
+        types,
+        [
+            enum8.to_string(),
+            // both labels are kept, although they decode to the same string
+            "Enum16('\u{FFFD}' = 1, '\u{FFFD}' = 2)".to_string(),
+            format!("Nullable({enum8})"),
+            format!("Array({enum8})"),
+            format!("Tuple({enum8}, UInt64)"),
+            format!("Map(String, {enum8})"),
+            "UInt64".to_string(),
+        ]
+    );
+
+    let after = block["after"]
+        .iter::<u64>()
+        .unwrap()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap();
+    assert_eq!(after, [1, 2, 3]);
+}
