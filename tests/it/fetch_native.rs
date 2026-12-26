@@ -529,3 +529,57 @@ async fn fixed_width_tuples() {
         .unwrap();
     assert_eq!(tuple_arrays, [vec![], vec![(0, 1)], vec![(0, 1), (1, 2)]]);
 }
+
+#[tokio::test]
+async fn empty_tuples() {
+    let client = get_client();
+
+    // In the Native format, the server writes one byte for each value of an empty tuple.
+    // Several blocks and a column after each empty tuple show that the reader skips them.
+    let mut cursor = client
+        .query(
+            "SELECT
+                tuple() AS empty,
+                toUInt8(number) AS id,
+                arrayMap(x -> tuple(), range(number)) AS empty_array,
+                tuple(toUInt8(number), tuple()) AS nested,
+                map('key', tuple()) AS empty_map,
+                toString(number) AS text
+            FROM numbers(5)
+            SETTINGS max_block_size = 2",
+        )
+        .fetch_native()
+        .unwrap();
+
+    let mut block_sizes = vec![];
+    let mut ids = vec![];
+    let mut texts = vec![];
+
+    while let Some(block) = cursor.next().await.unwrap() {
+        assert_eq!(block["empty"].data_type().to_string(), "Tuple()");
+        assert_eq!(
+            block["empty_array"].data_type().to_string(),
+            "Array(Tuple())"
+        );
+        assert_eq!(
+            block["nested"].data_type().to_string(),
+            "Tuple(UInt8, Tuple())"
+        );
+        assert_eq!(
+            block["empty_map"].data_type().to_string(),
+            "Map(String, Tuple())"
+        );
+
+        block_sizes.push(block.num_rows());
+        for id in block["id"].iter::<u8>().unwrap() {
+            ids.push(id.unwrap());
+        }
+        for text in block["text"].iter::<String>().unwrap() {
+            texts.push(text.unwrap());
+        }
+    }
+
+    assert_eq!(block_sizes, [2, 2, 1]);
+    assert_eq!(ids, [0, 1, 2, 3, 4]);
+    assert_eq!(texts, ["0", "1", "2", "3", "4"]);
+}

@@ -152,6 +152,12 @@ impl WriteGuard<'_> {
                 Box::pin(self.write_layout(elem_layout)).await?;
             }
             LayoutKind::Tuple { layouts } => {
+                if layouts.is_empty() {
+                    // The server expects one byte (`'0'`) for each value of an empty tuple.
+                    self.send(&Bytes::from(vec![b'0'; layout.num_values]))
+                        .await?;
+                }
+
                 for layout in layouts {
                     Box::pin(self.write_layout(layout)).await?;
                 }
