@@ -748,3 +748,59 @@ impl<T> ResultExt for Result<T, BlockReadError> {
         self.map_err(|e| e.with_column(name, data_type))
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn put_string(buf: &mut Vec<u8>, s: &str) {
+        buf.push(u8::try_from(s.len()).unwrap());
+        buf.extend_from_slice(s.as_bytes());
+    }
+
+    fn reader(data: Vec<u8>) -> BlockReader {
+        let mut reader = BlockReader::new(Chunks::empty());
+        reader.inner.last_chunk = Bytes::from(data);
+        reader
+    }
+
+    #[tokio::test]
+    async fn reads_nested_simple_aggregate_function() {
+        // One block with 2 rows and 2 columns. A `-SimpleState` combinator over a
+        // `SimpleAggregateFunction` column adds one more `SimpleAggregateFunction` level.
+        let mut data = vec![2, 2];
+
+        put_string(&mut data, "s2");
+        put_string(
+            &mut data,
+            "SimpleAggregateFunction(anyLast, SimpleAggregateFunction(anyLast, String))",
+        );
+        put_string(&mut data, "ab");
+        put_string(&mut data, "xyz");
+
+        put_string(&mut data, "i3");
+        put_string(
+            &mut data,
+            "SimpleAggregateFunction(max, SimpleAggregateFunction(max, SimpleAggregateFunction(max, Int64)))",
+        );
+        data.extend_from_slice(&42_i64.to_le_bytes());
+        data.extend_from_slice(&(-7_i64).to_le_bytes());
+
+        let block = reader(data).read_block().await.unwrap().unwrap();
+        assert_eq!(block.num_rows(), 2);
+
+        let strings = block.columns()[0]
+            .iter::<&str>()
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        assert_eq!(strings, ["ab", "xyz"]);
+
+        let ints = block.columns()[1]
+            .iter::<i64>()
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        assert_eq!(ints, [42, -7]);
+    }
+}
