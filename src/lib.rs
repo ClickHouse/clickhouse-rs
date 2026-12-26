@@ -786,6 +786,13 @@ impl Client {
             .query_raw(&_priv::row_insert_metadata_query(raw_table_name))
             .with_setting("describe_include_subcolumns", "0");
 
+        // `DescribeColumn` expects the full output of `DESCRIBE TABLE` (7 columns, one row per
+        // column of the table). Override the settings that change its shape, as they can come
+        // from the client settings or from the user profile on the server.
+        query = query
+            .with_setting("describe_compact_output", "0")
+            .with_setting("describe_include_virtual_columns", "0");
+
         // Link the schema lookup to the INSERT without reusing its query id.
         // An empty id still asks the server to generate an id for each query.
         if let Some(query_id) = self
