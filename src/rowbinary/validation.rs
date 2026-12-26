@@ -365,9 +365,21 @@ impl<'caller, R: Row> SchemaValidator<R> for Option<InnerDataTypeValidator<'_, '
                     }
                 }
             }
-            InnerDataTypeValidatorKind::FixedString(_len) => {
-                Ok(None) // actually unreachable
-            }
+            InnerDataTypeValidatorKind::FixedString(_len) => match serde_type {
+                // `FixedString(N)` is N bytes with no length prefix, so only `u8` elements
+                // (e.g. `[u8; N]`) match the wire format.
+                SerdeType::U8 => Ok(None),
+                _ => {
+                    let (full_name, full_data_type) =
+                        inner.root.get_current_column_name_and_type()?;
+
+                    Err(Error::SchemaMismatch(format!(
+                        "While processing column {full_name} defined as {full_data_type}: \
+                        attempting to (de)serialize a FixedString byte as {serde_type} \
+                        which is not compatible; use u8 elements, e.g. [u8; N]"
+                    )))
+                }
+            },
             InnerDataTypeValidatorKind::RootTuple(columns, current_index) => {
                 if *current_index < columns.len() {
                     let data_type = &columns[*current_index].data_type;
@@ -922,3 +934,140 @@ impl EnumOrVariantIdentifier for i16 {
 
 const UUID_TUPLE_ELEMENTS: &[DataTypeNode; 2] = &[DataTypeNode::UInt64, DataTypeNode::UInt64];
 const POINT_TUPLE_ELEMENTS: &[DataTypeNode; 2] = &[DataTypeNode::Float64, DataTypeNode::Float64];
+
+#[cfg(test)]
+mod tests {
+    use crate::Row;
+    use crate::error::Error;
+    use crate::row_metadata::{AccessType, RowMetadata};
+    use crate::rowbinary::{deserialize_row, serialize_with_validation};
+    use clickhouse_types::{Column, DataTypeNode};
+    use serde::{Deserialize, Serialize};
+
+    fn metadata(data_type: &str) -> RowMetadata {
+        RowMetadata {
+            columns: vec![
+                Column::new("id".to_string(), DataTypeNode::Int32),
+                Column::new("v".to_string(), DataTypeNode::new(data_type).unwrap()),
+                Column::new("tail".to_string(), DataTypeNode::Int32),
+            ],
+            access_type: AccessType::WithSeqAccess,
+        }
+    }
+
+    fn serialize<R: Row + Serialize>(row: &R, data_type: &str) -> crate::error::Result<Vec<u8>> {
+        let mut buffer = Vec::new();
+        serialize_with_validation(&mut buffer, row, &metadata(data_type))?;
+        Ok(buffer)
+    }
+
+    #[track_caller]
+    fn assert_fixed_string_mismatch<T>(result: crate::error::Result<T>, serde_type: &str) {
+        match result {
+            Err(Error::SchemaMismatch(message)) => assert!(
+                message.contains(&format!(
+                    "attempting to (de)serialize a FixedString byte as {serde_type} \
+                     which is not compatible"
+                )),
+                "unexpected message: {message}"
+            ),
+            Err(err) => panic!("expected SchemaMismatch, got {err:?}"),
+            Ok(_) => panic!("expected SchemaMismatch, got Ok"),
+        }
+    }
+
+    macro_rules! row {
+        ($name:ident, $ty:ty) => {
+            #[derive(Debug, PartialEq, Row, Serialize, Deserialize)]
+            #[clickhouse(crate = "crate")]
+            struct $name {
+                id: i32,
+                v: $ty,
+                tail: i32,
+            }
+        };
+    }
+
+    #[test]
+    fn fixed_string_accepts_u8_elements() {
+        row!(Bytes, [u8; 2]);
+        let row = Bytes {
+            id: 1,
+            v: *b"ab",
+            tail: 7,
+        };
+
+        let encoded = serialize(&row, "FixedString(2)").unwrap();
+        assert_eq!(encoded, [1, 0, 0, 0, b'a', b'b', 7, 0, 0, 0]);
+
+        let metadata = metadata("FixedString(2)");
+        let decoded: Bytes = deserialize_row(&mut encoded.as_slice(), Some(&metadata)).unwrap();
+        assert_eq!(decoded, row);
+    }
+
+    #[test]
+    fn fixed_string_rejects_non_u8_elements_on_insert() {
+        row!(ArrI32, [i32; 2]);
+        row!(TupleI32, (i32, i32));
+        row!(ArrU16, [u16; 2]);
+        row!(ArrString, [String; 2]);
+        row!(NullableArrI32, Option<[i32; 2]>);
+        row!(VecArrI32, Vec<[i32; 2]>);
+
+        let fs = "FixedString(2)";
+        let row = ArrI32 {
+            id: 1,
+            v: [1, 2],
+            tail: 7,
+        };
+        assert_fixed_string_mismatch(serialize(&row, fs), "i32");
+        assert_fixed_string_mismatch(serialize(&row, "LowCardinality(FixedString(2))"), "i32");
+
+        let row = TupleI32 {
+            id: 1,
+            v: (1, 2),
+            tail: 7,
+        };
+        assert_fixed_string_mismatch(serialize(&row, fs), "i32");
+
+        let row = ArrU16 {
+            id: 1,
+            v: [1, 2],
+            tail: 7,
+        };
+        assert_fixed_string_mismatch(serialize(&row, fs), "u16");
+
+        let row = ArrString {
+            id: 1,
+            v: ["a".into(), "b".into()],
+            tail: 7,
+        };
+        assert_fixed_string_mismatch(serialize(&row, fs), "&str");
+
+        let row = NullableArrI32 {
+            id: 1,
+            v: Some([1, 2]),
+            tail: 7,
+        };
+        assert_fixed_string_mismatch(serialize(&row, "Nullable(FixedString(2))"), "i32");
+
+        let row = VecArrI32 {
+            id: 1,
+            v: vec![[1, 2]],
+            tail: 7,
+        };
+        assert_fixed_string_mismatch(serialize(&row, "Array(FixedString(2))"), "i32");
+    }
+
+    #[test]
+    fn fixed_string_rejects_non_u8_elements_on_fetch() {
+        row!(ArrI32, [i32; 2]);
+
+        // id = 0, v = 'ab', tail = 7
+        let input = [0, 0, 0, 0, b'a', b'b', 7, 0, 0, 0];
+        let metadata = metadata("FixedString(2)");
+        let result: crate::error::Result<ArrI32> =
+            deserialize_row(&mut input.as_slice(), Some(&metadata));
+        assert_fixed_string_mismatch(result, "i32");
+    }
+}
