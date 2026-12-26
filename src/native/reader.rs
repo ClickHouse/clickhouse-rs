@@ -118,11 +118,11 @@ impl BlockReader {
         let name = self.inner.read_string().await?;
         let data_type = self.inner.read_string().await?;
 
-        let data_type = data_type.as_str().ok_or_else(|| {
-            read_error!("invalid data type {data_type:?}").with_column(&name, None)
-        })?;
+        // An Enum label can contain any bytes, but `DataTypeNode` keeps labels as `String`.
+        // Decode the type name lossily, as the `RowBinaryWithNamesAndTypes` header does.
+        let data_type = String::from_utf8_lossy(data_type.as_bytes());
 
-        let data_type = DataTypeNode::new(data_type).map_err(|e| {
+        let data_type = DataTypeNode::new(&data_type).map_err(|e| {
             read_error!("error parsing data type {data_type:?}")
                 .with_column(&name, None)
                 .with_source(e)
