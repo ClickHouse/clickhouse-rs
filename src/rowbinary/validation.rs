@@ -425,10 +425,14 @@ impl<'caller, R: Row> SchemaValidator<R> for Option<InnerDataTypeValidator<'_, '
                     {
                         let (full_name, full_data_type) =
                             inner.root.get_current_column_name_and_type()?;
+                        let enum_type = match T::IDENTIFIER_TYPE {
+                            IdentifierType::Enum16 => "Enum16",
+                            _ => "Enum8",
+                        };
 
                         return Err(Error::SchemaMismatch(format!(
                             "While processing column {full_name} defined as {full_data_type}: \
-                            Enum8 value {value} is not present in the database schema"
+                            {enum_type} value {value} is not present in the database schema"
                         )));
                     }
                 }
