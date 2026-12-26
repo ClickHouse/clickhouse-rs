@@ -8,8 +8,8 @@ use std::fmt::Display;
 use std::marker::PhantomData;
 
 /// How a ClickHouse column encodes NULL on the wire.
-/// Different column types use different encodings; the deserializer
-/// needs to know which strategy to use when reading `Option<T>`.
+/// Different column types use different encodings. The deserializer and the
+/// serializer need to know which one to use when reading or writing `Option<T>`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum NullEncoding {
     /// `Nullable(T)`: a leading byte where 0 = not null, 1 = null.
@@ -47,8 +47,8 @@ pub(crate) trait SchemaValidator<R: Row>: Sized {
     // this method will emit an error indicating that the struct definition is incomplete.
     fn check_tuple_fully_validated(&self) -> Result<()>;
     /// Returns the null encoding of the current column, if known.
-    /// Called by the deserializer before reading any bytes in `deserialize_option`
-    /// to determine which null-reading strategy to use.
+    /// Called before any bytes are read in `deserialize_option`, and before any bytes
+    /// are written in `serialize_none` and `serialize_some`, to choose the encoding.
     fn null_encoding(&self) -> Option<NullEncoding> {
         None
     }
@@ -226,8 +226,9 @@ impl<'caller, R: Row> SchemaValidator<R> for DataTypeValidator<'caller, R> {
 /// those are encoded identically to the inner `T`.
 ///
 /// This must stay aligned with the same wrapper stripping in `validate_impl`.
-/// If the two drift, `deserialize_option` and `validate(SerdeType::Option)`
-/// will disagree on the NULL marker length and the input stream goes out of sync.
+/// If the two drift, `deserialize_option` or `serialize_none` and `serialize_some`
+/// will disagree with `validate(SerdeType::Option)` on the NULL marker length,
+/// and the input or output stream goes out of sync.
 fn null_encoding_for(node: &DataTypeNode) -> Option<NullEncoding> {
     let node = node
         .remove_low_cardinality()
@@ -317,12 +318,15 @@ impl<'caller, R: Row> SchemaValidator<R> for Option<InnerDataTypeValidator<'_, '
             },
             InnerDataTypeValidatorKind::MapAsSequence(kv, state) => {
                 match state {
-                    // the first state is simply skipped, as the same validator
-                    // will be called again for the Key and then the Value types
-                    MapAsSequenceValidatorState::Tuple => {
-                        *state = MapAsSequenceValidatorState::Key;
-                        Ok(self.take())
-                    }
+                    // each `(K, V)` entry gets its own validator for the Key and then
+                    // the Value types, and this one stays for the entries that follow
+                    MapAsSequenceValidatorState::Tuple => Ok(Some(InnerDataTypeValidator {
+                        root: inner.root,
+                        kind: InnerDataTypeValidatorKind::MapAsSequence(
+                            kv,
+                            MapAsSequenceValidatorState::Key,
+                        ),
+                    })),
                     MapAsSequenceValidatorState::Key => {
                         let result = validate_impl(inner.root, &kv[0], &serde_type, true);
                         *state = MapAsSequenceValidatorState::Value;
@@ -480,8 +484,8 @@ impl<'caller, R: Row> SchemaValidator<R> for Option<InnerDataTypeValidator<'_, '
     }
 
     /// Reports the null encoding of the next nested column the validator is
-    /// about to descend into. Required so that `deserialize_option` picks the
-    /// correct null-reading strategy for nested cases such as
+    /// about to descend into. Required so that `deserialize_option`, `serialize_none`
+    /// and `serialize_some` pick the correct encoding for nested cases such as
     /// `Vec<Option<Variant>>` (over `Array(Variant(...))`) or
     /// `(_, Option<Variant>)` (over `Tuple(_, Variant(...))`).
     fn null_encoding(&self) -> Option<NullEncoding> {
