@@ -425,9 +425,9 @@ impl Query {
     ///
     /// This creates a ClickHouse `param_<name>` request parameter. In queries,
     /// you can reference parameters as `{name: Type}`, for example
-    /// `{val: Int32}`. `name` must match the supported bare identifier grammar:
-    /// `[A-Za-z_][A-Za-z0-9_]*`. An invalid name returns [`Error::InvalidParams`]
-    /// during execution.
+    /// `{val: Int32}`. `name` must be non-empty and contain only ASCII letters,
+    /// digits, `_` and `$`: `[A-Za-z0-9_$]+`. An invalid name returns
+    /// [`Error::InvalidParams`] during execution.
     ///
     /// A query with parameters is sent as a `multipart/form-data` body. The server
     /// limits each form field to `http_max_field_value_size` bytes (128 KiB by default).
@@ -627,9 +627,10 @@ fn is_valid_parameter_field_name(field_name: &str) -> bool {
     let Some(name) = field_name.strip_prefix("param_") else {
         return false;
     };
-    let mut chars = name.bytes();
-    matches!(chars.next(), Some(b'a'..=b'z' | b'A'..=b'Z' | b'_'))
-        && chars.all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+    !name.is_empty()
+        && name
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'$')
 }
 
 fn append_multipart_field(
@@ -802,18 +803,28 @@ mod multipart_tests {
 
     #[test]
     fn post_query_params_identifier_validation() {
-        for name in ["param_a", "param_A9", "param__"] {
+        for name in [
+            "param_a",
+            "param_A9",
+            "param__",
+            "param_9a",
+            "param_x$y",
+            "param_$x",
+            "param_x$",
+            "param_1x",
+        ] {
             assert!(is_valid_parameter_field_name(name), "{name}");
         }
         for name in [
             "param_",
-            "param_9a",
             "param_a-b",
+            "param_a b",
             "param_a\nb",
             "param_a\rb",
             "param_a\0b",
             "param_a\"b",
             "param_a\\b",
+            "param_\u{e9}",
         ] {
             assert!(!is_valid_parameter_field_name(name), "{name:?}");
             assert!(multipart_query_body("SELECT 1", &[(name, "value")]).is_err());
