@@ -199,13 +199,17 @@ impl<T> Insert<T> {
     where
         T: RowWrite,
     {
-        // We don't want to wait for the buffer to be full before we start the request,
-        // in the event of an error.
-        self.init_request_if_required()?;
+        // Buffer the RBWNAT header before the row, but do not start the request
+        // until the row is serialized: a refused first row must not reach the server.
+        if self.insert.is_not_started()
+            && let Some(metadata) = &self.row_metadata
+        {
+            put_rbwnat_columns_header(&metadata.columns, self.insert.buffer_mut())
+                .inspect_err(|_| self.abort())?;
+        }
 
         // The following calls need an `impl BufMut`
         let buffer = self.insert.buffer_mut();
-
         let old_buf_size = buffer.len();
         let result = match &self.row_metadata {
             Some(metadata) => serialize_with_validation(&mut *buffer, row, metadata),
@@ -213,12 +217,18 @@ impl<T> Insert<T> {
         };
         let written = buffer.len() - old_buf_size;
 
-        if let Err(e) = &result {
+        if let Err(e) = result {
             e.record_in_current_span("error serializing row");
             self.abort();
+            return Err(e);
         }
 
-        result.and(Ok(written))
+        // We don't want to wait for the buffer to be full before we start the request,
+        // in the event of an error.
+        self.init_request_if_required()
+            .inspect_err(|_| self.abort())?;
+
+        Ok(written)
     }
 
     /// Ends `INSERT`, the server starts processing the data.
@@ -238,13 +248,7 @@ impl<T> Insert<T> {
     }
 
     fn init_request_if_required(&mut self) -> Result<()> {
-        let fresh_request = self.insert.init_request_if_required()?;
-
-        if fresh_request && let Some(metadata) = &self.row_metadata {
-            put_rbwnat_columns_header(&metadata.columns, self.insert.buffer_mut())
-                .inspect_err(|_| self.abort())?;
-        }
-
+        self.insert.init_request_if_required()?;
         Ok(())
     }
 

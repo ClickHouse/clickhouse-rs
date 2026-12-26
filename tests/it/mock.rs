@@ -124,6 +124,45 @@ async fn summary_header_unknown_fields() {
     assert_eq!(summary.get("nonexistent"), None);
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn failed_first_row_does_not_start_insert_request() {
+    #[derive(clickhouse::Row, serde::Serialize)]
+    struct RefusedRow {
+        #[serde(serialize_with = "refuse")]
+        value: i32,
+    }
+
+    fn refuse<S: serde::Serializer>(_: &i32, _: S) -> Result<S::Ok, S::Error> {
+        // A large row takes long enough to serialize for an already spawned
+        // request task to reach the server before the error aborts it.
+        std::thread::sleep(Duration::from_millis(50));
+        Err(serde::ser::Error::custom("refused by the application"))
+    }
+
+    let mock = test::Mock::new();
+    let client = Client::default().with_mock(&mock);
+
+    let mut insert = client.insert::<RefusedRow>("t").await.unwrap();
+    let err = insert.write(&RefusedRow { value: 1 }).await.unwrap_err();
+    assert!(
+        err.to_string().contains("refused by the application"),
+        "unexpected error: {err:?}"
+    );
+
+    #[cfg(feature = "inserter")]
+    {
+        let mut inserter = client.inserter::<RefusedRow>("t");
+        let err = inserter.write(&RefusedRow { value: 1 }).await.unwrap_err();
+        assert!(
+            err.to_string().contains("refused by the application"),
+            "unexpected error: {err:?}"
+        );
+    }
+
+    // Give a request spawned before serialization time to reach the mock.
+    tokio::time::sleep(Duration::from_millis(100)).await;
+}
+
 #[tokio::test]
 async fn client_with_url() {
     let mock = test::Mock::new();
