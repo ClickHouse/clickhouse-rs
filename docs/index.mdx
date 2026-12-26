@@ -142,7 +142,7 @@ while let Some(row) = cursor.next().await? { .. }
 * Convenient `fetch_one::<Row>()` and `fetch_all::<Row>()` methods can be used to get a first row or all rows, correspondingly.
 * `sql::Identifier` can be used to bind table names.
 
-NB: as the entire response is streamed, cursors can return an error even after producing some rows. If this happens in your use case, you could try `query(...).with_option("wait_end_of_query", "1")` in order to enable response buffering on the server-side. [More details](/concepts/features/interfaces/http#response-buffering). The `buffer_size` option can be useful, too.
+NB: as the entire response is streamed, cursors can return an error even after producing some rows. If this happens in your use case, you could try `query(...).with_setting("wait_end_of_query", "1")` in order to enable response buffering on the server-side. [More details](/concepts/features/interfaces/http#response-buffering). The `buffer_size` option can be useful, too.
 
 <Warning>
 Use `wait_end_of_query` with caution when selecting rows, as it can will to higher memory consumption on the server side and will likely decrease the overall performance.
@@ -177,8 +177,8 @@ You could use [ClickHouse asynchronous inserts](/concepts/features/operations/in
 ```rust
 let client = Client::default()
     .with_url("http://localhost:8123")
-    .with_option("async_insert", "1")
-    .with_option("wait_for_async_insert", "0");
+    .with_setting("async_insert", "1")
+    .with_setting("wait_for_async_insert", "0");
 ```
 
 See also:
@@ -236,21 +236,21 @@ However, on clustered deployments with a load-balancer or ClickHouse Cloud, it i
 ```rust
 client
     .query("DROP TABLE IF EXISTS some")
-    .with_option("wait_end_of_query", "1")
+    .with_setting("wait_end_of_query", "1")
     .execute()
     .await?;
 ```
 
 ### ClickHouse settings {#clickhouse-settings}
 
-You can apply various [ClickHouse settings](/reference/settings/session-settings) using the `with_option` method. For example:
+You can apply various [ClickHouse settings](/reference/settings/session-settings) using the `with_setting` method. For example:
 
 ```rust
 let numbers = client
     .query("SELECT number FROM system.numbers")
     // This setting will be applied to this particular query only;
     // it will override the global client setting.
-    .with_option("limit", "3")
+    .with_setting("limit", "3")
     .fetch_all::<u64>()
     .await?;
 ```
@@ -259,12 +259,12 @@ Besides `query`, it works similarly with `insert` and `inserter` methods; additi
 
 ### Query ID {#query-id}
 
-Using `.with_option`, you can set the `query_id` option to identify queries in the ClickHouse query log.
+Using `.with_setting`, you can set the `query_id` option to identify queries in the ClickHouse query log.
 
 ```rust
 let numbers = client
     .query("SELECT number FROM system.numbers LIMIT 1")
-    .with_option("query_id", "some-query-id")
+    .with_setting("query_id", "some-query-id")
     .fetch_all::<u64>()
     .await?;
 ```
@@ -284,7 +284,7 @@ Similarly to `query_id`, you can set the `session_id` to execute the statements 
 ```rust
 let client = Client::default()
     .with_url("http://localhost:8123")
-    .with_option("session_id", "my-session");
+    .with_setting("session_id", "my-session");
 ```
 
 <Danger>
@@ -550,3 +550,4 @@ struct EventLog {
 ## Contact us {#contact-us}
 
 If you have any questions or need help, feel free to reach out to us in the [Community Slack](https://clickhouse.com/slack) or via [GitHub issues](https://github.com/ClickHouse/clickhouse-rs/issues).
+
