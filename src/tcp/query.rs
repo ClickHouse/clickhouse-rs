@@ -4,7 +4,7 @@ use crate::error::{Error, Result};
 use crate::native::reader::WireFormat;
 use crate::native::{Block, block_encoder, to_row_binary};
 use crate::query_summary::QuerySummary;
-use crate::response::{Chunk, Chunks, Response};
+use crate::response::{Chunk, Chunks, ExpectedFormat, Response, check_format_name};
 use crate::tcp::connection::{
     Connection, ProfileInfo, Progress, QueryPacket, ServerCompression, ServerPacket,
 };
@@ -96,7 +96,19 @@ impl Output {
 }
 
 /// Execute a query, returning a response with the data in `format`.
-pub(crate) fn query(client: &Client, sql: String, format: Option<&str>) -> Result<Response> {
+///
+/// Like the HTTP transport, an error for a `FORMAT` clause that the cursor cannot read is returned
+/// when the cursor reads the result.
+pub(crate) fn query(
+    client: &Client,
+    sql: String,
+    format: Option<&str>,
+    expected: Option<ExpectedFormat>,
+) -> Result<Response> {
+    if let Err(e) = check_format_clause(&sql, expected) {
+        return Ok(Response::Waiting(Box::pin(async move { Err(e) })));
+    }
+
     let output = Output::new(format, &sql)?;
     let mut request = Request::new(client)?;
 
@@ -135,8 +147,28 @@ pub(crate) type BlocksFuture =
 
 /// Execute a query, returning the blocks of the result (`Query::fetch_native()`).
 pub(crate) fn query_blocks(client: &Client, sql: String) -> Result<BlocksFuture> {
+    let expected = ExpectedFormat {
+        method: "fetch_native()",
+        format: "Native",
+    };
+
+    if let Err(e) = check_format_clause(&sql, Some(expected)) {
+        return Ok(Box::pin(async move { Err(e) }));
+    }
+
     let started = start(client, Request::new(client)?, sql, BlockConverter, None);
     Ok(Box::pin(async move { Ok(started.await?.0) }))
+}
+
+/// Return an error if the `FORMAT` clause of `sql` names a format that the cursor cannot read.
+///
+/// The native protocol always returns blocks, so the data does not depend on the format.
+/// The error keeps the behavior of the HTTP transport.
+fn check_format_clause(sql: &str, expected: Option<ExpectedFormat>) -> Result<()> {
+    match (expected, trailing_format(sql)) {
+        (Some(expected), Some(format)) => check_format_name(format.as_bytes(), expected),
+        _ => Ok(()),
+    }
 }
 
 /// Run the query in a task when the returned future is polled; the future completes

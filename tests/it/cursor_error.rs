@@ -123,6 +123,35 @@ fn fetch_format(validation: bool) -> &'static str {
     }
 }
 
+/// The rows of `FORMAT_QUERY`.
+fn format_rows() -> Vec<FormatRow> {
+    (0..3)
+        .map(|id| FormatRow {
+            id,
+            version: id * 10,
+        })
+        .collect()
+}
+
+/// Check the result of a query with a format that the server takes from a setting, or from a
+/// `FORMAT` clause before a `SETTINGS` clause.
+///
+/// The HTTP transport returns a format error. The native protocol always returns blocks, so the
+/// native TCP transport, which detects only a trailing `FORMAT` clause, returns the rows.
+#[track_caller]
+fn assert_format_error_or_rows(
+    result: clickhouse::error::Result<Vec<FormatRow>>,
+    query: &str,
+    format: &str,
+    validation: bool,
+) {
+    if crate::uses_tcp() {
+        assert_eq!(result.expect(query), format_rows(), "{query}");
+    } else {
+        assert_format_error(result, query, format, validation);
+    }
+}
+
 #[track_caller]
 fn assert_format_error<T: std::fmt::Debug>(
     result: clickhouse::error::Result<T>,
@@ -156,6 +185,12 @@ async fn fetch_with_format_clause() {
             (&other_clause, other),
         ] {
             let query = format!("{FORMAT_QUERY} {clause}");
+
+            if crate::uses_tcp() && clause.contains("SETTINGS") {
+                let result = client.query(&query).fetch_all::<FormatRow>().await;
+                assert_format_error_or_rows(result, &query, format, validation);
+                continue;
+            }
 
             let result = client.query(&query).fetch_all::<FormatRow>().await;
             assert_format_error(result, &query, format, validation);
@@ -202,6 +237,11 @@ async fn queries_after_format_clause_error() {
         }
 
         // `fetch_bytes()` returns the data in the format that the query sets.
+        if crate::uses_tcp() {
+            // The native TCP transport supports only the Native and RowBinary formats.
+            continue;
+        }
+
         let bytes = client
             .query(&query)
             .fetch_bytes(format)
@@ -233,11 +273,11 @@ async fn fetch_with_default_format_setting() {
             .query(FORMAT_QUERY)
             .fetch_all::<FormatRow>()
             .await;
-        assert_format_error(result, FORMAT_QUERY, "JSONEachRow", validation);
+        assert_format_error_or_rows(result, FORMAT_QUERY, "JSONEachRow", validation);
 
         let query = format!("{FORMAT_QUERY} SETTINGS default_format = 'JSONEachRow'");
         let result = client.query(&query).fetch_all::<FormatRow>().await;
-        assert_format_error(result, &query, "JSONEachRow", validation);
+        assert_format_error_or_rows(result, &query, "JSONEachRow", validation);
     }
 }
 
@@ -262,10 +302,17 @@ async fn fetch_native_with_other_format() {
             .query(FORMAT_QUERY)
             .fetch_native()
             .unwrap();
-        let Err(err) = cursor.next().await else {
-            panic!("{FORMAT_QUERY}: expected an error");
-        };
-        assert_eq!(err.to_string(), expected, "{FORMAT_QUERY}");
+
+        // The native protocol has no `default_format`: the TCP transport returns the blocks.
+        if crate::uses_tcp() {
+            let block = cursor.next().await.unwrap().expect(FORMAT_QUERY);
+            assert_eq!(block.num_rows(), 3, "{FORMAT_QUERY}");
+        } else {
+            let Err(err) = cursor.next().await else {
+                panic!("{FORMAT_QUERY}: expected an error");
+            };
+            assert_eq!(err.to_string(), expected, "{FORMAT_QUERY}");
+        }
     }
 
     // The same client still runs queries after the error.

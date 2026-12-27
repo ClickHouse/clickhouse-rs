@@ -212,15 +212,17 @@ fn check_format(headers: &HeaderMap, expected: ExpectedFormat) -> Result<()> {
         return Ok(());
     };
 
+    check_format_name(format.as_bytes(), expected)
+}
+
+/// Return an error if a result in `format` cannot be read by the cursor that expects `expected`.
+pub(crate) fn check_format_name(format: &[u8], expected: ExpectedFormat) -> Result<()> {
     // The server accepts a format name in any case and sends the name as written in the query.
-    if format
-        .as_bytes()
-        .eq_ignore_ascii_case(expected.format.as_bytes())
-    {
+    if format.eq_ignore_ascii_case(expected.format.as_bytes()) {
         return Ok(());
     }
 
-    let format = String::from_utf8_lossy(format.as_bytes());
+    let format = String::from_utf8_lossy(format);
     let ExpectedFormat {
         method,
         format: expected,

@@ -279,7 +279,7 @@ impl Query {
 
         #[cfg(feature = "tcp")]
         if self.client.uses_tcp() {
-            return crate::tcp::query(&self.client, query, default_format)
+            return crate::tcp::query(&self.client, query, default_format, expected_format)
                 .inspect_err(|err| err.record_in_current_span("error executing query"));
         }
 

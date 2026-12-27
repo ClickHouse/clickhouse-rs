@@ -282,24 +282,31 @@ pub(crate) enum RowFormat {
 }
 
 impl RowFormat {
+    /// The format with the name \`name\`, in any case, like the server accepts it.
     pub(crate) fn from_name(name: &str) -> Option<Self> {
         use crate::formats::{ROW_BINARY, ROW_BINARY_WITH_NAMES_AND_TYPES};
 
-        Some(match name {
-            ROW_BINARY => Self::RowBinary {
+        let is = |format: &str| name.eq_ignore_ascii_case(format);
+
+        Some(if is(ROW_BINARY) {
+            Self::RowBinary {
                 names: false,
                 types: false,
-            },
-            "RowBinaryWithNames" => Self::RowBinary {
+            }
+        } else if is("RowBinaryWithNames") {
+            Self::RowBinary {
                 names: true,
                 types: false,
-            },
-            ROW_BINARY_WITH_NAMES_AND_TYPES => Self::RowBinary {
+            }
+        } else if is(ROW_BINARY_WITH_NAMES_AND_TYPES) {
+            Self::RowBinary {
                 names: true,
                 types: true,
-            },
-            "Native" => Self::Native,
-            _ => return None,
+            }
+        } else if is("Native") {
+            Self::Native
+        } else {
+            return None;
         })
     }
 }

@@ -130,9 +130,9 @@ pub(crate) mod native_framing {
         hash.rotate_right(64)
     }
 
-    /// The maximum size of a frame, the same as `DBMS_MAX_COMPRESSED_SIZE` of ClickHouse.
+    /// The maximum size of a received frame, the same as `DBMS_MAX_COMPRESSED_SIZE` of ClickHouse.
     #[cfg(feature = "tcp")]
-    const MAX_FRAME_SIZE: usize = 1 << 30;
+    const MAX_RECEIVED_FRAME_SIZE: usize = 1 << 30;
 
     /// The total size of the frame at the start of `data`, or `None` if `data` does not contain
     /// the checksum and the header of the frame yet.
@@ -144,7 +144,7 @@ pub(crate) mod native_framing {
 
         let compressed_size = u32::from_le_bytes([*c0, *c1, *c2, *c3]) as usize;
 
-        if !(HEADER_SIZE..=MAX_FRAME_SIZE).contains(&compressed_size) {
+        if !(HEADER_SIZE..=MAX_RECEIVED_FRAME_SIZE).contains(&compressed_size) {
             return Err(Error::decompression(format!(
                 "invalid size of compressed frame: {compressed_size}"
             )));
@@ -180,7 +180,7 @@ pub(crate) mod native_framing {
         let [method, _, _, _, _, u0, u1, u2, u3] = *header;
         let uncompressed_size = u32::from_le_bytes([u0, u1, u2, u3]) as usize;
 
-        if uncompressed_size > MAX_FRAME_SIZE {
+        if uncompressed_size > MAX_RECEIVED_FRAME_SIZE {
             return Err(Error::decompression(format!(
                 "invalid uncompressed size of frame: {uncompressed_size}"
             )));

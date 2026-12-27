@@ -148,6 +148,7 @@ async fn async_read() {
 
 #[tokio::test]
 async fn async_read_copy_and_read_to_end() {
+    skip_if_tcp!("the native protocol returns data only in the Native and RowBinary formats");
     let client = prepare_database!();
     let limit = 200;
 

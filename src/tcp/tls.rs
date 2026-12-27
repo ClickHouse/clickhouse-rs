@@ -64,6 +64,7 @@ fn rustls_config()
     #[cfg(feature = "rustls-tls-aws-lc")]
     let provider = rustls::crypto::aws_lc_rs::default_provider();
     #[cfg(not(feature = "rustls-tls-aws-lc"))]
+    #[allow(deprecated)]
     let provider = rustls::crypto::ring::default_provider();
 
     let builder = rustls::ClientConfig::builder_with_provider(std::sync::Arc::new(provider))

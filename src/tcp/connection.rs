@@ -31,9 +31,6 @@ impl<T: AsyncRead + AsyncWrite + Send + Unpin> Stream for T {}
 /// The maximum size of a string in a packet, the same as `DEFAULT_MAX_STRING_SIZE` of ClickHouse.
 const MAX_STRING_SIZE: usize = 1 << 30;
 
-/// The size of the uncompressed data in one compressed frame that the client sends.
-const MAX_FRAME_DATA_SIZE: usize = 1 << 20;
-
 const READ_CHUNK_SIZE: usize = 64 * 1024;
 
 /// The marker that the server expects instead of a user name to use a JSON Web Token.
@@ -417,11 +414,11 @@ impl Connection {
         let mut data = BytesMut::new();
         encode(&mut data)?;
 
+        // The data is compressed in frames of at most 1 MiB.
         #[cfg(any(feature = "lz4", feature = "zstd"))]
-        for chunk in data.chunks(MAX_FRAME_DATA_SIZE) {
-            let frame = crate::insert_formatted::CompressedData::new(chunk, compression)?;
-            self.write_buf.put_slice(&frame.compressed);
-        }
+        self.write_buf.put_slice(
+            &crate::insert_formatted::CompressedData::new(&data, compression)?.compressed,
+        );
 
         Ok(())
     }
