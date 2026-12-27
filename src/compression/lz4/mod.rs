@@ -66,7 +66,7 @@ where
     }
 }
 
-const LZ4_MAGIC: u8 = 0x82;
+pub(crate) const LZ4_MAGIC: u8 = 0x82;
 
 pub(crate) fn compress(uncompressed: &[u8]) -> Result<Bytes> {
     let mut buffer = BytesMut::new();
