@@ -700,9 +700,12 @@ impl Client {
     /// If you are looking to maximize performance, you could disable validation using this method.
     /// When validation is disabled, the client switches to `RowBinary` format usage instead.
     ///
-    /// The downside with plain `RowBinary` is that instead of clearer error messages,
-    /// a mismatch between [`Row`] and database schema will result
-    /// in a [`error::Error::NotEnoughData`] error without specific details.
+    /// Plain `RowBinary` carries no type metadata, so schema mismatches are not reliably detected.
+    /// An insert can store incorrect values if the encoded rows fit the table layout, or fail
+    /// with the server's `CANNOT_READ_ALL_DATA` error if they do not. A fetch can return incorrect
+    /// values or row counts without an error, or return [`error::Error::NotEnoughData`] if the
+    /// response ends partway through a row. Keep validation enabled unless you verify that your
+    /// [`Row`] types match the table schema yourself.
     ///
     /// However, depending on the dataset, there might be x1.1 to x3 performance improvement,
     /// but that highly depends on the shape and volume of the dataset.
