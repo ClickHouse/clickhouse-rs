@@ -183,7 +183,8 @@ impl BlockReader {
             DataTypeNode::JSON
             | DataTypeNode::JsonWithHint(_)
             | DataTypeNode::Variant(_)
-            | DataTypeNode::Dynamic => {
+            | DataTypeNode::Dynamic
+            | DataTypeNode::DynamicWithMaxTypes(_) => {
                 return Err(
                     read_error!("unimplemented deserialization of (sub)type {data_type}").into(),
                 );
