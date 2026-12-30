@@ -23,11 +23,17 @@ use tracing::Instrument;
 ///   [`futures_util::AsyncBufRead`] for `futures`-based ecosystem.
 ///   (requires the `futures03` feature)
 ///
-/// For instance, if the requested format emits each row on a newline
-/// (e.g. `JSONEachRow`, `CSV`, `TSV`, etc.), the cursor can be read line by
-/// line using `AsyncBufReadExt::lines`. Note that this method
+/// For instance, if the requested format emits each row on a newline and
+/// escapes line breaks in values (e.g. `JSONEachRow`, `TSV`), the cursor can be
+/// read line by line using `AsyncBufReadExt::lines`. Note that this method
 /// produces a new `String` for each line, so it's not the most performant way
 /// to iterate.
+///
+/// Do not use `lines` to split `CSV` into rows, because a quoted value can
+/// contain a line break. Also, if a `TSV` or `CSV` response is cut inside a row,
+/// `lines` returns the incomplete row without an error. To detect this, use
+/// `AsyncBufReadExt::read_line`: it keeps the `\n`, which the cut row does not
+/// have.
 ///
 /// Note: methods of these traits use [`std::io::Error`] for errors.
 /// To get an original error from this crate, use `From` conversion.
