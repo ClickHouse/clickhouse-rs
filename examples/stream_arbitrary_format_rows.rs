@@ -7,9 +7,15 @@ use clickhouse::Client;
 /// Incoming data is then split into lines, and each line is deserialized into
 /// `serde_json::Value`, a dynamic representation of JSON values.
 ///
-/// Similarly, it can be used with other formats such as CSV, TSV, and others
-/// that produce each row on a new line; the only difference will be in how the
-/// data is parsed. See also: https://clickhouse.com/docs/en/interfaces/formats
+/// Similarly, it can be used with other formats such as TSV that produce each
+/// row on a new line and escape line breaks in values; the only difference will
+/// be in how the data is parsed. Do not use it with CSV, because a quoted value
+/// can contain a line break.
+/// See also: https://clickhouse.com/docs/en/interfaces/formats
+///
+/// Note: if a TSV response is cut inside a row, `lines()` returns the incomplete
+/// row without an error. `read_line()` keeps the `\n`, so a last line without it
+/// shows the cut.
 ///
 /// Note: `lines()` produces a new `String` for each line, so it's not the
 /// most performant way to interate over lines.
