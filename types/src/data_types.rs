@@ -1,6 +1,6 @@
 use crate::error::TypesError;
 use std::borrow::Cow;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt::{Display, Formatter};
 
 /// A definition of a column in the result set,
@@ -611,6 +611,12 @@ fn parse_enum(input: &str) -> Result<DataTypeNode, TypesError> {
         };
         let enum_values_map_str = &input[prefix_len..input.len() - 1];
         let enum_values_map = parse_enum_values_map(enum_values_map_str)?;
+        if enum_type == EnumType::Enum8 && enum_values_map.keys().any(|&i| i8::try_from(i).is_err())
+        {
+            return Err(TypesError::TypeParsingError(format!(
+                "Invalid Enum8 format, expected indices from -128 to 127, got {input}"
+            )));
+        }
         return Ok(DataTypeNode::Enum(enum_type, enum_values_map));
     }
     Err(TypesError::TypeParsingError(format!(
@@ -1093,6 +1099,19 @@ fn parse_enum_values_map(input: &str) -> Result<HashMap<i16, String>, TypesError
                 .map(|index| index.to_string())
                 .collect::<Vec<String>>()
                 .join(", "),
+        )));
+    }
+
+    // The header decoder puts U+FFFD in place of invalid UTF-8, so different names
+    // from the server can become equal. Do not compare the names that contain it.
+    let mut seen_names = HashSet::new();
+    let has_duplicate_name = names
+        .iter()
+        .any(|name| !name.contains(char::REPLACEMENT_CHARACTER) && !seen_names.insert(name));
+    let unique_indices: HashSet<_> = indices.iter().collect();
+    if has_duplicate_name || unique_indices.len() != indices.len() {
+        return Err(TypesError::TypeParsingError(format!(
+            "Invalid Enum format - expected unique names and indices, input: {input}",
         )));
     }
 
@@ -1922,6 +1941,17 @@ mod tests {
         assert!(DataTypeNode::new("Enum32('A' = 1, 'B' =)").is_err());
         assert!(DataTypeNode::new("Enum32('A' = 1, 'B' = )").is_err());
         assert!(DataTypeNode::new("Enum32('A'= 1,'B' =)").is_err());
+
+        assert!(DataTypeNode::new("Enum8('A' = 1, 'B' = 1)").is_err());
+        assert!(DataTypeNode::new("Enum8('A' = 1, 'A' = 2)").is_err());
+        // Both names are `it's\%` after unescaping
+        assert!(DataTypeNode::new(r"Enum8('it\'s\%' = 1, 'it\'s\\%' = 2)").is_err());
+        // The server can send different names that are not valid UTF-8
+        assert!(DataTypeNode::new("Enum8('\u{FFFD}' = 1, '\u{FFFD}' = 2)").is_ok());
+        assert!(DataTypeNode::new("Enum8('A' = -128, 'B' = 127)").is_ok());
+        assert!(DataTypeNode::new("Enum8('A' = -129)").is_err());
+        assert!(DataTypeNode::new("Enum8('A' = 128)").is_err());
+        assert!(DataTypeNode::new("Array(LowCardinality(Nullable(Enum8('A' = 128))))").is_err());
     }
 
     #[test]
