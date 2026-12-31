@@ -258,6 +258,8 @@ mod arrow;
 mod bfloat16;
 mod chrono;
 mod cloud_jwt;
+#[cfg(any(feature = "rustls-tls-aws-lc", feature = "rustls-tls-ring"))]
+mod cloud_tls;
 mod compression;
 mod cursor_error;
 mod cursor_stats;
@@ -267,6 +269,7 @@ mod fetch_native;
 mod https_errors;
 mod insert;
 mod insert_formatted;
+mod insert_metadata_cache;
 mod insert_native;
 #[cfg(feature = "inserter")]
 mod inserter;

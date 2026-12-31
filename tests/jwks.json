@@ -1,0 +1,12 @@
+{
+  "keys": [
+    {
+      "alg": "ES384",
+      "kid": "key0",
+      "kty": "EC",
+      "crv": "P-384",
+      "x": "XmyU2KNRaPTC1q-A-X2GSn-k1ltb5nBu22d2r-UXtMMkCY3daxuTr2qxew592Idq",
+      "y": "VXWavWAyNvdlBchnntypnU7l-u0vW_TNBDnGY8aMWtZ4nHnjZsI3EsVa1fG5Q15K"
+    }
+  ]
+}

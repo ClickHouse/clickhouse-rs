@@ -17,7 +17,7 @@ use crate::{
     formats,
     headers::with_request_headers,
     request_body::RequestBody,
-    response::Response,
+    response::{ExpectedFormat, Response},
     row::{Row, RowOwned, RowRead},
     sql::{Bind, SqlBuilder, ser},
 };
@@ -80,7 +80,7 @@ impl Query {
 
         async {
             let mut response = self
-                .do_execute(None)
+                .do_execute(None, None)
                 .inspect_err(|e| e.record_in_current_span("error executing query"))?;
 
             response
@@ -126,7 +126,13 @@ impl Query {
         self.sql.bind_fields::<T>();
 
         let response = self
-            .do_execute(Some(format))
+            .do_execute(
+                Some(format),
+                Some(ExpectedFormat {
+                    method: "fetch()",
+                    format,
+                }),
+            )
             .inspect_err(|e| e.record_in_current_span("error executing fetch"))?;
 
         Ok(RowCursor::new(response, validation, span.exit()))
@@ -183,7 +189,7 @@ impl Query {
 
         let span = self.make_span(Some(format)).entered();
 
-        let response = self.do_execute(Some(format))?;
+        let response = self.do_execute(Some(format), None)?;
         Ok(BytesCursor::new(response, span.exit()))
     }
 
@@ -211,7 +217,13 @@ impl Query {
         // FIXME: use HTTP body compression instead of block-level compression
         self.client = self.client.with_compression(Compression::None);
 
-        let response = self.do_execute(Some("Native"))?;
+        let response = self.do_execute(
+            Some("Native"),
+            Some(ExpectedFormat {
+                method: "fetch_native()",
+                format: "Native",
+            }),
+        )?;
 
         Ok(NativeCursor::new(response, span.exit()))
     }
@@ -246,7 +258,13 @@ impl Query {
         )
     }
 
-    pub(crate) fn do_execute(self, default_format: Option<&str>) -> Result<Response> {
+    /// If `expected_format` is set, the response fails when the server sends the data
+    /// in another format.
+    pub(crate) fn do_execute(
+        self,
+        default_format: Option<&str>,
+        expected_format: Option<ExpectedFormat>,
+    ) -> Result<Response> {
         let query = self.sql.finish()?;
 
         let mut url =
@@ -329,7 +347,7 @@ impl Query {
         })?;
 
         let future = self.client.http.request(request);
-        Ok(Response::new(future))
+        Ok(Response::new(future, expected_format))
     }
 
     /// Configure the [roles] to use when executing this query.
@@ -410,6 +428,12 @@ impl Query {
     /// `{val: Int32}`. `name` must match the supported bare identifier grammar:
     /// `[A-Za-z_][A-Za-z0-9_]*`. An invalid name returns [`Error::InvalidParams`]
     /// during execution.
+    ///
+    /// A query with parameters is sent as a `multipart/form-data` body. The server
+    /// limits each form field to `http_max_field_value_size` bytes (128 KiB by default).
+    /// The SQL text is split across several fields as needed, so the limit applies
+    /// only to each serialized parameter value. The server takes this setting from its
+    /// default settings profile; setting it per query or per user has no effect.
     pub fn param(mut self, name: &str, value: impl Serialize) -> Self {
         let mut param = String::from("");
         if let Err(err) = ser::write_param(&mut param, &value) {
@@ -491,6 +515,27 @@ mod tests {
             assert_eq!(query.client.get_setting(settings::QUERY_ID), query_id);
         }
     }
+
+    #[test]
+    fn insert_metadata_query_preserves_question_marks() {
+        #[derive(clickhouse_macros::Row, serde::Deserialize)]
+        #[clickhouse(crate = "crate")]
+        #[expect(dead_code)]
+        struct SampleRow {
+            id: u32,
+        }
+
+        let client = Client::default().with_url("http://localhost:8123");
+
+        for raw_table in ["`t?q`", "`t?fields`", "`t??x`"] {
+            let mut query = client.insert_metadata_query(raw_table);
+            query.sql.bind_fields::<SampleRow>();
+            assert_eq!(
+                query.sql.finish().unwrap(),
+                format!("DESCRIBE TABLE {raw_table}")
+            );
+        }
+    }
 }
 
 const MULTIPART_BOUNDARY_PREFIX: &str = "clickhouse-rs-boundary-";
@@ -511,7 +556,9 @@ fn multipart_query_body(query: &str, parameters: &[(&str, &str)]) -> Result<Mult
 
     let suffix = Alphanumeric.sample_string(&mut rand::rng(), 16);
     let boundary = format!("{MULTIPART_BOUNDARY_PREFIX}{suffix}");
-    let fields = std::iter::once(("query", query)).chain(parameters.iter().copied());
+    let fields = query_fields(query)
+        .map(|field| ("query", field))
+        .chain(parameters.iter().copied());
     // Include each field's boundary, header and trailing CRLF, plus the closing boundary.
     let field_overhead =
         boundary.len() + b"--\r\nContent-Disposition: form-data; name=\"\"\r\n\r\n\r\n".len();
@@ -544,6 +591,35 @@ fn multipart_query_body(query: &str, parameters: &[(&str, &str)]) -> Result<Mult
     Ok(MultipartQueryBody {
         body: Bytes::from(body),
         content_type,
+    })
+}
+
+/// The largest `query` field to send: the default of the server's
+/// `http_max_field_value_size`, which limits each form field.
+const MAX_QUERY_FIELD_LEN: usize = 128 * 1024;
+
+/// Splits `query` into fields of at most [`MAX_QUERY_FIELD_LEN`] bytes, never inside
+/// a character. A query that fits produces one field.
+///
+/// The server joins the values of all `query` fields in order, without a separator
+/// (`DynamicQueryHandler::getQuery` in ClickHouse's `src/Server/HTTPHandler.cpp`).
+fn query_fields(query: &str) -> impl Iterator<Item = &str> + Clone {
+    let mut rest = Some(query);
+    std::iter::from_fn(move || {
+        let query = rest?;
+        if query.len() <= MAX_QUERY_FIELD_LEN {
+            rest = None;
+            return Some(query);
+        }
+
+        // A character is at most 4 bytes long, so this steps back at most 3 bytes.
+        let mut end = MAX_QUERY_FIELD_LEN;
+        while !query.is_char_boundary(end) {
+            end -= 1;
+        }
+        let (field, tail) = query.split_at(end);
+        rest = Some(tail);
+        Some(field)
     })
 }
 
@@ -613,6 +689,52 @@ mod multipart_tests {
         );
 
         assert_eq!(multipart.body, expected);
+    }
+
+    #[test]
+    fn post_query_params_large_query_multipart_body() {
+        const MAX: usize = MAX_QUERY_FIELD_LEN;
+        let query = format!("SELECT '{}'", "x".repeat(2 * MAX));
+        let parameters = [("param_a", "first")];
+
+        let multipart = multipart_query_body(&query, &parameters).unwrap();
+        let boundary = boundary(&multipart);
+        let mut expected = String::new();
+        for field in [&query[..MAX], &query[MAX..2 * MAX], &query[2 * MAX..]] {
+            expected.push_str(&format!(
+                "--{boundary}\r\nContent-Disposition: form-data; name=\"query\"\r\n\r\n{field}\r\n"
+            ));
+        }
+        expected.push_str(&format!(
+            "--{boundary}\r\nContent-Disposition: form-data; name=\"param_a\"\r\n\r\nfirst\r\n\
+             --{boundary}--\r\n"
+        ));
+
+        assert_eq!(multipart.body, expected);
+    }
+
+    #[test]
+    fn post_query_params_query_fields() {
+        const MAX: usize = MAX_QUERY_FIELD_LEN;
+        let x = |len| "x".repeat(len);
+        for (query, field_lens) in [
+            (String::new(), vec![0]),
+            ("SELECT 1".to_owned(), vec![8]),
+            (x(MAX), vec![MAX]),
+            (x(MAX + 1), vec![MAX, 1]),
+            (x(3 * MAX), vec![MAX, MAX, MAX]),
+            // A 4-byte character that crosses the limit moves whole to the next field.
+            (format!("{}😀", x(MAX - 4)), vec![MAX]),
+            (format!("{}😀", x(MAX - 3)), vec![MAX - 3, 4]),
+            (format!("{}😀", x(MAX - 2)), vec![MAX - 2, 4]),
+            (format!("{}😀", x(MAX - 1)), vec![MAX - 1, 4]),
+            (format!("{}😀{}", x(MAX - 1), x(MAX)), vec![MAX - 1, MAX, 4]),
+        ] {
+            let fields = query_fields(&query).collect::<Vec<_>>();
+            let lens = fields.iter().map(|field| field.len()).collect::<Vec<_>>();
+            assert_eq!(lens, field_lens, "query of {} bytes", query.len());
+            assert_eq!(fields.concat(), query);
+        }
     }
 
     #[test]

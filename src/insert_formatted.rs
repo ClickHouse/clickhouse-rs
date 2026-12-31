@@ -510,6 +510,8 @@ impl InsertFormatted {
             pairs.append_pair(name, value);
         }
 
+        pairs.extend_pairs(client.roles.iter().map(|role| (settings::ROLE, role)));
+
         drop(pairs);
 
         let mut builder = Request::post(url.as_str());
@@ -532,7 +534,7 @@ impl InsertFormatted {
         let future = client.http.request(request);
 
         // Ensure the span created internally is captured as a child of the current span.
-        let mut response = Response::new(future);
+        let mut response = Response::new(future, None);
 
         // TODO: introduce `Executor` to allow bookkeeping of spawned tasks.
         let handle = tokio::spawn(async move { response.finish().await });
