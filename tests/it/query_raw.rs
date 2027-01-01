@@ -88,13 +88,16 @@ async fn sql_arrives_verbatim() {
 
     const SQL: &str = "SELECT 'a?b' /* What? How?? Why??? */ AS s";
 
-    let value = client
+    // Read to the end of the response. `fetch_one()` returns at the first row,
+    // and the server can log `QueryFinish` after that row, but before the
+    // response ends.
+    let values = client
         .query_raw(SQL)
         .with_setting("query_id", &query_id)
-        .fetch_one::<String>()
+        .fetch_all::<String>()
         .await
         .unwrap();
-    assert_eq!(value, "a?b");
+    assert_eq!(values, ["a?b"]);
 
     flush_query_log(&client).await;
 
