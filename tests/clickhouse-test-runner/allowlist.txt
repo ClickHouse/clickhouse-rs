@@ -10754,7 +10754,7 @@
 #   Reproduction:
 #     SELECT 1::Int32 AS c0 SETTINGS
 #     output_format_native_encode_types_in_binary_format = 1  -- client:
-#     not enough data, probably a row type mismatches a database schema;
+#     incomplete response: the response body ended inside a row or a block;
 #     server: 1
 #   Protocols: http
 #   Issue: not filed yet

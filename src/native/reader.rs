@@ -599,8 +599,8 @@ impl ReaderInner {
 
     async fn read_chunk(&mut self) -> Result<(), Error> {
         if !self.try_read_chunk().await? {
-            tracing::trace!("error: not enough data");
-            return Err(Error::NotEnoughData);
+            tracing::trace!("error: the response ended inside a block");
+            return Err(Error::IncompleteResponse);
         }
 
         Ok(())

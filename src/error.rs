@@ -32,6 +32,16 @@ pub enum Error {
     DeserializeAnyNotSupported,
     #[error("not enough data, probably a row type mismatches a database schema")]
     NotEnoughData,
+    /// The response body ended inside a row or a block, so the result is incomplete.
+    ///
+    /// For example, a proxy between the client and the server can cut the response.
+    ///
+    /// If validation is disabled, [`Query::fetch()`] returns [`Error::NotEnoughData`] instead,
+    /// because it cannot distinguish an incomplete response from a schema mismatch.
+    ///
+    /// [`Query::fetch()`]: crate::query::Query::fetch
+    #[error("incomplete response: the response body ended inside a row or a block")]
+    IncompleteResponse,
     #[error("string is not valid utf8")]
     InvalidUtf8Encoding(#[from] Utf8Error),
     #[error("tag for enum is not valid")]
@@ -141,6 +151,7 @@ impl Error {
             Error::SequenceMustHaveLength => "SequenceMustHaveLength",
             Error::DeserializeAnyNotSupported => "DeserializeAnyNotSupported",
             Error::NotEnoughData => "NotEnoughData",
+            Error::IncompleteResponse => "IncompleteResponse",
             Error::InvalidUtf8Encoding(_) => "InvalidUtf8Encoding",
             Error::InvalidTagEncoding(_) => "InvalidTagEncoding",
             Error::VariantDiscriminatorIsOutOfBound(_) => "VariantDiscriminatorIsOutOfBound",

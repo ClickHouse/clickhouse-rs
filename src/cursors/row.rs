@@ -176,12 +176,17 @@ impl<T> RowCursor<T> {
                 Ok(None) => {
                     return if self.bytes.remaining() > 0 {
                         // If some data is left, we have an incomplete row in the buffer.
-                        // This is usually a schema mismatch on the client side.
                         tracing::warn!(
                             bytes_remaining = self.bytes.remaining(),
                             "incomplete read from cursor"
                         );
-                        Poll::Ready(Err(Error::NotEnoughData))
+                        Poll::Ready(Err(if self.validation {
+                            // The row type matches the header, so the response was cut.
+                            Error::IncompleteResponse
+                        } else {
+                            // This is usually a schema mismatch on the client side.
+                            Error::NotEnoughData
+                        }))
                     } else {
                         Poll::Ready(Ok(None))
                     };

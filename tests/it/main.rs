@@ -267,6 +267,7 @@ mod database;
 mod fetch_bytes;
 mod fetch_native;
 mod https_errors;
+mod incomplete_response;
 mod insert;
 mod insert_formatted;
 mod insert_metadata_cache;

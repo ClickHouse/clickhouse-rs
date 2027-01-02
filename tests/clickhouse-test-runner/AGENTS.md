@@ -140,7 +140,7 @@ These are **not** environment causes. Find the bug:
 
 - A value that is different from the server's value.
 - A decode error, a type name that the client does not parse, or an error
-  such as `not enough data`.
+  such as `not enough data` or `incomplete response`.
 - An error of the shim (`clickhouse-test-runner: ...`).
 
 ## Conditions for the allowlist
